@@ -219,6 +219,121 @@ async def test_sock_disconnected_nonzero_vitals_are_treated_as_offline(tmp_path)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_number", ["NaN", "Infinity", "-Infinity", "true"])
+async def test_account_preferences_ignore_nonfinite_numbers_and_booleans(app_bundle, invalid_number):
+    app, store, auth = app_bundle
+    user, session = await make_user(auth, "owner@example.test")
+    account = await store.create_account(email="sock@example.test", user_id=user["id"])
+    keys = ("o2_alert_threshold", "o2_warn_threshold", "o2_critical_threshold", "tz_offset_minutes")
+    fields = ",".join(f'"{key}":{invalid_number}' for key in keys)
+    body = '{"dashboard_preferences":{' + fields + '}}'
+
+    with client_for(app, session) as client:
+        response = client.patch(
+            f"/api/accounts/{account['id']}",
+            content=body,
+            headers={"content-type": "application/json"},
+        )
+        assert response.status_code == 200
+        assert not set(keys).intersection(response.json()["account"]["dashboard_preferences"])
+        saved = client.get("/api/accounts").json()["accounts"][0]["dashboard_preferences"]
+        assert not set(keys).intersection(saved)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("payload", "detail"), [
+    ({}, "start_time is required"),
+    ({"start_time": None}, "start_time is required"),
+    ({"start_time": ""}, "start_time is required"),
+    ({"start_time": "   "}, "start_time is required"),
+    ({"start_time": "not a date"}, "Invalid start_time"),
+    ({"start_time": "2026-07-02T10:00:00Z", "end_time": "not a date"}, "Invalid end_time"),
+    ({"start_time": "2026-07-02T10:00:00Z", "end_time": "   "}, "end_time is required"),
+    (
+        {"start_time": "2026-07-02T10:00:00Z", "end_time": "2026-07-02T09:00:00Z"},
+        "end_time must not be before start_time",
+    ),
+])
+async def test_create_oxygen_challenge_rejects_invalid_times(app_bundle, payload, detail):
+    app, store, auth = app_bundle
+    user, session = await make_user(auth, "owner@example.test")
+    await store.create_account(email="sock@example.test", user_id=user["id"])
+
+    with client_for(app, session) as client:
+        response = client.post("/api/oxygen-challenges", json=payload)
+        assert response.status_code == 400
+        assert response.json()["detail"] == detail
+        assert client.get("/api/oxygen-challenges").json()["total"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("payload", "detail"), [
+    ({"start_time": "not a date"}, "Invalid start_time"),
+    ({"end_time": "not a date"}, "Invalid end_time"),
+    ({"start_time": "   "}, "start_time is required"),
+    ({"end_time": "   "}, "end_time is required"),
+    ({"end_time": "2026-07-02T09:00:00Z"}, "end_time must not be before start_time"),
+    ({"start_time": "2026-07-02T12:00:00Z"}, "end_time must not be before start_time"),
+])
+async def test_update_oxygen_challenge_rejects_invalid_effective_times(app_bundle, payload, detail):
+    app, store, auth = app_bundle
+    user, session = await make_user(auth, "owner@example.test")
+    account = await store.create_account(email="sock@example.test", user_id=user["id"])
+    challenge = await store.create_oxygen_challenge(
+        start_time="2026-07-02T10:00:00Z", end_time="2026-07-02T11:00:00Z",
+        account_id=account["id"],
+    )
+
+    with client_for(app, session) as client:
+        path = f"/api/oxygen-challenges/{challenge['id']}"
+        response = client.patch(path, json=payload)
+        assert response.status_code == 400
+        assert response.json()["detail"] == detail
+        saved = client.get(path).json()
+        assert saved["start_time"] == challenge["start_time"]
+        assert saved["end_time"] == challenge["end_time"]
+        assert client.patch("/api/oxygen-challenges/999999", json=payload).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_oxygen_challenge_caps_text_and_allows_valid_time_updates(app_bundle):
+    app, store, auth = app_bundle
+    user, session = await make_user(auth, "owner@example.test")
+    await store.create_account(email="sock@example.test", user_id=user["id"])
+
+    with client_for(app, session) as client:
+        response = client.post("/api/oxygen-challenges", json={
+            "start_time": "2026-07-02T10:00:00+02:00",
+            "end_time": "2026-07-02T09:00:00Z",
+            "label": "L" * 100_000,
+            "notes": "N" * 100_000,
+        })
+        assert response.status_code == 200
+        created = response.json()
+        path = f"/api/oxygen-challenges/{created['id']}"
+        saved = client.get(path).json()
+        assert saved["label"] == "L" * 120
+        assert saved["notes"] == "N" * 2000
+        assert saved["start_time"] == "2026-07-02T10:00:00+02:00"
+
+        response = client.patch(path, json={
+            "start_time": "2026-07-02T12:00:00Z", "end_time": None,
+            "label": "l" * 100_000, "notes": "n" * 100_000,
+        })
+        assert response.status_code == 200
+        saved = client.get(path).json()
+        assert saved["label"] == "l" * 120
+        assert saved["notes"] == "n" * 2000
+        assert saved["end_time"] is None
+        assert saved["start_time"] == "2026-07-02T12:00:00+00:00"
+
+        # A zero-length challenge is valid.
+        assert client.patch(path, json={"end_time": saved["start_time"]}).status_code == 200
+        assert client.patch(path, json={"label": "Renamed"}).status_code == 200
+        assert client.get(path).json()["notes"] == "n" * 2000
+
+
+@pytest.mark.asyncio
 async def test_oxygen_challenges_are_stored_and_excluded_from_normal_stats(tmp_path):
     db_path = tmp_path / "owlet.sqlite3"
     store = ReadingStore(db_path)

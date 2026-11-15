@@ -46,6 +46,7 @@ from app.config import Settings
 from app.dashboard import render_dashboard
 from app.night_page import render_night_page
 from app.now_page import render_now_page
+from app.oxygen_challenges import parse_time
 from app.owlet_client import OwletClient
 from app.poller import Poller, create_account_poller, create_owlet_poller
 from app.pwa import MANIFEST, SERVICE_WORKER_JS
@@ -73,6 +74,20 @@ def _host_name(host_header: str) -> str:
     if host.startswith("["):  # [::1]:8877
         return host.split("]", 1)[0] + "]"
     return host.rsplit(":", 1)[0] if ":" in host else host
+
+
+def _finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _challenge_time(value: object, field: str) -> datetime:
+    if not isinstance(value, str) or not value.strip():
+        raise HTTPException(status_code=400, detail=f"{field} is required")
+    try:
+        moment = parse_time(value.strip())
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid {field}") from exc
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
 def _app_version() -> str:
@@ -981,9 +996,12 @@ def create_app(
         user: dict = Depends(require_user),
     ):
         start_time = payload.get("start_time")
-        if not isinstance(start_time, str):
-            raise HTTPException(status_code=400, detail="start_time is required")
+        start = _challenge_time(start_time, "start_time")
         end_time = payload.get("end_time")
+        if isinstance(end_time, str) and end_time:
+            end = _challenge_time(end_time, "end_time")
+            if end < start:
+                raise HTTPException(status_code=400, detail="end_time must not be before start_time")
         account_id = payload.get("account_id")
         requested = (
             int(account_id)
@@ -997,8 +1015,8 @@ def create_app(
         return await store.create_oxygen_challenge(
             start_time=start_time,
             end_time=end_time if isinstance(end_time, str) else None,
-            label=str(payload.get("label") or "Oxygen challenge"),
-            notes=str(payload.get("notes") or ""),
+            label=str(payload.get("label") or "Oxygen challenge")[:120],
+            notes=str(payload.get("notes") or "")[:2000],
             account_id=target_account_id,
         )
 
@@ -1038,15 +1056,23 @@ def create_app(
         end_time = end_value if isinstance(end_value, str) else None
         clear_end_time = "end_time" in payload and not end_time
         try:
-            await store.get_oxygen_challenge(  # ownership check -> KeyError
+            current = await store.get_oxygen_challenge(  # ownership check -> KeyError
                 challenge_id, account_ids=await _scope(user, None)
             )
+            eff_start = _challenge_time(start_time or current["start_time"], "start_time")
+            eff_end = None
+            if not clear_end_time:
+                effective_end_time = end_time or current.get("end_time")
+                if effective_end_time:
+                    eff_end = _challenge_time(effective_end_time, "end_time")
+            if eff_end is not None and eff_end < eff_start:
+                raise HTTPException(status_code=400, detail="end_time must not be before start_time")
             return await store.update_oxygen_challenge(
                 challenge_id,
                 start_time=start_time,
                 end_time=end_time,
-                label=str(payload["label"]) if "label" in payload else None,
-                notes=str(payload["notes"]) if "notes" in payload else None,
+                label=str(payload["label"])[:120] if "label" in payload else None,
+                notes=str(payload["notes"])[:2000] if "notes" in payload else None,
                 clear_end_time=clear_end_time,
             )
         except KeyError as exc:
@@ -1504,7 +1530,7 @@ def _public_dashboard_preferences_patch(value: object) -> dict[str, object] | No
         raw_threshold = value.get("o2_alert_threshold")
         if raw_threshold in (None, 0, "", "0"):
             allowed["o2_alert_threshold"] = None
-        elif isinstance(raw_threshold, (int, float)) and 80 <= int(raw_threshold) <= 95:
+        elif _finite_number(raw_threshold) and 80 <= int(raw_threshold) <= 95:
             allowed["o2_alert_threshold"] = int(raw_threshold)
     # Two-tier oxygen colouring. Each bound is validated on its own; the
     # ordering rule (critical strictly below warn) is applied when the pair is
@@ -1515,7 +1541,7 @@ def _public_dashboard_preferences_patch(value: object) -> dict[str, object] | No
             if raw_bound in (None, ""):
                 allowed[key] = None
             elif (
-                isinstance(raw_bound, (int, float))
+                _finite_number(raw_bound)
                 and O2_THRESHOLD_MIN <= int(raw_bound) <= O2_THRESHOLD_MAX
             ):
                 allowed[key] = int(raw_bound)
@@ -1550,7 +1576,7 @@ def _public_dashboard_preferences_patch(value: object) -> dict[str, object] | No
                 allowed["readiness_report_time"] = clock
     if "tz_offset_minutes" in value:
         raw_offset = value.get("tz_offset_minutes")
-        if isinstance(raw_offset, (int, float)) and -840 <= int(raw_offset) <= 840:
+        if _finite_number(raw_offset) and -840 <= int(raw_offset) <= 840:
             allowed["tz_offset_minutes"] = int(raw_offset)
     if "timezone" in value:
         raw_tz = value.get("timezone")
