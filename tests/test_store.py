@@ -6,6 +6,16 @@ from app.models import normalize_reading
 from app.store import ReadingStore
 
 
+@pytest.mark.asyncio
+async def test_empty_account_scope_excludes_all_challenge_readings(tmp_path):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    reading = normalize_reading(
+        {"heart_rate": 120, "oxygen_saturation": 98, "last_updated": "2026-07-02T01:00:00Z"},
+        "PRIVATE",
+    )
+    assert await store.exclude_challenge_readings([reading], account_ids=[]) == []
+
+
 def test_normalize_reading_accepts_common_pyowlet_property_names():
     raw = {
         "heart_rate": 128,

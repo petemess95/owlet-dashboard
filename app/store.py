@@ -1401,6 +1401,8 @@ class ReadingStore:
         account_id: int | None = None,
         account_ids: list[int] | None = None,
     ) -> list[OwletReading]:
+        if account_ids is not None and not account_ids:
+            return []
         intervals = await self.get_oxygen_challenge_intervals(
             account_id=account_id, account_ids=account_ids
         )

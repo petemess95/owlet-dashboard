@@ -108,6 +108,12 @@ class AuthStore:
             )
             return _row_to_user(await cursor.fetchone())
 
+    async def list_user_ids(self, limit: int = 2) -> list[int]:
+        await self.init()
+        async with self._connect() as db:
+            cursor = await db.execute("SELECT id FROM users ORDER BY id LIMIT ?", (limit,))
+            return [int(row[0]) for row in await cursor.fetchall()]
+
     async def update_email(self, user_id: int, email: str) -> None:
         await self.init()
         normalized = email.strip().lower()

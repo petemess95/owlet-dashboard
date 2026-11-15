@@ -68,6 +68,28 @@ async def test_health_reports_app_version(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_health_hides_database_path_when_signed_out(tmp_path):
+    db_path = tmp_path / "private.sqlite3"
+    store = ReadingStore(db_path)
+    auth = AuthStore(db_path)
+    _, session = await make_user(auth, "owner@example.test")
+    app = create_app(
+        store=store, settings=_test_settings(database_path=db_path),
+        start_poller=False, auth_store=auth,
+    )
+    with client_for(app) as client:
+        response = client.get("/api/health")
+        assert response.status_code == 200
+        assert response.json()["ok"] is True
+        assert "database_path" not in response.json()
+        client.cookies.set("owlet_session", "invalid-session")
+        assert "database_path" not in client.get("/api/health").json()
+        client.cookies.clear()
+        client.cookies.set("owlet_session", session)
+        assert client.get("/api/health").json()["database_path"] == str(db_path)
+
+
+@pytest.mark.asyncio
 async def test_account_api_is_public_metadata_only_and_scopes_data(tmp_path):
     db_path = tmp_path / "owlet.sqlite3"
     store = ReadingStore(db_path)

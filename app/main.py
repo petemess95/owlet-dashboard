@@ -148,6 +148,7 @@ def create_app(
     store = store or ReadingStore(settings.database_path)
     auth_store = auth_store or AuthStore(settings.database_path)
     state: dict[str, object] = {"store": store}
+    share_warned: set[str] = set()
     rollup_cache: dict[tuple, tuple[float, dict]] = {}
 
     def is_remote_mode() -> bool:
@@ -441,15 +442,17 @@ def create_app(
         return render_dashboard(api_base=f"/share/{token}", share_mode=True)
 
     @app.get("/api/health")
-    async def health() -> dict[str, object]:
-        return {
+    async def health(request: Request) -> dict[str, object]:
+        payload = {
             "ok": True,
             "collecting": bool(state.get("pollers")),
             "has_credentials": settings.has_owlet_credentials,
             "desktop_mode": settings.desktop_mode,
-            "database_path": str(settings.database_path),
             "version": _app_version(),
         }
+        if await current_user(request) is not None:
+            payload["database_path"] = str(settings.database_path)
+        return payload
 
     @app.get("/share/{token}/api/health")
     async def shared_health(token: str = Path(min_length=20)) -> dict[str, object]:
@@ -514,6 +517,34 @@ def create_app(
         if account not in owned:
             raise HTTPException(status_code=404, detail="Not found")
         return [account]
+
+    async def _share_scope() -> list[int] | None:
+        """Accounts a share link may show. None = all (only before any user exists)."""
+        email = (settings.owlet_share_user_email or "").strip()
+        if email:
+            owner = await auth_store.get_user_by_email(email)
+            if owner is None:
+                if "no-owner" not in share_warned:
+                    share_warned.add("no-owner")
+                    logger.warning(
+                        "OWLET_SHARE_USER_EMAIL=%s matches no user; share link disabled", email
+                    )
+                raise HTTPException(status_code=404)
+            user_id = int(owner["id"])
+        else:
+            ids = await auth_store.list_user_ids(limit=2)
+            if not ids:
+                return None
+            if len(ids) > 1:
+                if "several-users" not in share_warned:
+                    share_warned.add("several-users")
+                    logger.warning(
+                        "OWLET_SHARE_TOKEN is set but this server has several users; set "
+                        "OWLET_SHARE_USER_EMAIL to choose whose data the share link shows"
+                    )
+                raise HTTPException(status_code=404)
+            user_id = ids[0]
+        return [int(a["id"]) for a in await store.list_accounts(user_id=user_id)]
 
     async def _stop_account_pollers(account_id: int) -> None:
         live = state.setdefault("pollers", [])  # type: ignore[union-attr]
@@ -679,7 +710,8 @@ def create_app(
     @app.get("/share/{token}/api/devices")
     async def shared_devices(token: str = Path(min_length=20)):
         _require_share_token(token, settings)
-        return {"devices": await store.list_devices()}
+        ids = await _share_scope()
+        return {"devices": await store.list_devices(account_ids=ids)}
 
     @app.get("/api/device-info")
     async def device_info(
@@ -749,7 +781,10 @@ def create_app(
         device: str | None = Query(default=None),
     ):
         _require_share_token(token, settings)
-        rows = await store.get_analysis_readings(hours=hours, limit=limit, device_serial=device)
+        ids = await _share_scope()
+        rows = await store.get_analysis_readings(
+            hours=hours, limit=limit, device_serial=device, account_ids=ids
+        )
         return [_reading_response(row) for row in rows]
 
     @app.get("/api/summary")
@@ -770,7 +805,8 @@ def create_app(
         device: str | None = Query(default=None),
     ):
         _require_share_token(token, settings)
-        return await store.get_summary(hours=hours, device_serial=device)
+        ids = await _share_scope()
+        return await store.get_summary(hours=hours, device_serial=device, account_ids=ids)
 
     @app.get("/api/insights")
     async def insights(
@@ -791,8 +827,11 @@ def create_app(
         device: str | None = Query(default=None),
     ):
         _require_share_token(token, settings)
-        rows = await store.get_analysis_readings(hours=hours, limit=100_000, device_serial=device)
-        rows = await store.exclude_challenge_readings(rows)
+        ids = await _share_scope()
+        rows = await store.get_analysis_readings(
+            hours=hours, limit=100_000, device_serial=device, account_ids=ids
+        )
+        rows = await store.exclude_challenge_readings(rows, account_ids=ids)
         return build_insights(rows)
 
     async def _o2_thresholds_for(user: dict, ids: list[int]) -> tuple[int, int]:
@@ -850,8 +889,11 @@ def create_app(
         device: str | None = Query(default=None),
     ):
         _require_share_token(token, settings)
-        rows = await store.get_analysis_readings(hours=hours, limit=300_000, device_serial=device)
-        rows = await store.exclude_challenge_readings(rows)
+        ids = await _share_scope()
+        rows = await store.get_analysis_readings(
+            hours=hours, limit=300_000, device_serial=device, account_ids=ids
+        )
+        rows = await store.exclude_challenge_readings(rows, account_ids=ids)
         return {"bucket": bucket, "rollups": build_rollups(rows, bucket=bucket)}
 
 
@@ -881,7 +923,10 @@ def create_app(
         device: str | None = Query(default=None),
     ):
         _require_share_token(token, settings)
-        return await store.get_notifications(hours=hours, limit=limit, offset=offset, device_serial=device)
+        ids = await _share_scope()
+        return await store.get_notifications(
+            hours=hours, limit=limit, offset=offset, device_serial=device, account_ids=ids
+        )
 
     @app.get("/api/oxygen-challenges")
     async def oxygen_challenges(
@@ -909,7 +954,10 @@ def create_app(
         device: str | None = Query(default=None),
     ):
         _require_share_token(token, settings)
-        return await store.get_oxygen_challenges(hours=hours, limit=limit, offset=offset, device_serial=device)
+        ids = await _share_scope()
+        return await store.get_oxygen_challenges(
+            hours=hours, limit=limit, offset=offset, device_serial=device, account_ids=ids
+        )
 
     @app.post("/api/oxygen-challenges")
     async def create_oxygen_challenge(
@@ -956,8 +1004,9 @@ def create_app(
         challenge_id: int = Path(ge=1),
     ):
         _require_share_token(token, settings)
+        ids = await _share_scope()
         try:
-            return await store.get_oxygen_challenge(challenge_id)
+            return await store.get_oxygen_challenge(challenge_id, account_ids=ids)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Challenge not found") from exc
 
@@ -1340,7 +1389,8 @@ def create_app(
         device: str | None = Query(default=None),
     ):
         _require_share_token(token, settings)
-        return await _widget_payload(store, hours=hours, device=device)
+        ids = await _share_scope()
+        return await _widget_payload(store, hours=hours, device=device, account_ids=ids)
 
     return app
 
