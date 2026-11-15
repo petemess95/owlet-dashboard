@@ -697,6 +697,7 @@ STATE_KEYS = {
     "generated_at", "collecting", "level", "active_level", "snoozed", "snoozed_until",
     "snooze_seconds_left", "snooze_seconds", "test", "devices", "signal_lost", "remote_mode",
     "acknowledged", "acknowledged_until", "ack_seconds_left", "awake_event_id",
+    "collector_status",
 }
 
 

@@ -173,8 +173,8 @@ def create_app(
             token_accounts = [
                 account
                 for account in accounts
-                if (account.get("refresh_token") and account.get("status") == "active")
-                or account.get("owlet_password")
+                if account.get("status") != "disconnected"
+                and (account.get("refresh_token") or account.get("owlet_password"))
             ]
             if token_accounts:
                 for account in token_accounts:
@@ -192,7 +192,6 @@ def create_app(
                         clients.append(client)
                     except Exception:
                         logger.exception("Could not start Owlet poller for account_id=%s", account.get("id"))
-                        await store.update_account_status(int(account["id"]), "needs_reauth")
             elif settings.has_owlet_credentials:
                 try:
                     accounts_list = await store.list_accounts()
@@ -1107,14 +1106,33 @@ def create_app(
             logger.exception("Could not read snooze preference; using default")
             return SNOOZE_SECONDS
 
+    def _collector_summary(ids: list[int]) -> tuple[bool, str]:
+        """(collecting, collector_status) for the caller's own accounts only."""
+        wanted = set(ids)
+        mine = [
+            p
+            for p in state.get("pollers", [])  # type: ignore[union-attr]
+            if getattr(p, "account_id", None) in wanted
+        ]
+        if not mine:
+            return False, "none"
+        statuses = {getattr(p, "status", "ok") for p in mine}  # test fakes have no status
+        for worst in ("needs_signin", "retrying", "starting"):
+            if worst in statuses:
+                return True, worst
+        return True, "ok"
+
     @app.get("/api/alert-state")
     async def alert_state(user: dict = Depends(require_user)):
         ids = await _scope(user, None)
-        return ALERTS.state(
-            user["id"], ids, bool(state.get("pollers")), time.time(),
+        collecting, collector_status = _collector_summary(ids)
+        payload = ALERTS.state(
+            user["id"], ids, collecting, time.time(),
             remote_mode=is_remote_mode(),
             snooze_seconds=await _snooze_seconds_for(user, ids),
         )
+        payload["collector_status"] = collector_status
+        return payload
 
     # Sleep timer on the expanded widget: how far back a run may reach, and the
     # longest gap between readings that still counts as one unbroken run (a
@@ -1199,7 +1217,7 @@ def create_app(
 
         # Read-only: same call /api/alert-state makes on every poll.
         alert = ALERTS.state(
-            user["id"], ids, bool(state.get("pollers")), time.time(),
+            user["id"], ids, _collector_summary(ids)[0], time.time(),
             remote_mode=is_remote_mode(),
             snooze_seconds=await _snooze_seconds_for(user, ids),
         )
@@ -1284,11 +1302,14 @@ def create_app(
         now = time.time()
         ALERTS.set_test(user["id"], body.level, body.seconds, now)
         ids = await _scope(user, None)
-        return ALERTS.state(
-            user["id"], ids, bool(state.get("pollers")), now,
+        collecting, collector_status = _collector_summary(ids)
+        payload = ALERTS.state(
+            user["id"], ids, collecting, now,
             remote_mode=is_remote_mode(),
             snooze_seconds=await _snooze_seconds_for(user, ids),
         )
+        payload["collector_status"] = collector_status
+        return payload
 
     @app.get("/widget")
     async def widget_window(user: dict = Depends(require_user)):

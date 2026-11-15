@@ -10,6 +10,27 @@ from app.models import OwletReading, normalize_reading
 
 logger = logging.getLogger(__name__)
 
+# pyowletapi's sign-in failures, matched by class name so a renamed or missing
+# exception class can never break this import.
+AUTH_ERROR_NAMES = frozenset({
+    "OwletAuthenticationError",
+    "OwletEmailError",
+    "OwletPasswordError",
+    "OwletCredentialsError",
+})
+
+
+def is_auth_error(exc: BaseException) -> bool:
+    """True when exc (or anything in its cause/context chain) is an Owlet sign-in failure."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if type(current).__name__ in AUTH_ERROR_NAMES:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
 
 class OwletClient:
     """Small adapter around pyowletapi so the rest of the app stays testable."""
