@@ -72,6 +72,15 @@ Data (SQLite) lives in `/data`. The container runs as `1000:1000` by default; se
 to match your host share (Unraid: `99`/`100`). Put an HTTPS reverse proxy in front of port
 8888 (see [`docs/deployment.md`](docs/deployment.md)).
 
+Behind nginx/Caddy in another container, set `FORWARDED_ALLOW_IPS` to the proxy's address
+or Docker network (for example `172.16.0.0/12`). Use `*` only if the container's port is
+not published to the network.
+
+**Upgrade note:** Existing setups behind a proxy container must now set `FORWARDED_ALLOW_IPS`.
+Without it, the app ignores the proxy's headers: it treats requests as plain HTTP, so the login
+cookie loses its `Secure` flag, and all visitors count as one IP, so five failed logins lock
+everyone out for the limit window.
+
 Open the site, create an account, and link your Owlet login (region `world` or `europe`).
 Owlet passwords are verified once and never stored.
 

@@ -26,5 +26,8 @@ EXPOSE 8888
 # Entrypoint starts as root only to fix /data ownership, then execs uvicorn as
 # PUID:PGID. Do not add `USER` here — that would defeat the ownership fixup.
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+# Which proxy addresses may set X-Forwarded-For. uvicorn reads this env var
+# when the flag is absent. Set it to your reverse proxy's IP or subnet.
+ENV FORWARDED_ALLOW_IPS=127.0.0.1,::1
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8888", \
-     "--proxy-headers", "--forwarded-allow-ips=*"]
+     "--proxy-headers"]
