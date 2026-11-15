@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -987,7 +988,12 @@ async def test_poll_interval_preference_updates_account_and_live_poller(tmp_path
     user, session = await make_user(auth, "owner@example.test")
     account = await store.create_account(email="sock@x.y", user_id=user["id"])
     app = create_app(store=store, settings=_test_settings(), start_poller=False, auth_store=auth)
-    fake_poller = SimpleNamespace(account_id=account["id"], interval_seconds=30)
+    async def stop():
+        pass
+
+    fake_poller = SimpleNamespace(
+        account_id=account["id"], interval_seconds=30, stop=stop, client=None
+    )
     app.state.owlet_state.setdefault("pollers", []).append(fake_poller)
 
     with client_for(app, session) as client:
@@ -1199,6 +1205,181 @@ async def test_disconnect_keeps_data_and_reactivates_on_relink(tmp_path, monkeyp
     reactivated = await store.get_account(account["id"])
     assert reactivated["status"] == "active"
     assert len(await store.get_readings(hours=None, account_ids=[account["id"]])) == 1
+
+
+@pytest.fixture
+def fake_owlet_clients(monkeypatch):
+    import app.main as main_module
+    import app.poller as poller_module
+
+    instances = []
+
+    class FakeOwletClient:
+        def __init__(self, email=None, password=None, region="world", **kwargs):
+            self.closed = False
+            self.close_calls = 0
+            instances.append(self)
+
+        async def connect(self):
+            return None
+
+        def discard_password(self):
+            return None
+
+        @property
+        def tokens(self):
+            return {"api_token": "tok", "expiry": None, "refresh": "ref"}
+
+        async def read_all(self):
+            await asyncio.sleep(3600)
+
+        async def read_once(self):
+            await asyncio.sleep(3600)
+
+        async def close(self):
+            self.closed = True
+            self.close_calls += 1
+
+    monkeypatch.setattr(main_module, "OwletClient", FakeOwletClient)
+    monkeypatch.setattr(poller_module, "OwletClient", FakeOwletClient)
+    return instances
+
+
+@pytest.mark.asyncio
+async def test_relink_keeps_saved_poll_interval(tmp_path, fake_owlet_clients):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    auth = AuthStore(store.db_path)
+    _, session = await make_user(auth, "owner@example.test")
+    app = create_app(store=store, settings=_test_settings(), start_poller=True, auth_store=auth)
+    login = {"email": "sock@owlet.test", "password": "pw"}
+
+    with client_for(app, session) as client:
+        first = client.post("/api/accounts", json=login)
+        assert first.status_code == 200
+        account_id = first.json()["account"]["id"]
+        first_poller = app.state.owlet_state["pollers"][0]
+        updated = client.patch(f"/api/accounts/{account_id}", json={"poll_interval_seconds": 10})
+        assert updated.status_code == 200
+        relinked = client.post("/api/accounts", json=login)
+        assert relinked.status_code == 200
+        assert relinked.json()["account"]["id"] == account_id
+        pollers = app.state.owlet_state["pollers"]
+        assert len(pollers) == 1
+        assert pollers[0].interval_seconds == 10
+        assert first_poller._task.done()
+        assert fake_owlet_clients[0].closed is True
+        assert app.state.owlet_state["clients"] == [fake_owlet_clients[1]]
+
+    assert pollers[0]._task.done()
+    assert all(c.closed and c.close_calls == 1 for c in fake_owlet_clients)
+
+
+@pytest.mark.asyncio
+async def test_desktop_relink_after_disconnect_restores_password_and_region(tmp_path, fake_owlet_clients):
+    db_path = tmp_path / "owlet.sqlite3"
+    store = ReadingStore(db_path)
+    auth = AuthStore(db_path)
+    app = create_app(
+        store=store,
+        settings=_test_settings(desktop_mode=True, database_path=db_path),
+        start_poller=False,
+        auth_store=auth,
+    )
+
+    with client_for(app) as client:
+        linked = client.post(
+            "/api/accounts", json={"email": "sock@owlet.test", "password": "pw", "region": "world"}
+        )
+        assert linked.status_code == 200
+        account_id = linked.json()["account"]["id"]
+        assert (await store.get_account(account_id))["owlet_password"] == "pw"
+        assert client.post(f"/api/accounts/{account_id}/disconnect").status_code == 200
+        assert (await store.get_account(account_id))["owlet_password"] is None
+        relinked = client.post(
+            "/api/accounts", json={"email": "sock@owlet.test", "password": "pw2", "region": "europe"}
+        )
+        assert relinked.status_code == 200
+        assert relinked.json()["account"]["id"] == account_id
+
+    account = await store.get_account(account_id)
+    assert account["owlet_password"] == "pw2"
+    assert account["region"] == "europe"
+
+
+@pytest.mark.asyncio
+async def test_server_relink_never_stores_password(tmp_path, fake_owlet_clients):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    auth = AuthStore(store.db_path)
+    _, session = await make_user(auth, "owner@example.test")
+    app = create_app(store=store, settings=_test_settings(), start_poller=False, auth_store=auth)
+
+    with client_for(app, session) as client:
+        linked = client.post(
+            "/api/accounts", json={"email": "sock@owlet.test", "password": "pw", "region": "world"}
+        )
+        assert linked.status_code == 200
+        account_id = linked.json()["account"]["id"]
+        assert (await store.get_account(account_id))["owlet_password"] is None
+        assert client.post(f"/api/accounts/{account_id}/disconnect").status_code == 200
+        relinked = client.post(
+            "/api/accounts", json={"email": "sock@owlet.test", "password": "pw2", "region": "europe"}
+        )
+        assert relinked.status_code == 200
+        assert relinked.json()["account"]["id"] == account_id
+
+    account = await store.get_account(account_id)
+    assert account["owlet_password"] is None
+    assert account["region"] == "europe"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", [False, True], ids=["unlink", "disconnect"])
+async def test_unlink_closes_the_owlet_client(tmp_path, fake_owlet_clients, disconnect):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    auth = AuthStore(store.db_path)
+    _, session = await make_user(auth, "owner@example.test")
+    app = create_app(store=store, settings=_test_settings(), start_poller=True, auth_store=auth)
+
+    with client_for(app, session) as client:
+        linked = client.post("/api/accounts", json={"email": "sock@owlet.test", "password": "pw"})
+        assert linked.status_code == 200
+        account_id = linked.json()["account"]["id"]
+        poller = app.state.owlet_state["pollers"][0]
+        if disconnect:
+            removed = client.post(f"/api/accounts/{account_id}/disconnect")
+        else:
+            removed = client.delete(f"/api/accounts/{account_id}")
+        assert removed.status_code == 200
+        assert poller._task.done()
+        assert fake_owlet_clients[0].closed is True
+        assert app.state.owlet_state["pollers"] == []
+        assert app.state.owlet_state["clients"] == []
+
+    assert fake_owlet_clients[0].close_calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("linked_at_boot", [False, True], ids=["linked", "boot"])
+async def test_shutdown_stops_pollers_and_closes_clients(tmp_path, fake_owlet_clients, linked_at_boot):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    auth = AuthStore(store.db_path)
+    user, session = await make_user(auth, "owner@example.test")
+    if linked_at_boot:
+        await store.create_account(email="sock@owlet.test", refresh_token="ref", user_id=user["id"])
+    app = create_app(store=store, settings=_test_settings(), start_poller=True, auth_store=auth)
+
+    with client_for(app, session) as client:
+        if not linked_at_boot:
+            linked = client.post("/api/accounts", json={"email": "sock@owlet.test", "password": "pw"})
+            assert linked.status_code == 200
+        poller, = app.state.owlet_state["pollers"]
+        assert poller.client is fake_owlet_clients[0]
+        assert fake_owlet_clients[0].closed is False
+        assert not poller._task.done()
+
+    assert poller._task.done()
+    assert fake_owlet_clients[0].closed is True
+    assert fake_owlet_clients[0].close_calls == 1
 
 
 @pytest.mark.asyncio

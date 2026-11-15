@@ -187,6 +187,7 @@ def create_app(
                             ),
                             password=account.get("owlet_password"),
                         )
+                        poller.client = client
                         poller.start()
                         pollers.append(poller)
                         clients.append(client)
@@ -214,6 +215,7 @@ def create_app(
                         interval_seconds=settings.poll_interval_seconds,
                         account_id=default_account_id,
                     )
+                    poller.client = client
                     poller.start()
                     pollers.append(poller)
                     clients.append(client)
@@ -227,10 +229,13 @@ def create_app(
         try:
             yield
         finally:
-            for poller in pollers:
+            for poller in list(state.get("pollers", [])):  # type: ignore[union-attr]
                 await poller.stop()
-            for client in clients:
-                await client.close()
+            for client in list(state.get("clients", [])):  # type: ignore[union-attr]
+                try:
+                    await client.close()
+                except Exception:
+                    logger.exception("Could not close an Owlet client at shutdown")
 
     app = FastAPI(title="Owlet History Server", lifespan=lifespan)
     app.state.owlet_state = state
@@ -510,6 +515,21 @@ def create_app(
             raise HTTPException(status_code=404, detail="Not found")
         return [account]
 
+    async def _stop_account_pollers(account_id: int) -> None:
+        live = state.setdefault("pollers", [])  # type: ignore[union-attr]
+        clients = state.setdefault("clients", [])  # type: ignore[union-attr]
+        for poller in [p for p in live if getattr(p, "account_id", None) == account_id]:
+            await poller.stop()
+            live.remove(poller)
+            client = getattr(poller, "client", None)
+            if client is not None:
+                if client in clients:
+                    clients.remove(client)
+                try:
+                    await client.close()
+                except Exception:
+                    logger.exception("Could not close the Owlet client for account_id=%s", account_id)
+
     async def _link_owlet_account(payload: dict[str, object], user: dict) -> dict:
         if not app.state.rate_limiter.allow(
             f"owlet-link:{user['id']}", max_hits=5, window_seconds=3600
@@ -545,6 +565,11 @@ def create_app(
                     refresh_token=client.tokens.get("refresh"),
                     status="active",
                 )
+                await store.update_account_login(
+                    account_id,
+                    region=region,
+                    owlet_password=password if settings.desktop_mode else None,
+                )
                 account = await store.get_account(account_id)
             else:
                 account = await store.create_account(
@@ -564,18 +589,17 @@ def create_app(
             if start_poller:
                 # Exactly one poller per account: stop any already running for
                 # this account (e.g. started on boot) before attaching the new client.
+                await _stop_account_pollers(account_id)
                 live = state.setdefault("pollers", [])  # type: ignore[union-attr]
-                for stale in [p for p in live if getattr(p, "account_id", None) == account_id]:
-                    await stale.stop()
-                    live.remove(stale)
                 client_for_poller = client
                 poller = Poller(
                     store=store,
                     read_once=client_for_poller.read_once,
-                    interval_seconds=settings.poll_interval_seconds,
+                    interval_seconds=int(account.get("poll_interval_seconds") or settings.poll_interval_seconds),
                     account_id=account_id,
                     token_snapshot=lambda client=client_for_poller: client.tokens,
                 )
+                poller.client = client_for_poller
                 poller.start()
                 live.append(poller)
                 state.setdefault("clients", []).append(client)  # type: ignore[union-attr]
@@ -604,10 +628,7 @@ def create_app(
         of its stored history. Irreversible — the UI gates it behind a
         typed confirmation."""
         await _scope(user, account_id)  # 404s unless the user owns it
-        live = state.setdefault("pollers", [])  # type: ignore[union-attr]
-        for poller in [p for p in live if getattr(p, "account_id", None) == account_id]:
-            await poller.stop()
-            live.remove(poller)
+        await _stop_account_pollers(account_id)
         deleted = await store.delete_account(account_id, user_id=user["id"])
         if not deleted:
             raise HTTPException(status_code=404, detail="Not found")
@@ -621,10 +642,7 @@ def create_app(
         login, but keep all collected history. Non-destructive — re-linking the
         same login reactivates this account with its data intact."""
         await _scope(user, account_id)  # 404s unless the user owns it
-        live = state.setdefault("pollers", [])  # type: ignore[union-attr]
-        for poller in [p for p in live if getattr(p, "account_id", None) == account_id]:
-            await poller.stop()
-            live.remove(poller)
+        await _stop_account_pollers(account_id)
         updated = await store.disconnect_account(account_id, user_id=user["id"])
         if not updated:
             raise HTTPException(status_code=404, detail="Not found")

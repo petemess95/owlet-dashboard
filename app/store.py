@@ -639,6 +639,19 @@ class ReadingStore:
             )
             await db.commit()
 
+    async def update_account_login(
+        self, account_id: int, *, region: str, owlet_password: str | None
+    ) -> None:
+        """Re-link: save the region and (desktop only) the Owlet password again."""
+        await self.init()
+        async with self._connect() as db:
+            await db.execute(
+                "UPDATE accounts SET region = ?, owlet_password = ?, "
+                "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (region or "world", owlet_password, account_id),
+            )
+            await db.commit()
+
     async def update_account_status(self, account_id: int, status: str) -> None:
         await self.init()
         async with self._connect() as db:
