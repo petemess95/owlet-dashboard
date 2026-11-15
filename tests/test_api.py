@@ -1515,6 +1515,109 @@ async def test_custom_low_oxygen_alert_fires_once_per_crossing(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_custom_alert_fires_for_a_dip_that_started_inside_the_rate_limit(tmp_path):
+    from app.poller import Poller
+
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    account = await store.create_account(email="alert@example.test")
+    await store.update_account_preferences(
+        account["id"], dashboard_preferences={"o2_alert_threshold": 90}
+    )
+    poller = Poller(store, read_once=None, account_id=account["id"])
+    clock = [0.0]
+    poller._clock = lambda: clock[0]
+    start = datetime(2026, 7, 13, tzinfo=timezone.utc)
+
+    steps = [
+        (0, 95, 0), (0, 89, 1), (60, 95, 1), (120, 89, 1),
+        (300, 88, 1), (601, 88, 2), (1202, 88, 2),
+    ]
+    for tick, (elapsed, o2, expected) in enumerate(steps):
+        clock[0] = elapsed
+        reading = normalize_reading(
+            {
+                "heart_rate": 120, "oxygen_saturation": o2, "battery": 80,
+                "last_updated": (start + timedelta(seconds=elapsed, microseconds=tick)).isoformat(),
+            },
+            "AC123",
+        )
+        await poller._check_custom_alert(reading)
+        notifications = await store.get_notifications(hours=None, account_ids=[account["id"]])
+        customs = [n for n in notifications["items"] if n["event_type"] == "custom_low_oxygen"]
+        assert len(customs) == expected, f"t={elapsed}, O2={o2}"
+
+
+@pytest.mark.asyncio
+async def test_custom_alert_recovery_cancels_a_pending_dip(tmp_path):
+    from app.poller import Poller
+
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    account = await store.create_account(email="alert@example.test")
+    await store.update_account_preferences(
+        account["id"], dashboard_preferences={"o2_alert_threshold": 90}
+    )
+    poller = Poller(store, read_once=None, account_id=account["id"])
+    clock = [0.0]
+    poller._clock = lambda: clock[0]
+    start = datetime(2026, 7, 13, tzinfo=timezone.utc)
+
+    steps = [
+        (0, 95, 0), (0, 89, 1), (60, 95, 1), (120, 89, 1),
+        (180, 95, 1), (700, 95, 1), (800, 89, 2),
+    ]
+    for tick, (elapsed, o2, expected) in enumerate(steps):
+        clock[0] = elapsed
+        reading = normalize_reading(
+            {
+                "heart_rate": 120, "oxygen_saturation": o2, "battery": 80,
+                "last_updated": (start + timedelta(seconds=elapsed, microseconds=tick)).isoformat(),
+            },
+            "AC123",
+        )
+        await poller._check_custom_alert(reading)
+        notifications = await store.get_notifications(hours=None, account_ids=[account["id"]])
+        customs = [n for n in notifications["items"] if n["event_type"] == "custom_low_oxygen"]
+        assert len(customs) == expected, f"t={elapsed}, O2={o2}"
+
+
+@pytest.mark.asyncio
+async def test_custom_alert_state_is_per_sock(tmp_path):
+    from app.poller import Poller
+
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    account = await store.create_account(email="alert@example.test")
+    await store.update_account_preferences(
+        account["id"], dashboard_preferences={"o2_alert_threshold": 90}
+    )
+    poller = Poller(store, read_once=None, account_id=account["id"])
+    clock = [0.0]
+    poller._clock = lambda: clock[0]
+    start = datetime(2026, 7, 13, tzinfo=timezone.utc)
+
+    steps = [
+        (0, "A", 95, 0), (0, "A", 89, 1), (10, "B", 89, 2),
+        (601, "A", 88, 2), (611, "B", 88, 2),
+    ]
+    for tick, (elapsed, serial, o2, expected) in enumerate(steps):
+        clock[0] = elapsed
+        reading = normalize_reading(
+            {
+                "heart_rate": 120, "oxygen_saturation": o2, "battery": 80,
+                "last_updated": (start + timedelta(seconds=elapsed, microseconds=tick)).isoformat(),
+            },
+            serial,
+        )
+        await poller._check_custom_alert(reading)
+        notifications = await store.get_notifications(hours=None, account_ids=[account["id"]])
+        customs = [n for n in notifications["items"] if n["event_type"] == "custom_low_oxygen"]
+        assert len(customs) == expected, f"t={elapsed}, serial={serial}"
+    assert {n["device_serial"] for n in customs} == {"A", "B"}
+
+
+@pytest.mark.asyncio
 async def test_night_and_readiness_preferences_whitelist(tmp_path):
     store = ReadingStore(tmp_path / "owlet.sqlite3")
     await store.init()

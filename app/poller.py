@@ -5,6 +5,7 @@ import contextlib
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -22,10 +23,18 @@ CONNECT_RETRY_MAX_SECONDS = 60    # network-type failures: come back fast
 SIGNIN_RETRY_MAX_SECONDS = 1800   # Owlet rejected the login: don't hammer it (lockout risk)
 RETRYING_AFTER_FAILURES = 3       # one blip shouldn't flip the status
 SIGNIN_AFTER_FAILURES = 3         # login failures in a row before "sign-in needed"
+CUSTOM_ALERT_MIN_INTERVAL_SECONDS = 600
 
 ReadOnce = Callable[[], Awaitable[OwletReading | list[OwletReading]]]
 ConnectOnce = Callable[[], Awaitable[None]]
 TokenSnapshot = Callable[[], dict[str, Any]]
+
+
+@dataclass
+class _LowO2Watch:
+    last_o2: float | None = None
+    pending: bool = False  # crossed below, not yet notified
+    last_alert_at: float = float("-inf")
 
 
 def _account_tz(prefs: dict[str, Any]) -> tzinfo:
@@ -102,8 +111,8 @@ class Poller:
         self.token_snapshot = token_snapshot
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
-        self._last_alert_o2: float | None = None
-        self._last_alert_at = float("-inf")   # monotonic clock starts near 0 on fresh boots
+        self._low_o2: dict[str, _LowO2Watch] = {}
+        self._clock = time.monotonic
         self._last_readiness_key: str | None = None
         self._frozen = FrozenVitalsDetector()
         # Last alert settings read from the account row (see _feed_alerts).
@@ -294,12 +303,14 @@ class Poller:
         surfaces as a bell item, badge, toast, and system notification."""
         if self.account_id is None:
             return
+        watch = self._low_o2.setdefault(reading.device_serial, _LowO2Watch())
         if is_offline_reading(reading) or reading.oxygen_saturation is None:
-            self._last_alert_o2 = None
+            watch.last_o2 = None
+            watch.pending = False
             return
         value = float(reading.oxygen_saturation)
-        previous = self._last_alert_o2
-        self._last_alert_o2 = value
+        previous = watch.last_o2
+        watch.last_o2 = value
         try:
             account = await self.store.get_account(self.account_id)
         except KeyError:
@@ -307,12 +318,21 @@ class Poller:
         prefs = account.get("dashboard_preferences") or {}
         threshold = prefs.get("o2_alert_threshold")
         if not isinstance(threshold, (int, float)) or threshold <= 0:
+            watch.pending = False
             return
-        crossed = value < threshold and (previous is None or previous >= threshold)
-        rate_limited = (asyncio.get_event_loop().time() - self._last_alert_at) < 600
-        if not crossed or rate_limited:
+        if value >= threshold:
+            watch.pending = False  # episode over
             return
-        self._last_alert_at = asyncio.get_event_loop().time()
+        if previous is None or previous >= threshold:
+            watch.pending = True  # a new crossing
+        if not watch.pending:
+            return  # already notified for this episode
+        now = self._clock()
+        if now - watch.last_alert_at < CUSTOM_ALERT_MIN_INTERVAL_SECONDS:
+            # Keep the dip pending until the rate-limit window passes.
+            return
+        watch.pending = False
+        watch.last_alert_at = now
         await self.store.insert_custom_notification(
             account_id=self.account_id,
             device_serial=reading.device_serial,
