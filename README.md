@@ -84,6 +84,13 @@ everyone out for the limit window.
 Open the site, create an account, and link your Owlet login (region `world` or `europe`).
 Owlet passwords are verified once and never stored.
 
+Sign-ups are enabled by default. Set this environment variable to close sign-ups once your
+own login exists; creating the first user is always allowed:
+
+```dotenv
+# ALLOW_SIGNUP=false   # recommended on an internet-facing server once your own login exists
+```
+
 ## Development
 
 ```bash

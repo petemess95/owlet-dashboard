@@ -338,7 +338,9 @@ DESKTOP_PRIVACY_COPY = (
 )
 
 
-def login_page(error: str | None = None, desktop_mode: bool = False) -> str:
+def login_page(
+    error: str | None = None, desktop_mode: bool = False, allow_signup: bool = True
+) -> str:
     # Desktop is a purely local login (seeded admin account), not a web
     # account — offering "create a free account" there reads like signing up
     # for a hosted service that doesn't exist.
@@ -351,6 +353,8 @@ def login_page(error: str | None = None, desktop_mode: bool = False) -> str:
     else:
         signin_sub = "Welcome back — your charts are waiting."
         signup_line = '<p class="alt">New here? <a href="/signup">Create a free account</a></p>'
+        if not allow_signup:
+            signup_line = ""
         email_label = "Email"
     return _LANDING.format(
         error=_error(error),

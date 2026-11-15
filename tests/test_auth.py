@@ -43,6 +43,57 @@ def test_signup_login_logout_flow(app_bundle):
         assert client.get("/api/readings").status_code == 200
 
 
+def test_signup_disabled_with_existing_user(app_bundle, monkeypatch):
+    from app.config import Settings
+
+    monkeypatch.setenv("ALLOW_SIGNUP", "false")
+    app, *_ = app_bundle
+    app.state.settings.allow_signup = Settings(_env_file=None).allow_signup
+    assert app.state.settings.allow_signup is False
+    with client_for(app) as client:
+        first = client.post(
+            "/auth/signup",
+            data={"email": "parent@example.com", "password": "hunter22"},
+            follow_redirects=False,
+        )
+        assert first.status_code == 303 and first.headers["location"] == "/"
+        client.post("/auth/logout", follow_redirects=False)
+
+        form = client.get("/signup", follow_redirects=False)
+        assert form.status_code == 303 and form.headers["location"] == "/login"
+        blocked = client.post(
+            "/auth/signup",
+            data={"email": "other@example.com", "password": "hunter22"},
+            follow_redirects=False,
+        )
+        assert blocked.status_code == 403
+        assert blocked.json() == {"detail": "Sign-ups are turned off on this server"}
+        login = client.get("/login")
+        assert login.status_code == 200
+        assert 'href="/signup"' not in login.text
+        signed_in = client.post(
+            "/auth/login",
+            data={"email": "parent@example.com", "password": "hunter22"},
+            follow_redirects=False,
+        )
+        assert signed_in.status_code == 303 and signed_in.headers["location"] == "/"
+
+
+def test_signup_disabled_allows_first_user(app_bundle):
+    app, *_ = app_bundle
+    app.state.settings.allow_signup = False
+    with client_for(app) as client:
+        assert client.get("/signup").status_code == 200
+        assert 'href="/signup"' in client.get("/login").text
+        response = client.post(
+            "/auth/signup",
+            data={"email": "parent@example.com", "password": "hunter22"},
+            follow_redirects=False,
+        )
+        assert response.status_code == 303 and response.headers["location"] == "/"
+        assert client.get("/api/me").json()["email"] == "parent@example.com"
+
+
 def test_signup_validation_and_login_failures(app_bundle):
     app, *_ = app_bundle
     with client_for(app) as client:

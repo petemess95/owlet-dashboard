@@ -24,6 +24,12 @@ def _settings(request: Request):
     return request.app.state.settings
 
 
+async def _signup_open(request: Request) -> bool:
+    if _settings(request).allow_signup:
+        return True
+    return not await _auth(request).list_user_ids(limit=1)
+
+
 def _client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
@@ -79,11 +85,17 @@ async def _start_session(request: Request, user_id: int) -> Response:
 async def login_form(request: Request, error: str | None = None):
     if await current_user(request):
         return RedirectResponse("/", status_code=303)
-    return auth_pages.login_page(error=error, desktop_mode=_settings(request).desktop_mode)
+    return auth_pages.login_page(
+        error=error,
+        desktop_mode=_settings(request).desktop_mode,
+        allow_signup=await _signup_open(request),
+    )
 
 
 @router.get("/signup", response_class=HTMLResponse)
-async def signup_form(error: str | None = None):
+async def signup_form(request: Request, error: str | None = None):
+    if not await _signup_open(request):
+        return RedirectResponse("/login", status_code=303)
     return auth_pages.signup_page(error=error)
 
 
@@ -91,6 +103,8 @@ async def signup_form(error: str | None = None):
 async def signup(request: Request, email: str = Form(), password: str = Form()):
     if not _limiter(request).allow(f"signup:{_client_ip(request)}", max_hits=5, window_seconds=3600):
         raise HTTPException(status_code=429, detail="Too many signups; try again later")
+    if not await _signup_open(request):
+        raise HTTPException(status_code=403, detail="Sign-ups are turned off on this server")
     if not (MIN_PASSWORD <= len(password) <= MAX_PASSWORD):
         return RedirectResponse("/signup?error=Password+must+be+8-128+characters", status_code=303)
     try:
