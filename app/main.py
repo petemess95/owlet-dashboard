@@ -63,6 +63,16 @@ _FONT_NAME = re.compile(r"[a-z0-9-]+\.woff2")
 _PAGE_ASSET = re.compile(r"[a-z0-9_-]+\.(css|js)")
 _PAGE_ASSET_TYPES = {"css": "text/css", "js": "application/javascript; charset=utf-8"}
 JSON_BODY = Body(default_factory=dict)
+# The desktop sidecar is only ever addressed by loopback names; anything
+# else is a DNS-rebinding page and must not inherit desktop's implicit admin.
+DESKTOP_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
+
+
+def _host_name(host_header: str) -> str:
+    host = host_header.strip().lower()
+    if host.startswith("["):  # [::1]:8877
+        return host.split("]", 1)[0] + "]"
+    return host.rsplit(":", 1)[0] if ":" in host else host
 
 
 def _app_version() -> str:
@@ -262,6 +272,12 @@ def create_app(
             allowed = {"http://127.0.0.1:8877", "http://localhost:8877"}
             if origins and (len(origins) != 1 or origins[0] not in allowed):
                 return JSONResponse({"detail": "Origin not allowed"}, status_code=403)
+        return await call_next(request)
+
+    @app.middleware("http")
+    async def desktop_host_guard(request: Request, call_next):
+        if settings.desktop_mode and _host_name(request.headers.get("host", "")) not in DESKTOP_HOSTS:
+            return JSONResponse({"detail": "Host not allowed"}, status_code=403)
         return await call_next(request)
 
     @app.get("/")

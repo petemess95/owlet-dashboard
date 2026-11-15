@@ -32,7 +32,7 @@ async def make_user(auth_store: AuthStore, email: str) -> tuple[dict, str]:
 
 
 def client_for(app, session_token: str | None = None) -> TestClient:
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8877")
     if session_token:
         client.cookies.set("owlet_session", session_token)
     return client

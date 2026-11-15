@@ -164,6 +164,46 @@ def test_desktop_mode_needs_no_login(tmp_path):
         assert "link your owlet sock" in client.get("/").text.lower()
 
 
+def test_desktop_mode_rejects_foreign_host_headers(tmp_path, app_bundle):
+    from app.auth_store import AuthStore
+    from app.main import create_app
+    from app.store import ReadingStore
+    from tests.conftest import test_settings
+
+    store = ReadingStore(tmp_path / "desktop.sqlite3")
+    app = create_app(
+        store=store,
+        settings=test_settings(desktop_mode=True, database_path=str(store.db_path)),
+        start_poller=False,
+        auth_store=AuthStore(store.db_path),
+    )
+    with client_for(app) as client:
+        assert client.get("/api/health").status_code == 200
+        for host in ("localhost:8877", "[::1]:8877", "127.0.0.1", "LOCALHOST", "[::1]"):
+            assert client.get("/api/health", headers={"host": host}).status_code == 200
+        for host in ("evil.example:8877", "localhost.evil.example:8877", "127.0.0.1.evil.example", ""):
+            response = client.get("/api/health", headers={"host": host})
+            assert response.status_code == 403
+            assert response.json() == {"detail": "Host not allowed"}
+        assert client.get("/api/readings", headers={"host": "evil.example:8877"}).status_code == 403
+
+    hosted_app, *_ = app_bundle
+    with client_for(hosted_app) as client:
+        assert client.get("/api/health", headers={"host": "evil.example"}).status_code == 200
+
+
+def test_desktop_host_guard_checks_mode_per_request(app_bundle):
+    app, *_ = app_bundle
+    with client_for(app) as client:
+        headers = {"host": "evil.example:8877"}
+        assert client.get("/api/health", headers=headers).status_code == 200
+        app.state.settings.desktop_mode = True
+        assert client.get("/api/health", headers=headers).status_code == 403
+        assert client.get("/api/health").status_code == 200
+        app.state.settings.desktop_mode = False
+        assert client.get("/api/health", headers=headers).status_code == 200
+
+
 def test_desktop_launcher_and_remote_connect(tmp_path, monkeypatch):
     import app.main as main_module
     from app.auth_store import AuthStore
