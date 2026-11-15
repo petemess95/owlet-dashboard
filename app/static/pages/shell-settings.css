@@ -1,4 +1,6 @@
 
+.set-lab .set-warn { display: block; margin-top: 4px; color: var(--warn); }
+.set-lab .set-warn[hidden] { display: none; }
 .ds-ctl { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .ds-inline { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .ds-inline > input[type="number"] { flex: 1; min-width: 0; }

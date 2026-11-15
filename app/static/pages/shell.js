@@ -374,6 +374,16 @@
     var account = shellSelectedAccount();
     return (account && account.dashboard_preferences) || null;
   }
+  function updatePollIntervalWarning(seconds) {
+    var el = byId('pollIntervalWarning');
+    if (!el) return;
+    var s = Number(seconds) || 0;
+    if (s < 60) { el.hidden = true; el.textContent = ''; return; }
+    var worst = 2 * s;
+    var label = worst >= 120 ? Math.round(worst / 60) + ' min' : worst + ' sec';
+    el.textContent = 'At this setting a low-oxygen alert can take up to ' + label + ' to appear.';
+    el.hidden = false;
+  }
   function renderShellMenu(devices) {
     var account = shellSelectedAccount();
     var device = (devices || [])[0];
@@ -389,6 +399,7 @@
     if (byId('profileDeviceName')) byId('profileDeviceName').textContent = deviceName;
     if (byId('profileMenuSubtitle')) byId('profileMenuSubtitle').textContent = deviceName;
     if (byId('pollIntervalSetting')) byId('pollIntervalSetting').value = String((account && account.poll_interval_seconds) || 5);
+    updatePollIntervalWarning((account && account.poll_interval_seconds) || 5);
     if (byId('babyNameSetting') && document.activeElement !== byId('babyNameSetting')) {
       byId('babyNameSetting').value = babyName || '';
     }
@@ -470,6 +481,7 @@
     }).catch(function () { return null; });
   }
   if (byId('pollIntervalSetting')) byId('pollIntervalSetting').addEventListener('change', function (event) {
+    updatePollIntervalWarning(event.target.value);
     patchSelectedAccount({ poll_interval_seconds: Number(event.target.value) }).then(function (account) {
       if (account && account.poll_interval_seconds) pollInterval = account.poll_interval_seconds;
     });

@@ -19,7 +19,7 @@ from app.auth_store import AuthStore
 from app.config import Settings
 from app.main import create_app
 from app.store import ReadingStore
-from tests.conftest import client_for, make_user
+from tests.conftest import client_for, make_user, with_page_assets
 
 NODE = shutil.which("node")
 # The shell's scripts are served from app/static/pages/; test the files themselves.
@@ -122,6 +122,44 @@ def test_alerts_pane_rows_for_every_mode():
     assert "key: 'alert_snooze_seconds', min: 5, max: 120, def: 15" in js
     assert "key: 'alert_stale_seconds', min: 30, max: 300, def: 60" in js
     assert "patchSelectedAccount({ dashboard_preferences: { awake_chime: wanted } })" in js
+
+
+def test_poll_interval_explains_low_oxygen_alert_delay(app_bundle):
+    app, _, _ = app_bundle
+    with client_for(app) as client:
+        page = re.sub(r"\s+", " ", with_page_assets(client, _page()))
+    assert 'id="pollIntervalWarning" class="set-warn" hidden' in page
+    assert "A low-oxygen alert needs two readings in a row" in page
+    assert "updatePollIntervalWarning(" in page
+    select = re.search(r'<select id="pollIntervalSetting">(.*?)</select>', page)
+    assert select
+    assert re.findall(r'<option value="(\d+)">', select.group(1)) == ["5", "10", "30", "60", "300"]
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_poll_interval_warning_shows_delay_and_clears_for_fast_polling():
+    helper = re.search(r"  function updatePollIntervalWarning\(seconds\) \{.*?\n  \}", SHELL_JS, re.S)
+    assert helper
+    harness = """
+const assert = require('node:assert/strict');
+const warning = { hidden: true, textContent: '' };
+function byId(id) { return id === 'pollIntervalWarning' ? warning : null; }
+HELPER
+updatePollIntervalWarning('300');
+assert.equal(warning.hidden, false);
+assert.equal(warning.textContent,
+  'At this setting a low-oxygen alert can take up to 10 min to appear.');
+updatePollIntervalWarning('60');
+assert.equal(warning.hidden, false);
+assert.ok(warning.textContent.includes('up to 2 min'));
+for (const seconds of [5, 10, 30]) {
+  updatePollIntervalWarning(seconds);
+  assert.equal(warning.hidden, true);
+  assert.equal(warning.textContent, '');
+}
+""".replace("HELPER", helper.group(0))
+    result = subprocess.run([NODE, "-e", harness], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_ui_defaults_and_volume_bounds_match_the_contract():

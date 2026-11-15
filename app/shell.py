@@ -560,7 +560,9 @@ def render_shell(
               </div>
             </div>
             <div class="set-row">
-              <div class="set-lab"><b>Update every</b><small>How often the live view refreshes.</small></div>
+              <div class="set-lab"><b>Update every</b><small>How often the sock is read. A low-oxygen
+                alert needs two readings in a row, so slower settings delay it.</small>
+                <small id="pollIntervalWarning" class="set-warn" hidden></small></div>
               <select id="pollIntervalSetting">
                 <option value="5">5 sec</option>
                 <option value="10">10 sec</option>
