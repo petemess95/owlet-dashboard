@@ -7,7 +7,14 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from app.alerts import ACK_GRACE_SECONDS, ACK_MAX_SECONDS, ALERTS, SIGNAL_LOST_SECONDS, AlertMonitor, DeviceAlertTracker
+from app.alerts import (
+    ACK_GRACE_SECONDS,
+    ACK_MAX_SECONDS,
+    ALERTS,
+    SIGNAL_LOST_SECONDS,
+    AlertMonitor,
+    DeviceAlertTracker,
+)
 from app.models import OwletReading, normalize_reading
 from app.poller import Poller
 from tests.conftest import client_for, make_user

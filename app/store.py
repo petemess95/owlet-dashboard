@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -1253,12 +1253,12 @@ class ReadingStore:
         await self.init()
         moment = parse_time(at)
         if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=timezone.utc)
+            moment = moment.replace(tzinfo=UTC)
         async with self._connect() as db:
             cursor = await db.execute(
                 """INSERT INTO care_events (account_id, at, kind, note, method, amount_ml, duration_min)
                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (account_id, moment.astimezone(timezone.utc).isoformat(), kind, note or "",
+                (account_id, moment.astimezone(UTC).isoformat(), kind, note or "",
                  method or "", amount_ml, duration_min),
             )
             await db.commit()
@@ -1283,7 +1283,7 @@ class ReadingStore:
         where: list[str] = []
         params: list[Any] = []
         if hours is not None:
-            cutoff = (datetime.now(timezone.utc) - timedelta(hours=int(hours))).isoformat()
+            cutoff = (datetime.now(UTC) - timedelta(hours=int(hours))).isoformat()
             where.append("at >= ?")
             params.append(cutoff)
         if account_ids is not None:

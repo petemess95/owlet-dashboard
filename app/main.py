@@ -8,7 +8,7 @@ import re
 import secrets
 import time
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path as FilePath
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -46,8 +46,8 @@ from app.config import Settings
 from app.dashboard import render_dashboard
 from app.night_page import render_night_page
 from app.now_page import render_now_page
-from app.oxygen_challenges import parse_time
 from app.owlet_client import OwletClient
+from app.oxygen_challenges import parse_time
 from app.poller import Poller, create_account_poller, create_owlet_poller
 from app.pwa import MANIFEST, SERVICE_WORKER_JS
 from app.quality import is_offline_reading
@@ -87,7 +87,7 @@ def _challenge_time(value: object, field: str) -> datetime:
         moment = parse_time(value.strip())
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=f"Invalid {field}") from exc
-    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
 
 
 def _app_version() -> str:
@@ -1104,7 +1104,7 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Invalid timestamp") from exc
         if center.tzinfo is None:
-            center = center.replace(tzinfo=timezone.utc)
+            center = center.replace(tzinfo=UTC)
         half = timedelta(minutes=span / 2)
         rows = await store.get_readings_window(
             start=center - half,
@@ -1167,7 +1167,7 @@ def create_app(
         try:
             event = await store.create_care_event(
                 account_id=ids[0],
-                at=at if isinstance(at, str) and at else datetime.now(timezone.utc),
+                at=at if isinstance(at, str) and at else datetime.now(UTC),
                 kind=kind,
                 note=note,
                 method=method,
@@ -1269,7 +1269,7 @@ def create_app(
 
     def _as_utc(value: datetime | str) -> datetime:
         moment = datetime.fromisoformat(value) if isinstance(value, str) else value
-        return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment
+        return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment
 
     async def _widget_sleep(
         account_id: int, serial: str, stale_seconds: int, now: datetime
@@ -1312,7 +1312,7 @@ def create_app(
         since = max(start, bound)
         return {
             "state": kind,
-            "since": since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "since": since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
 
     @app.get("/api/widget-series")
@@ -1357,7 +1357,7 @@ def create_app(
         account_id, serial = chosen
         prefs = accounts[account_id].get("dashboard_preferences")
         warn, critical = resolve_o2_thresholds(prefs)
-        since = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+        since = datetime.now(UTC) - timedelta(minutes=minutes)
         rows = await store.get_spo2_series(
             account_id=account_id, device_serial=serial, since=since, limit=60 * 60
         )
@@ -1368,16 +1368,16 @@ def create_app(
             except ValueError:
                 continue
             if moment.tzinfo is None:
-                moment = moment.replace(tzinfo=timezone.utc)
+                moment = moment.replace(tzinfo=UTC)
             points.append(
                 {
-                    "t": moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "t": moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "spo2": int(round(spo2)),
                 }
             )
         try:
             sleep = await _widget_sleep(
-                account_id, serial, resolve_alert_timing(prefs)[1], datetime.now(timezone.utc)
+                account_id, serial, resolve_alert_timing(prefs)[1], datetime.now(UTC)
             )
         except Exception:
             logger.exception("Could not compute the widget sleep timer; sending none")
@@ -1613,7 +1613,7 @@ def _valid_birth_date(value: object) -> str | None:
         birth = date.fromisoformat(value)
     except ValueError:
         return None
-    today = datetime.now(timezone.utc).date()
+    today = datetime.now(UTC).date()
     if birth > today or birth < today - timedelta(days=366 * 6):
         return None
     return birth.isoformat()

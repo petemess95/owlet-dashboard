@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -1664,7 +1664,7 @@ async def test_custom_alert_fires_for_a_dip_that_started_inside_the_rate_limit(t
     poller = Poller(store, read_once=None, account_id=account["id"])
     clock = [0.0]
     poller._clock = lambda: clock[0]
-    start = datetime(2026, 7, 13, tzinfo=timezone.utc)
+    start = datetime(2026, 7, 13, tzinfo=UTC)
 
     steps = [
         (0, 95, 0), (0, 89, 1), (60, 95, 1), (120, 89, 1),
@@ -1698,7 +1698,7 @@ async def test_custom_alert_recovery_cancels_a_pending_dip(tmp_path):
     poller = Poller(store, read_once=None, account_id=account["id"])
     clock = [0.0]
     poller._clock = lambda: clock[0]
-    start = datetime(2026, 7, 13, tzinfo=timezone.utc)
+    start = datetime(2026, 7, 13, tzinfo=UTC)
 
     steps = [
         (0, 95, 0), (0, 89, 1), (60, 95, 1), (120, 89, 1),
@@ -1732,7 +1732,7 @@ async def test_custom_alert_state_is_per_sock(tmp_path):
     poller = Poller(store, read_once=None, account_id=account["id"])
     clock = [0.0]
     poller._clock = lambda: clock[0]
-    start = datetime(2026, 7, 13, tzinfo=timezone.utc)
+    start = datetime(2026, 7, 13, tzinfo=UTC)
 
     steps = [
         (0, "A", 95, 0), (0, "A", 89, 1), (10, "B", 89, 2),
@@ -1907,7 +1907,7 @@ async def test_birth_date_preference_whitelist(tmp_path):
     user, session = await make_user(auth, "owner@example.test")
     owned = await store.create_account(email="mine@x.y", user_id=user["id"])
     app = create_app(store=store, settings=_test_settings(), start_poller=False, auth_store=auth)
-    future = (datetime.now(timezone.utc).date() + timedelta(days=30)).isoformat()
+    future = (datetime.now(UTC).date() + timedelta(days=30)).isoformat()
     with client_for(app, session) as client:
         set_ok = client.patch(
             f"/api/accounts/{owned['id']}",
@@ -1940,7 +1940,7 @@ async def test_readiness_report_fires_once_and_summarizes_day(tmp_path):
 
     # Pin "local" time to roughly noon so the report window never straddles
     # midnight regardless of when the test runs.
-    now_utc = datetime.now(timezone.utc)
+    now_utc = datetime.now(UTC)
     offset = max(-840, min(840, 12 * 60 - (now_utc.hour * 60 + now_utc.minute)))
     local_now = now_utc.astimezone(timezone(timedelta(minutes=offset)))
     report_time = (local_now - timedelta(minutes=30)).strftime("%H:%M")
@@ -2121,7 +2121,7 @@ async def test_poller_stop_is_bounded_when_read_hangs():
 
 
 def _ago(**delta) -> str:
-    return (datetime.now(timezone.utc) - timedelta(**delta)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return (datetime.now(UTC) - timedelta(**delta)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 async def _series_setup(tmp_path, email="owner@example.test"):
@@ -2200,7 +2200,7 @@ async def test_widget_series_prefers_alerting_device_then_most_recent(tmp_path):
             # Nothing alerting: the most recently reporting device.
             assert client.get("/api/widget-series").json()["device_serial"] == "FRESH"
 
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             for i in range(3):
                 ALERTS.observe(
                     aid, "Baby",
@@ -2406,9 +2406,9 @@ async def test_widget_sleep_is_bounded_to_16_hours(tmp_path):
     for m in range(17 * 60, 0, -8):          # asleep every 8 min for 17 h
         await _seed_raw(store, _ago(minutes=m), aid, sleep_state=15)
     await _seed_raw(store, _ago(seconds=5), aid, sleep_state=15)
-    before = datetime.now(timezone.utc) - timedelta(hours=16)
+    before = datetime.now(UTC) - timedelta(hours=16)
     sleep = _sleep_of(app, session)["sleep"]
-    after = datetime.now(timezone.utc) - timedelta(hours=16)
+    after = datetime.now(UTC) - timedelta(hours=16)
     since = datetime.fromisoformat(sleep["since"].replace("Z", "+00:00"))
     assert sleep["state"] == "asleep"
     assert before - timedelta(seconds=1) <= since <= after
@@ -2461,7 +2461,7 @@ async def test_widget_sleep_is_read_only_for_alert_state(tmp_path):
     await _seed_raw(store, _ago(seconds=5), aid, sleep_state=8, oxygen_saturation=80)
     ALERTS.reset()
     try:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         for i in range(3):
             ALERTS.observe(
                 aid, "Baby",

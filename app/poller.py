@@ -6,7 +6,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -49,7 +49,7 @@ def _account_tz(prefs: dict[str, Any]) -> tzinfo:
     offset = prefs.get("tz_offset_minutes")
     if isinstance(offset, (int, float)):
         return timezone(timedelta(minutes=int(offset)))
-    return timezone.utc
+    return UTC
 
 
 def _parse_clock(value: Any) -> tuple[int, int] | None:
@@ -218,7 +218,7 @@ class Poller:
             await self.store.insert_custom_notification(
                 account_id=self.account_id,
                 device_serial="owlet-account",
-                recorded_at=datetime.now(timezone.utc),
+                recorded_at=datetime.now(UTC),
                 event_type="owlet_signin_needed",
                 severity="critical",
                 title="Owlet sign-in needed",
@@ -368,7 +368,7 @@ class Poller:
         # "tonight's prep" ping would land mid-night and just be noise.
         if now_local < fire_local or now_local - fire_local > timedelta(hours=2):
             return
-        fire_key = fire_local.astimezone(timezone.utc).isoformat()
+        fire_key = fire_local.astimezone(UTC).isoformat()
         if self._last_readiness_key == fire_key:
             return
         self._last_readiness_key = fire_key
