@@ -33,7 +33,7 @@ pub(crate) struct VerdictInputs<'a> {
 }
 
 /// Fault order; `not_collecting` (informational) always last.
-const ORDER: [&str; 7] = ["server", "watchdog", "no_audio", "muted", "sleep", "stale", "not_collecting"];
+const ORDER: [&str; 8] = ["server", "collector", "watchdog", "no_audio", "muted", "sleep", "stale", "not_collecting"];
 
 fn problem(code: &str, text: impl Into<String>) -> Value {
     json!({ "code": code, "text": text.into() })
@@ -72,6 +72,11 @@ fn server_checks(state: &Value, problems: &mut Vec<Value>) {
             "No Owlet account linked"
         };
         problems.push(problem("not_collecting", text));
+    }
+    match state["collector_status"].as_str() {
+        Some("needs_signin") => problems.push(problem("collector", "Owlet sign-in needed")),
+        Some("retrying") => problems.push(problem("collector", "Can't reach Owlet, retrying")),
+        _ => {}
     }
     let devices: Vec<&Value> = state["devices"]
         .as_array()
@@ -301,6 +306,49 @@ mod tests {
         assert_eq!(v["armed"], false);
         assert_eq!(codes(&v), ["not_collecting"]);
         assert_eq!(texts(&v), ["Sock off"]);
+    }
+
+    #[test]
+    fn collector_needing_signin_is_a_fault_without_devices() {
+        let v = Case::new(json!({ "collecting": true, "collector_status": "needs_signin", "devices": [] })).run();
+        assert_eq!(v["armed"], false);
+        assert_eq!(codes(&v), ["collector"]);
+        assert_eq!(texts(&v), ["Owlet sign-in needed"]);
+        assert_eq!(first_fault(&v).as_deref(), Some("Owlet sign-in needed"));
+    }
+
+    #[test]
+    fn retrying_collector_is_a_fault_without_devices() {
+        let v = Case::new(json!({ "collecting": true, "collector_status": "retrying", "devices": [] })).run();
+        assert_eq!(v["armed"], false);
+        assert_eq!(codes(&v), ["collector"]);
+        assert_eq!(texts(&v), ["Can't reach Owlet, retrying"]);
+        assert_eq!(first_fault(&v).as_deref(), Some("Can't reach Owlet, retrying"));
+    }
+
+    #[test]
+    fn healthy_or_missing_collector_status_adds_no_fault() {
+        for status in [Some("ok"), None] {
+            let mut state = healthy();
+            if let Some(status) = status {
+                state["collector_status"] = json!(status);
+            }
+            let v = Case::new(state).run();
+            assert_eq!(v, json!({ "armed": true, "problems": [] }));
+            assert_eq!(first_fault(&v), None);
+        }
+    }
+
+    #[test]
+    fn collector_fault_precedes_local_and_stale_faults() {
+        let mut c = Case::new(json!({ "collecting": true, "collector_status": "retrying", "devices": [
+            { "device_serial": "A", "stale": true },
+            { "device_serial": "B", "sock_reporting": false },
+        ]}));
+        c.endpoints = Ok(EndpointFacts::default());
+        let v = c.run();
+        assert_eq!(codes(&v), ["collector", "no_audio", "stale", "not_collecting"]);
+        assert_eq!(first_fault(&v).as_deref(), Some("Can't reach Owlet, retrying"));
     }
 
     #[test]
