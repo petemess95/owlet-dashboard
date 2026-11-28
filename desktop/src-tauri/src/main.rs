@@ -90,6 +90,7 @@ impl Default for Shell {
                 key: "none".into(),
                 level: "none".into(),
                 snoozed_until: None,
+                ack_until: None,
                 last_seen: None,
             }),
             snooze_generation: AtomicU64::new(0),
@@ -154,8 +155,22 @@ fn kill_sidecar(app: &AppHandle) {
 }
 
 /// Spawn the bundled owlet-server and record it as the current sidecar
-/// (replacing an exited one). Does not wait for it to come up.
+/// (killing any previous one first so the port is free). Does not wait for
+/// the replacement to finish starting.
 pub(crate) fn spawn_sidecar(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    let previous = app.state::<ServerProcess>().0.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some(old) = previous {
+        if !old.exited.load(Ordering::SeqCst) {
+            log_line("stopping previous sidecar before respawn");
+            let _ = old.child.kill();
+            for _ in 0..20 {
+                if old.exited.load(Ordering::SeqCst) && TcpStream::connect(SERVER_ADDR).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
     log_line("spawning sidecar");
     let (mut rx, child) = app.shell().sidecar("owlet-server")?.spawn()?;
     let exited = Arc::new(AtomicBool::new(false));
@@ -169,17 +184,7 @@ pub(crate) fn spawn_sidecar(app: &AppHandle) -> Result<(), Box<dyn std::error::E
         }
         flag.store(true, Ordering::SeqCst);
     });
-    let previous = app
-        .state::<ServerProcess>()
-        .0
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .replace(Sidecar { child, exited });
-    if let Some(old) = previous {
-        if !old.exited.load(Ordering::SeqCst) {
-            let _ = old.child.kill();
-        }
-    }
+    *app.state::<ServerProcess>().0.lock().unwrap_or_else(|p| p.into_inner()) = Some(Sidecar { child, exited });
     Ok(())
 }
 

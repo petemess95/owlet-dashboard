@@ -1,6 +1,7 @@
 """The collector keeps retrying, and sign-in problems are surfaced (review T1)."""
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -8,9 +9,11 @@ import pytest
 from app.alerts import ALERTS
 from app.auth_store import AuthStore
 from app.main import create_app
-from app.models import normalize_reading
-from app.owlet_client import is_auth_error
+from app.models import OwletReading, normalize_reading
+import app.owlet_client as owlet_client_mod
+from app.owlet_client import OwletClient, is_auth_error
 from app.poller import Poller
+from app.quality import FrozenVitalsDetector
 from app.store import ReadingStore
 from tests.conftest import client_for, make_user
 from tests.conftest import test_settings as _settings
@@ -246,3 +249,91 @@ async def test_alert_state_collecting_is_per_user(tmp_path):
         body = client.get("/api/alert-state").json()
         assert body["collecting"] is False
         assert body["collector_status"] == "none"
+
+
+def test_poller_mid_run_reauth_recovers_without_needs_signin():
+    store = FakeStore()
+    calls = {"read": 0, "reauth": 0}
+
+    async def read_once():
+        calls["read"] += 1
+        if calls["read"] == 1:
+            raise OwletAuthenticationError("token expired")
+        poller._stop.set()
+        return _reading()
+
+    async def reauth():
+        calls["reauth"] += 1
+        return True
+
+    poller = Poller(store, read_once=read_once, interval_seconds=0, account_id=1, reauth=reauth)
+    asyncio.run(poller._run())
+    assert calls["reauth"] == 1
+    assert poller.needs_signin is False
+    assert poller.status == "ok"
+    assert store.statuses == []
+    assert len(store.readings) == 1
+
+
+def test_poller_falls_back_to_needs_signin_when_reauth_returns_false():
+    store = FakeStore()
+    reads = 0
+
+    async def read_once():
+        nonlocal reads
+        reads += 1
+        if reads >= 4:
+            poller._stop.set()
+        raise OwletAuthenticationError("token expired")
+
+    async def reauth():
+        return False
+
+    poller = Poller(store, read_once=read_once, interval_seconds=0, account_id=1, reauth=reauth)
+    poller._retry_delay = lambda: 0  # type: ignore[method-assign]
+    asyncio.run(poller._run())
+    assert poller.needs_signin is True
+    assert store.statuses == [(1, "needs_reauth")]
+
+
+@pytest.mark.asyncio
+async def test_owlet_client_times_out_hung_calls(monkeypatch):
+    monkeypatch.setattr(owlet_client_mod, "REQUEST_TIMEOUT_SECONDS", 0.02)
+    client = OwletClient(email="a@b.c", password="pw", region="world")
+
+    async def hang(*args, **kwargs):
+        await asyncio.sleep(5)
+
+    client.api.authenticate = hang  # type: ignore[method-assign]
+    with pytest.raises(asyncio.TimeoutError):
+        await client.connect()
+
+    client.sock = SimpleNamespace(serial="S1", update_properties=hang)  # type: ignore[assignment]
+    with pytest.raises(asyncio.TimeoutError):
+        await client.read_once()
+    await client.close()
+
+
+def test_frozen_vitals_detector_tracks_devices_independently():
+    detector = FrozenVitalsDetector(frozen_after_seconds=90)
+    t0 = datetime(2026, 11, 14, 1, 0, 0, tzinfo=UTC)
+    for offset in (0, 50, 100):
+        ts = t0 + timedelta(seconds=offset)
+        r_a = OwletReading(
+            device_serial="SOCK_A",
+            recorded_at=ts,
+            oxygen_saturation=97,
+            heart_rate=120,
+            raw={"base_station_on": 0},
+        )
+        r_b = OwletReading(
+            device_serial="SOCK_B",
+            recorded_at=ts,
+            oxygen_saturation=98,
+            heart_rate=125,
+            raw={"base_station_on": 1},
+        )
+        marked_a = detector.mark(r_a)
+        marked_b = detector.mark(r_b)
+    assert marked_a.vitals_frozen is True
+    assert marked_b.vitals_frozen is False

@@ -231,7 +231,7 @@ WIDGET_HTML = r"""<!doctype html>
   var T = window.__TAURI__;
   var invoke = T && T.core && T.core.invoke;
   var $ = function (id) { return document.getElementById(id); };
-  var last = null, lastAt = 0, failed = false;
+  var last = null, lastAt = 0, failed = false, reqSeq = 0;
   var SIGNAL_LOST_SECONDS = 600;
   var ARMED_SILENCE_MS = 15000;
   var AWAKE_NOTE_MS = 60000;
@@ -370,7 +370,8 @@ WIDGET_HTML = r"""<!doctype html>
     }
     var id = s.awake_event_id == null ? null : s.awake_event_id;
     if (!awakeSeen) { awakeSeen = true; awakeId = id; }   // first value: silent
-    else if (id != null && id !== awakeId) { awakeId = id; awakeUntil = Date.now() + AWAKE_NOTE_MS; }
+    else if (id == null) { awakeId = null; }
+    else if (id !== awakeId) { awakeId = id; awakeUntil = Date.now() + AWAKE_NOTE_MS; }
   }
 
   // ---- expanded: 10-minute oxygen trace ----------------------------------------
@@ -538,7 +539,8 @@ WIDGET_HTML = r"""<!doctype html>
       var wasAlerting = last && (last.level === "amber" || last.level === "red") &&
         sinceLast < SIGNAL_LOST_SECONDS;
       var snoozed = last && last.snoozed && sinceLast < last.snooze_seconds_left;
-      frame.className = wasAlerting && !snoozed ? "alert-amber" : "stale";
+      var acked = last && last.acknowledged && sinceLast < (last.ack_seconds_left || 0);
+      frame.className = wasAlerting && !snoozed && !acked ? "alert-amber" : "stale";
       $("spo2").className = wasAlerting ? "num signal-lost" : "num";
       $("spo2").textContent = wasAlerting ? "Signal lost" : "--";
       $("hr").innerHTML = "--<small>bpm</small>";
@@ -650,10 +652,11 @@ WIDGET_HTML = r"""<!doctype html>
 
   function refresh() {
     pollArmed();
+    var seq = ++reqSeq;
     return fetch("/api/alert-state", { credentials: "same-origin", cache: "no-store" })
       .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
-      .then(function (j) { last = j; lastAt = Date.now(); failed = false; observe(j); render(); })
-      .catch(function () { failed = true; render(); });
+      .then(function (j) { if (seq !== reqSeq) return; last = j; lastAt = Date.now(); failed = false; observe(j); render(); })
+      .catch(function () { if (seq !== reqSeq) return; failed = true; render(); });
   }
 
   render();

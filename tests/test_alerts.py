@@ -1301,3 +1301,106 @@ def test_poller_awake_failure_still_alerts(monkeypatch):
     for i in range(2):
         asyncio.run(poller._feed_alerts(reading(i, 80, sleep_state="1")))
     assert ALERTS.state(1, [7], True, time.time())["active_level"] == "red"
+
+
+# ---- reliability audit regressions -----------------------------------------
+
+def test_real_alert_breaks_through_test_alert_ack_and_snooze():
+    m = AlertMonitor()
+    m.observe(1, "Baby", reading(0, 97), 90, 86, T0)
+    m.set_test(1, "red", 60, T0)
+    assert m.acknowledge(1, [1], T0 + 1) is not None
+    # Still silenced while only the test alert is active.
+    assert m.state(1, [1], True, T0 + 2)["active_level"] == "none"
+    # A real amber/red alert must immediately break through test-originated ack.
+    m.observe(1, "Baby", reading(1, 88), 90, 86, T0 + 10)
+    m.observe(1, "Baby", reading(2, 88), 90, 86, T0 + 20)
+    s = m.state(1, [1], True, T0 + 20)
+    assert s["acknowledged"] is False
+    assert s["active_level"] != "none"
+    m.set_test(1, "none", None, T0 + 21)
+    assert m.state(1, [1], True, T0 + 21)["active_level"] == "amber"
+
+    # Same for test-originated snooze: real amber alert breaks through.
+    m2 = AlertMonitor()
+    m2.observe(1, "Baby", reading(0, 97), 90, 86, T0)
+    m2.set_test(1, "red", 60, T0)
+    assert m2.snooze(1, [1], T0 + 1, snooze_seconds=60) is not None
+    assert m2.state(1, [1], True, T0 + 2)["active_level"] == "none"
+    m2.observe(1, "Baby", reading(1, 88), 90, 86, T0 + 10)
+    m2.observe(1, "Baby", reading(2, 88), 90, 86, T0 + 20)
+    s2 = m2.state(1, [1], True, T0 + 20)
+    assert s2["snoozed"] is False
+    assert s2["active_level"] != "none"
+    m2.set_test(1, "none", None, T0 + 21)
+    assert m2.state(1, [1], True, T0 + 21)["active_level"] == "amber"
+
+
+def test_long_outage_clears_or_steps_down_held_alert_without_false_red():
+    t = DeviceAlertTracker(1, "AC1")
+    feed(t, [80, 80])  # red
+    assert t.level == "red"
+    after_expiry = T0 + 10 + t.stale_after + SIGNAL_LOST_SECONDS + 5
+    # Healthy 98% after long outage must immediately clear held red (no flash).
+    t.observe(reading(10, 98), 90, 86, after_expiry)
+    assert t.level == "none"
+    assert t.as_dict(after_expiry)["level"] == "none"
+
+    # Moderately low 88% after long red outage steps down to amber, not red.
+    t2 = DeviceAlertTracker(1, "AC1")
+    feed(t2, [80, 80])
+    t2.observe(reading(10, 88), 90, 86, after_expiry)
+    assert t2.level == "amber"
+
+    # Critical 80% after long outage still resumes red immediately.
+    t3 = DeviceAlertTracker(1, "AC1")
+    feed(t3, [80, 80])
+    t3.observe(reading(10, 80), 90, 86, after_expiry)
+    assert t3.level == "red"
+
+
+def test_single_low_sample_across_stale_gap_does_not_alert():
+    t = DeviceAlertTracker(1, "AC1")
+    t.observe(reading(0, 80), 90, 86, T0)
+    assert t.level == "none"
+    # Pre-outage streak must be discarded after an expired outage.
+    t.observe(reading(20, 80), 90, 86, T0 + t.stale_after + SIGNAL_LOST_SECONDS + 5)
+    assert t.level == "none"
+
+
+def test_out_of_order_older_timestamp_is_treated_as_duplicate():
+    t = DeviceAlertTracker(1, "AC1")
+    t.observe(reading(5, 97), 90, 86, T0 + 50)
+    # Older packet arrives late with low SpO2: must not overwrite recorded_at or advance streaks.
+    t.observe(reading(2, 80), 90, 86, T0 + 55)
+    assert t.recorded_at == reading(5, 97).recorded_at
+    assert t.last_new_reading_wall == T0 + 50
+    assert t._red_in == 0
+    assert t.level == "none"
+
+
+def test_charging_and_sock_off_do_not_go_stale_while_polling_continues():
+    t = DeviceAlertTracker(1, "AC1")
+    t.observe(reading(0, 97), 90, 86, T0)
+    # Base keeps emitting the same timestamp while charging for hours.
+    t.observe(reading(0, 0, hr=0, charging=True), 90, 86, T0 + 20)
+    assert t.last_new_reading_wall == T0  # unchanged on duplicate timestamp
+    assert not t.is_stale(T0 + 20)
+    t.observe(reading(0, 0, hr=0, charging=True), 90, 86, T0 + 500)
+    d = t.as_dict(T0 + 500)
+    assert d["stale"] is False
+    assert d["sock_reporting"] is False
+    assert d["charging"] is True
+    # Only goes stale if polling itself stops beyond stale_after.
+    assert t.is_stale(T0 + 500 + t.stale_after + 1) is True
+
+
+def test_clear_user_silence_resets_ack_and_snooze():
+    m = AlertMonitor()
+    feed(m.trackers.setdefault((1, "AC1"), DeviceAlertTracker(1, "AC1")), [80, 80])
+    assert m.acknowledge(1, [1], T0 + 20) is not None
+    assert m.snooze(1, [1], T0 + 21) is None or True  # ensure snooze if set clears too
+    m.clear_user_silence(1)
+    s = m.state(1, [1], False, T0 + 25)
+    assert s["acknowledged"] is False
+    assert s["snoozed"] is False

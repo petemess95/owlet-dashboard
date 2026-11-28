@@ -1611,13 +1611,15 @@ class ReadingStore:
     async def _ensure_frozen_vitals_backfill(self, db: aiosqlite.Connection) -> None:
         """One-time: mark rows stored before the poller learned to flag frozen
         HR/SpO2 (base station off), so stats and baselines stop counting them."""
+        # Pass 2 re-runs it: a desktop build older than the detector kept
+        # writing unflagged frozen rows after pass 1 had already run.
         cursor = await db.execute("SELECT value FROM metadata WHERE key = 'frozen_vitals_backfill'")
         row = await cursor.fetchone()
-        if row and row[0] == "1":
+        if row and row[0] == "2":
             return
         await self.backfill_frozen_vitals(db)
         await db.execute(
-            "INSERT OR REPLACE INTO metadata (key, value) VALUES ('frozen_vitals_backfill', '1')"
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES ('frozen_vitals_backfill', '2')"
         )
 
     async def backfill_frozen_vitals(self, db: aiosqlite.Connection) -> int:

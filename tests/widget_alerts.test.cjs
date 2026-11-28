@@ -1129,3 +1129,58 @@ test('an overlay whose label cannot be read still applies payloads', async () =>
   p.push(full({ label: 'overlay-3' }));
   assert.match(p.element('flash').className, /\bon amber full\b/);
 });
+
+test('widget resets awakeId on null so event id 1 re-triggers after server restart', async () => {
+  const p = page('app/widget_page.py', { initial: { ...normal(), awake_event_id: 1 } });
+  await flush();
+  assert.equal(p.element('awake').hidden, true);
+  p.respond({ ...normal(), awake_event_id: null });
+  await p.poll();
+  assert.equal(p.element('awake').hidden, true);
+  p.respond({ ...normal(), awake_event_id: 1 });
+  await p.poll();
+  assert.equal(p.element('awake').hidden, false);
+});
+
+test('widget disconnection warning respects acknowledged state until expiry', async () => {
+  const p = page('app/widget_page.py', {
+    initial: state({ active_level: 'none', acknowledged: true, ack_seconds_left: 15 }),
+  });
+  await flush();
+  p.disconnect();
+  await p.poll();
+  assert.equal(p.element('frame').className, 'stale');
+  p.advance(15000);
+  p.intervals.get(1000)();
+  assert.equal(p.element('frame').className, 'alert-amber');
+});
+
+test('widget discards stale out-of-order refresh responses', async () => {
+  let resolvers = [];
+  const elements = new Map();
+  const element = (id) => {
+    if (!elements.has(id)) elements.set(id, {
+      className: '', textContent: '', innerHTML: '', hidden: false, title: '',
+      style: { setProperty() {} }, setAttribute() {},
+    });
+    return elements.get(id);
+  };
+  const intervals = new Map();
+  vm.runInNewContext(script('app/widget_page.py'), {
+    window: { location: { search: '' }, addEventListener: () => {} },
+    document: { getElementById: element, addEventListener: () => {} },
+    Date: { now: () => 1800000000000, parse: Date.parse },
+    setInterval: (fn, ms) => intervals.set(ms, fn),
+    fetch: () => new Promise((resolve) => { resolvers.push(resolve); }),
+  });
+  // Initial fetch is seq 1; trigger seq 2 before seq 1 resolves.
+  intervals.get(2000)();
+  assert.equal(resolvers.length, 2);
+  resolvers[1]({ ok: true, json: async () => normal({ spo2: 99 }) });
+  await flush();
+  assert.equal(element('spo2').innerHTML, '99<small>%</small>');
+  // Late seq 1 response must be ignored.
+  resolvers[0]({ ok: true, json: async () => state({ devices: [device({ level: 'red', spo2: 81 })] }) });
+  await flush();
+  assert.equal(element('spo2').innerHTML, '99<small>%</small>');
+});

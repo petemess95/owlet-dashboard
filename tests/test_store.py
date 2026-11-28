@@ -416,7 +416,8 @@ async def test_startup_backfills_frozen_vitals_once(tmp_path):
         r.device_serial = "AC999"
         await store.insert_reading(r, account_id=account["id"])
     with sqlite3.connect(path) as db:
-        db.execute("DELETE FROM metadata WHERE key = 'frozen_vitals_backfill'")
+        # Pass 1 already ran: an older build then wrote these rows unflagged.
+        db.execute("UPDATE metadata SET value = '1' WHERE key = 'frozen_vitals_backfill'")
 
     reopened = ReadingStore(path)
     await reopened.init()
@@ -428,4 +429,4 @@ async def test_startup_backfills_frozen_vitals_once(tmp_path):
     assert not any(r.vitals_frozen for r in live)
     with sqlite3.connect(path) as db:
         marker = db.execute("SELECT value FROM metadata WHERE key = 'frozen_vitals_backfill'").fetchone()
-    assert marker == ("1",)
+    assert marker == ("2",)

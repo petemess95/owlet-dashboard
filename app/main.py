@@ -29,6 +29,7 @@ from app.alerts import (
     STALE_MIN_SECONDS,
     STALE_SECONDS,
     clamp_setting_seconds,
+    monotonic_now,
     resolve_alert_timing,
 )
 from app.alerts import _iso as alert_iso
@@ -48,7 +49,7 @@ from app.night_page import render_night_page
 from app.now_page import render_now_page
 from app.owlet_client import OwletClient
 from app.oxygen_challenges import parse_time
-from app.poller import Poller, create_account_poller, create_owlet_poller
+from app.poller import Poller, create_account_poller, create_owlet_poller, make_account_reauth
 from app.pwa import MANIFEST, SERVICE_WORKER_JS
 from app.quality import is_offline_reading
 from app.ratelimit import RateLimiter
@@ -175,9 +176,88 @@ def create_app(
     state: dict[str, object] = {"store": store}
     share_warned: set[str] = set()
     rollup_cache: dict[tuple, tuple[float, dict]] = {}
+    account_lock = asyncio.Lock()
 
     def is_remote_mode() -> bool:
         return bool(settings.desktop_mode and _read_desktop_config(settings).get("backend"))
+
+    async def _stop_all_pollers() -> None:
+        live = state.get("pollers")
+        pollers = list(live) if isinstance(live, list) else []
+        state["pollers"] = []
+        for poller in pollers:
+            await poller.stop()
+        live_clients = state.get("clients")
+        clients = list(live_clients) if isinstance(live_clients, list) else []
+        state["clients"] = []
+        for client in clients:
+            try:
+                await client.close()
+            except Exception:
+                logger.exception("Could not close an Owlet client")
+
+    async def _start_local_pollers() -> None:
+        if not start_poller or is_remote_mode():
+            return
+        pollers: list[Poller] = state.setdefault("pollers", [])  # type: ignore[assignment]
+        clients: list[OwletClient] = state.setdefault("clients", [])  # type: ignore[assignment]
+        running_ids = {getattr(p, "account_id", None) for p in pollers}
+        accounts = await store.list_accounts()
+        token_accounts = [
+            account
+            for account in accounts
+            if account.get("status") != "disconnected"
+            and (account.get("refresh_token") or account.get("owlet_password"))
+        ]
+        if token_accounts:
+            for account in token_accounts:
+                if int(account["id"]) in running_ids:
+                    continue
+                try:
+                    poller, client = await create_account_poller(
+                        store=store,
+                        account=account,
+                        interval_seconds=int(
+                            account.get("poll_interval_seconds") or settings.poll_interval_seconds
+                        ),
+                        password=account.get("owlet_password"),
+                    )
+                    poller.client = client
+                    poller.start()
+                    pollers.append(poller)
+                    clients.append(client)
+                except Exception:
+                    logger.exception("Could not start Owlet poller for account_id=%s", account.get("id"))
+        elif settings.has_owlet_credentials and not pollers:
+            try:
+                accounts_list = await store.list_accounts()
+                default_account_id = (
+                    int(accounts_list[0]["id"])
+                    if accounts_list
+                    else int((await store.create_account(email=settings.owlet_email or ""))["id"])
+                )
+                await store.update_account_profile(
+                    default_account_id,
+                    email=settings.owlet_email or "",
+                    region=settings.owlet_region,
+                    display_name=settings.owlet_email or "Owlet account",
+                )
+                poller, client = await create_owlet_poller(
+                    store=store,
+                    email=settings.owlet_email or "",
+                    password=settings.owlet_password or "",
+                    region=settings.owlet_region,
+                    interval_seconds=settings.poll_interval_seconds,
+                    account_id=default_account_id,
+                )
+                poller.client = client
+                poller.start()
+                pollers.append(poller)
+                clients.append(client)
+            except Exception:
+                logger.exception("Could not start Owlet poller")
+        elif not pollers:
+            logger.warning("No Owlet token account or OWLET_EMAIL/OWLET_PASSWORD set; dashboard will show stored data only")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -189,79 +269,13 @@ def create_app(
                 "Seeded default login admin/password (SEED_DEFAULT_ADMIN=true). "
                 "Do NOT expose this instance publicly with this flag on."
             )
-        pollers: list[Poller] = []
-        clients: list[OwletClient] = []
         # When the desktop app is pointed at a remote server it's a pure viewer —
         # a local collector here would just fight the remote for the Owlet token.
-        remote_mode = is_remote_mode()
-        if start_poller and not remote_mode:
-            accounts = await store.list_accounts()
-            token_accounts = [
-                account
-                for account in accounts
-                if account.get("status") != "disconnected"
-                and (account.get("refresh_token") or account.get("owlet_password"))
-            ]
-            if token_accounts:
-                for account in token_accounts:
-                    try:
-                        poller, client = await create_account_poller(
-                            store=store,
-                            account=account,
-                            interval_seconds=int(
-                                account.get("poll_interval_seconds") or settings.poll_interval_seconds
-                            ),
-                            password=account.get("owlet_password"),
-                        )
-                        poller.client = client
-                        poller.start()
-                        pollers.append(poller)
-                        clients.append(client)
-                    except Exception:
-                        logger.exception("Could not start Owlet poller for account_id=%s", account.get("id"))
-            elif settings.has_owlet_credentials:
-                try:
-                    accounts_list = await store.list_accounts()
-                    default_account_id = (
-                        int(accounts_list[0]["id"])
-                        if accounts_list
-                        else int((await store.create_account(email=settings.owlet_email or ""))["id"])
-                    )
-                    await store.update_account_profile(
-                        default_account_id,
-                        email=settings.owlet_email or "",
-                        region=settings.owlet_region,
-                        display_name=settings.owlet_email or "Owlet account",
-                    )
-                    poller, client = await create_owlet_poller(
-                        store=store,
-                        email=settings.owlet_email or "",
-                        password=settings.owlet_password or "",
-                        region=settings.owlet_region,
-                        interval_seconds=settings.poll_interval_seconds,
-                        account_id=default_account_id,
-                    )
-                    poller.client = client
-                    poller.start()
-                    pollers.append(poller)
-                    clients.append(client)
-                except Exception:
-                    logger.exception("Could not start Owlet poller")
-            else:
-                logger.warning("No Owlet token account or OWLET_EMAIL/OWLET_PASSWORD set; dashboard will show stored data only")
-            if pollers:
-                state["pollers"] = pollers
-                state["clients"] = clients
+        await _start_local_pollers()
         try:
             yield
         finally:
-            for poller in list(state.get("pollers", [])):  # type: ignore[union-attr]
-                await poller.stop()
-            for client in list(state.get("clients", [])):  # type: ignore[union-attr]
-                try:
-                    await client.close()
-                except Exception:
-                    logger.exception("Could not close an Owlet client at shutdown")
+            await _stop_all_pollers()
 
     app = FastAPI(title="Owlet History Server", lifespan=lifespan)
     app.state.owlet_state = state
@@ -327,7 +341,9 @@ def create_app(
     async def desktop_use_local():
         if not settings.desktop_mode:
             raise HTTPException(status_code=404, detail="Not found")
-        _write_desktop_config(settings, {"mode": "local"})
+        async with account_lock:
+            _write_desktop_config(settings, {"mode": "local"})
+            await _start_local_pollers()
         return RedirectResponse("/", status_code=303)
 
     @app.post("/desktop/reset")
@@ -337,7 +353,9 @@ def create_app(
         this app?' chooser rather than straight back on the local link page."""
         if not settings.desktop_mode:
             raise HTTPException(status_code=404, detail="Not found")
-        _write_desktop_config(settings, {})
+        async with account_lock:
+            _write_desktop_config(settings, {})
+            await _stop_all_pollers()
         return {"ok": True}
 
     @app.post("/desktop/connect")
@@ -351,7 +369,9 @@ def create_app(
             raise HTTPException(
                 status_code=400, detail="Couldn't reach an Owlet Dashboard at that address"
             )
-        _write_desktop_config(settings, {"mode": "remote", "backend": url})
+        async with account_lock:
+            _write_desktop_config(settings, {"mode": "remote", "backend": url})
+            await _stop_all_pollers()
         return {"ok": True, "url": url}
 
     @app.get("/data")
@@ -608,64 +628,66 @@ def create_app(
             client = OwletClient(email=email, password=password, region=region)
             await client.connect()
             client.discard_password()
-            # Re-linking the same Owlet login must refresh the existing account,
-            # not spawn a duplicate that double-polls the same sock.
-            existing = next(
-                (
-                    a
-                    for a in await store.list_accounts(user_id=user["id"])
-                    if str(a.get("email") or "").strip().lower() == email.lower()
-                ),
-                None,
-            )
-            if existing is not None:
-                account_id = int(existing["id"])
-                await store.update_account_tokens(
-                    account_id,
-                    api_token=client.tokens.get("api_token"),
-                    api_token_expiry=client.tokens.get("expiry"),
-                    refresh_token=client.tokens.get("refresh"),
-                    status="active",
+            async with account_lock:
+                # Re-linking the same Owlet login must refresh the existing account,
+                # not spawn a duplicate that double-polls the same sock.
+                existing = next(
+                    (
+                        a
+                        for a in await store.list_accounts(user_id=user["id"])
+                        if str(a.get("email") or "").strip().lower() == email.lower()
+                    ),
+                    None,
                 )
-                await store.update_account_login(
-                    account_id,
-                    region=region,
-                    owlet_password=password if settings.desktop_mode else None,
-                )
-                account = await store.get_account(account_id)
-            else:
-                account = await store.create_account(
-                    email=email,
-                    region=region,
-                    display_name=display_name,
-                    api_token=client.tokens.get("api_token"),
-                    api_token_expiry=client.tokens.get("expiry"),
-                    refresh_token=client.tokens.get("refresh"),
-                    status="active",
-                    user_id=user["id"],
-                    # Desktop installs keep the Owlet login locally so a dead refresh
-                    # token (e.g. after weeks powered off) never strands collection.
-                    owlet_password=password if settings.desktop_mode else None,
-                )
-            account_id = int(account["id"])
-            if start_poller:
-                # Exactly one poller per account: stop any already running for
-                # this account (e.g. started on boot) before attaching the new client.
-                await _stop_account_pollers(account_id)
-                live = state.setdefault("pollers", [])  # type: ignore[union-attr]
-                client_for_poller = client
-                poller = Poller(
-                    store=store,
-                    read_once=client_for_poller.read_once,
-                    interval_seconds=int(account.get("poll_interval_seconds") or settings.poll_interval_seconds),
-                    account_id=account_id,
-                    token_snapshot=lambda client=client_for_poller: client.tokens,
-                )
-                poller.client = client_for_poller
-                poller.start()
-                live.append(poller)
-                state.setdefault("clients", []).append(client)  # type: ignore[union-attr]
-                client = None
+                if existing is not None:
+                    account_id = int(existing["id"])
+                    await store.update_account_tokens(
+                        account_id,
+                        api_token=client.tokens.get("api_token"),
+                        api_token_expiry=client.tokens.get("expiry"),
+                        refresh_token=client.tokens.get("refresh"),
+                        status="active",
+                    )
+                    await store.update_account_login(
+                        account_id,
+                        region=region,
+                        owlet_password=password if settings.desktop_mode else None,
+                    )
+                    account = await store.get_account(account_id)
+                else:
+                    account = await store.create_account(
+                        email=email,
+                        region=region,
+                        display_name=display_name,
+                        api_token=client.tokens.get("api_token"),
+                        api_token_expiry=client.tokens.get("expiry"),
+                        refresh_token=client.tokens.get("refresh"),
+                        status="active",
+                        user_id=user["id"],
+                        # Desktop installs keep the Owlet login locally so a dead refresh
+                        # token (e.g. after weeks powered off) never strands collection.
+                        owlet_password=password if settings.desktop_mode else None,
+                    )
+                account_id = int(account["id"])
+                if start_poller and not is_remote_mode():
+                    # Exactly one poller per account: stop any already running for
+                    # this account (e.g. started on boot) before attaching the new client.
+                    await _stop_account_pollers(account_id)
+                    live = state.setdefault("pollers", [])  # type: ignore[union-attr]
+                    client_for_poller = client
+                    poller = Poller(
+                        store=store,
+                        read_once=client_for_poller.read_once,
+                        interval_seconds=int(account.get("poll_interval_seconds") or settings.poll_interval_seconds),
+                        account_id=account_id,
+                        token_snapshot=lambda client=client_for_poller: client.tokens,
+                        reauth=make_account_reauth(store, client_for_poller, account_id),
+                    )
+                    poller.client = client_for_poller
+                    poller.start()
+                    live.append(poller)
+                    state.setdefault("clients", []).append(client)  # type: ignore[union-attr]
+                    client = None
             return account
         except HTTPException:
             raise
@@ -682,6 +704,11 @@ def create_app(
         account = await _link_owlet_account(payload, user)
         return {"account": _public_account(account)}
 
+    async def _clear_silence_if_idle(user_id: int) -> None:
+        remaining = await store.list_accounts(user_id=user_id)
+        if not any(a.get("status") != "disconnected" for a in remaining):
+            ALERTS.clear_user_silence(user_id)
+
     @app.delete("/api/accounts/{account_id}")
     async def unlink_account(
         account_id: int = Path(ge=1), user: dict = Depends(require_user)
@@ -689,11 +716,13 @@ def create_app(
         """Unlink an Owlet account: stop its collector and delete it with all
         of its stored history. Irreversible — the UI gates it behind a
         typed confirmation."""
-        await _scope(user, account_id)  # 404s unless the user owns it
-        await _stop_account_pollers(account_id)
-        deleted = await store.delete_account(account_id, user_id=user["id"])
-        if not deleted:
-            raise HTTPException(status_code=404, detail="Not found")
+        async with account_lock:
+            await _scope(user, account_id)  # 404s unless the user owns it
+            await _stop_account_pollers(account_id)
+            deleted = await store.delete_account(account_id, user_id=user["id"])
+            if not deleted:
+                raise HTTPException(status_code=404, detail="Not found")
+            await _clear_silence_if_idle(int(user["id"]))
         return {"ok": True}
 
     @app.post("/api/accounts/{account_id}/disconnect")
@@ -703,11 +732,13 @@ def create_app(
         """Log an Owlet account out: stop its collector and clear the stored
         login, but keep all collected history. Non-destructive — re-linking the
         same login reactivates this account with its data intact."""
-        await _scope(user, account_id)  # 404s unless the user owns it
-        await _stop_account_pollers(account_id)
-        updated = await store.disconnect_account(account_id, user_id=user["id"])
-        if not updated:
-            raise HTTPException(status_code=404, detail="Not found")
+        async with account_lock:
+            await _scope(user, account_id)  # 404s unless the user owns it
+            await _stop_account_pollers(account_id)
+            updated = await store.disconnect_account(account_id, user_id=user["id"])
+            if not updated:
+                raise HTTPException(status_code=404, detail="Not found")
+            await _clear_silence_if_idle(int(user["id"]))
         return {"ok": True}
 
     @app.post("/onboarding/link")
@@ -1236,7 +1267,7 @@ def create_app(
         ids = await _scope(user, None)
         collecting, collector_status = _collector_summary(ids)
         payload = ALERTS.state(
-            user["id"], ids, collecting, time.time(),
+            user["id"], ids, collecting, monotonic_now(),
             remote_mode=is_remote_mode(),
             snooze_seconds=await _snooze_seconds_for(user, ids),
         )
@@ -1326,7 +1357,7 @@ def create_app(
 
         # Read-only: same call /api/alert-state makes on every poll.
         alert = ALERTS.state(
-            user["id"], ids, _collector_summary(ids)[0], time.time(),
+            user["id"], ids, _collector_summary(ids)[0], monotonic_now(),
             remote_mode=is_remote_mode(),
             snooze_seconds=await _snooze_seconds_for(user, ids),
         )
@@ -1394,7 +1425,7 @@ def create_app(
     async def alert_snooze(user: dict = Depends(require_user)):
         ids = await _scope(user, None)
         secs = await _snooze_seconds_for(user, ids)
-        until = ALERTS.snooze(user["id"], ids, time.time(), snooze_seconds=secs)
+        until = ALERTS.snooze(user["id"], ids, monotonic_now(), snooze_seconds=secs)
         return {
             "snoozed_until": alert_iso(until),
             "snooze_seconds": secs,
@@ -1403,12 +1434,12 @@ def create_app(
     @app.post("/api/alert/acknowledge")
     async def alert_acknowledge(user: dict = Depends(require_user)):
         ids = await _scope(user, None)
-        until = ALERTS.acknowledge(user["id"], ids, time.time())
+        until = ALERTS.acknowledge(user["id"], ids, monotonic_now())
         return {"acknowledged_until": alert_iso(until)}
 
     @app.post("/api/alert/test")
     async def alert_test(body: AlertTestBody, user: dict = Depends(require_user)):
-        now = time.time()
+        now = monotonic_now()
         ALERTS.set_test(user["id"], body.level, body.seconds, now)
         ids = await _scope(user, None)
         collecting, collector_status = _collector_summary(ids)

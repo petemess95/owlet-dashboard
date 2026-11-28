@@ -22,6 +22,7 @@ use crate::{log_line, Shell};
 
 const ALERT_POLL: Duration = Duration::from_secs(2);
 const FAILS_BEFORE_GIVING_UP: u32 = 3;
+const ENDPOINT_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a server outage after an alert keeps warning in amber (matches the
 /// sidecar's SIGNAL_LOST_SECONDS), so a dead server can't flash forever.
 const SIGNAL_LOST_WINDOW: Duration = Duration::from_secs(600);
@@ -30,6 +31,7 @@ pub(crate) struct AppliedState {
     pub(crate) key: String,
     pub(crate) level: String,
     pub(crate) snoozed_until: Option<Instant>,
+    pub(crate) ack_until: Option<Instant>,
     /// When the server last answered; bounds the unreachable warning.
     pub(crate) last_seen: Option<Instant>,
 }
@@ -43,6 +45,10 @@ struct ArmedTracker {
     keep_awake: KeepAwake,
     restarts: VecDeque<Instant>,
     last_audio_error: Option<String>,
+    cap_logged: bool,
+    cached_endpoints: Option<(Instant, Result<crate::audio::EndpointFacts, String>)>,
+    last_alarm_device: String,
+    last_unmute: bool,
 }
 
 pub(crate) fn alert_loop(app: AppHandle) {
@@ -151,6 +157,7 @@ fn armed_tick(app: &AppHandle, t: &mut ArmedTracker, failures: u32) {
     prune_history(&mut t.restarts, now);
     let decision = watchdog_decision(failures, crate::sidecar_running(app), &t.restarts, now);
     if decision == Watch::Restart {
+        t.cap_logged = false;
         t.restarts.push_back(now);
         log_line("watchdog: dashboard server unreachable; restarting sidecar");
         match crate::spawn_sidecar(app) {
@@ -161,11 +168,31 @@ fn armed_tick(app: &AppHandle, t: &mut ArmedTracker, failures: u32) {
             ),
             Err(err) => log_line(&format!("watchdog: sidecar restart failed: {err}")),
         }
-    } else if decision == Watch::Capped && failures == FAILS_BEFORE_GIVING_UP {
-        log_line("watchdog: restart cap reached");
+    } else if decision == Watch::Capped {
+        if !t.cap_logged {
+            log_line("watchdog: restart cap reached");
+            t.cap_logged = true;
+        }
+    } else {
+        t.cap_logged = false;
     }
 
-    let endpoints = endpoint_facts();
+    let audio = audio_status();
+    let refresh_endpoints = t.cached_endpoints.as_ref().map_or(true, |(ts, _)| {
+        now.saturating_duration_since(*ts) >= ENDPOINT_CHECK_INTERVAL
+    }) || settings.alarm_device != t.last_alarm_device
+        || settings.unmute_on_red != t.last_unmute
+        || audio.using_fallback
+        || crate::audio::alarm_active();
+    let endpoints = if refresh_endpoints {
+        let fresh = endpoint_facts();
+        t.last_alarm_device = settings.alarm_device.clone();
+        t.last_unmute = settings.unmute_on_red;
+        t.cached_endpoints = Some((now, fresh.clone()));
+        fresh
+    } else {
+        t.cached_endpoints.as_ref().expect("checked above").1.clone()
+    };
     let err = endpoints.as_ref().err().cloned();
     if err.is_some() && err != t.last_audio_error {
         log_line(&format!("armed: audio check failed: {}", err.as_deref().unwrap_or("")));
@@ -179,7 +206,7 @@ fn armed_tick(app: &AppHandle, t: &mut ArmedTracker, failures: u32) {
             state,
             failures,
             endpoints: &endpoints,
-            audio: &audio_status(),
+            audio: &audio,
             alarm_device: &settings.alarm_device,
             unmute_on_red: settings.unmute_on_red,
             collecting: collecting_now.unwrap_or(t.last_collecting),
@@ -192,13 +219,15 @@ fn armed_tick(app: &AppHandle, t: &mut ArmedTracker, failures: u32) {
 
 pub(crate) fn unreachable_state(applied: &AppliedState, now: Instant) -> Value {
     let snoozed = applied.snoozed_until.is_some_and(|until| now < until);
+    let acked = applied.ack_until.is_some_and(|until| now < until);
     let recent = applied.last_seen.is_some_and(|seen| now.saturating_duration_since(seen) < SIGNAL_LOST_WINDOW);
     let had_alert = recent && matches!(applied.level.as_str(), "amber" | "red");
     json!({
         "level": if had_alert { "amber" } else { "none" },
-        "active_level": if had_alert && !snoozed { "amber" } else { "none" },
+        "active_level": if had_alert && !snoozed && !acked { "amber" } else { "none" },
         "signal_lost": had_alert,
         "snoozed": snoozed,
+        "acknowledged": acked,
         "message": "Dashboard server not responding",
         "devices": [],
     })
@@ -211,6 +240,11 @@ pub(crate) fn apply_state(app: &AppHandle, state: &Value, generation: u64) {
     applied.last_seen = Some(Instant::now());
     applied.snoozed_until = if state["snoozed"].as_bool() == Some(true) {
         Some(Instant::now() + Duration::from_secs(state["snooze_seconds_left"].as_u64().unwrap_or(0)))
+    } else {
+        None
+    };
+    applied.ack_until = if state["acknowledged"].as_bool() == Some(true) {
+        Some(Instant::now() + Duration::from_secs(state["ack_seconds_left"].as_u64().unwrap_or(0)))
     } else {
         None
     };
@@ -340,6 +374,7 @@ mod tests {
                 key: level.into(),
                 level: level.into(),
                 snoozed_until: Some(now + Duration::from_secs(15)),
+                ack_until: None,
                 last_seen: Some(now),
             };
             let state = unreachable_state(&applied, now);
@@ -358,6 +393,7 @@ mod tests {
             key: "red".into(),
             level: "red".into(),
             snoozed_until: None,
+            ack_until: None,
             last_seen: Some(now),
         };
         let just_before = unreachable_state(&applied, now + SIGNAL_LOST_WINDOW - Duration::from_secs(1));
@@ -366,6 +402,25 @@ mod tests {
         assert_eq!(after["active_level"], "none");
         assert_eq!(after["signal_lost"], false);
         assert_eq!(after["message"], "Dashboard server not responding");
+    }
+
+    #[test]
+    fn disconnection_after_an_alert_respects_acknowledge_until_expiry() {
+        let now = Instant::now();
+        let applied = AppliedState {
+            key: "none".into(),
+            level: "red".into(),
+            snoozed_until: None,
+            ack_until: Some(now + Duration::from_secs(120)),
+            last_seen: Some(now),
+        };
+        let acked = unreachable_state(&applied, now + Duration::from_secs(60));
+        assert_eq!(acked["active_level"], "none");
+        assert_eq!(acked["acknowledged"], true);
+        assert_eq!(acked["signal_lost"], true);
+        let expired = unreachable_state(&applied, now + Duration::from_secs(120));
+        assert_eq!(expired["active_level"], "amber");
+        assert_eq!(expired["acknowledged"], false);
     }
 
     #[test]

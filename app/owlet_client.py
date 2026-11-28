@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -9,6 +10,7 @@ from pyowletapi.sock import Sock
 from app.models import OwletReading, normalize_reading
 
 logger = logging.getLogger(__name__)
+REQUEST_TIMEOUT_SECONDS = 20.0
 
 # pyowletapi's sign-in failures, matched by class name so a renamed or missing
 # exception class can never break this import.
@@ -68,8 +70,10 @@ class OwletClient:
             self.api._password = None  # noqa: SLF001 - pyowletapi has no public password-clear hook.
 
     async def connect(self) -> None:
-        await self.api.authenticate()
-        devices_response = await self.api.get_devices()
+        await asyncio.wait_for(self.api.authenticate(), timeout=REQUEST_TIMEOUT_SECONDS)
+        devices_response = await asyncio.wait_for(
+            self.api.get_devices(), timeout=REQUEST_TIMEOUT_SECONDS
+        )
         devices = _unwrap_devices(devices_response)
         if not devices:
             raise RuntimeError("No Owlet devices found for this account")
@@ -87,11 +91,27 @@ class OwletClient:
         self.sock = Sock(self.api, device_data)
         logger.info("Connected to Owlet device serial=%s", self.sock.serial)
 
+    async def reauthenticate(self, password: str) -> None:
+        """Force a fresh password sign-in (e.g. when a refresh token expired)."""
+        self.password = password
+        self.api._password = password  # noqa: SLF001
+        self.api._auth_token = None  # noqa: SLF001
+        self.api._refresh = None  # noqa: SLF001
+        self.api._expiry = None  # noqa: SLF001
+        if isinstance(getattr(self.api, "headers", None), dict):
+            self.api.headers.pop("Authorization", None)
+        try:
+            await self.connect()
+        finally:
+            self.discard_password()
+
     async def read_once(self) -> OwletReading:
         if self.sock is None:
             await self.connect()
         assert self.sock is not None
-        response: dict[str, Any] = await self.sock.update_properties()
+        response: dict[str, Any] = await asyncio.wait_for(
+            self.sock.update_properties(), timeout=REQUEST_TIMEOUT_SECONDS
+        )
         properties = response.get("properties") or {}
         raw_properties = response.get("raw_properties") or {}
         merged = {**raw_properties, **properties}

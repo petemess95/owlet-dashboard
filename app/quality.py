@@ -51,26 +51,27 @@ def base_station_off(raw: dict[str, Any]) -> bool:
 class FrozenVitalsDetector:
     """Flags readings whose HR/SpO2 are a frozen copy, not a live measurement.
 
-    Stateful per poller: remembers when the current HR/SpO2 pair first
+    Stateful per poller: remembers per device when the current HR/SpO2 pair first
     appeared. Once the base is off and the pair has not changed for
     FROZEN_AFTER_SECONDS, the reading is marked ``vitals_frozen`` (also in its
     raw payload, so the flag survives storage)."""
 
     def __init__(self, frozen_after_seconds: float = FROZEN_AFTER_SECONDS):
         self.frozen_after = frozen_after_seconds
-        self._key: tuple[str, float, float] | None = None
-        self._since: datetime | None = None
+        self._state: dict[str, tuple[tuple[float, float], datetime]] = {}
 
     def mark(self, reading: OwletReading) -> OwletReading:
+        serial = str(reading.device_serial)
         hr, spo2 = reading.heart_rate, reading.oxygen_saturation
         if hr is None or spo2 is None or hr <= 0 or spo2 <= 0:
-            self._key = self._since = None
+            self._state.pop(serial, None)
             return reading
-        key = (reading.device_serial, float(hr), float(spo2))
-        if key != self._key or self._since is None:
-            self._key, self._since = key, reading.recorded_at
+        pair = (float(hr), float(spo2))
+        prev = self._state.get(serial)
+        if prev is None or prev[0] != pair:
+            self._state[serial] = (pair, reading.recorded_at)
             return reading
-        held = (reading.recorded_at - self._since).total_seconds()
+        held = (reading.recorded_at - prev[1]).total_seconds()
         if held >= self.frozen_after and base_station_off(reading.raw or {}):
             reading.vitals_frozen = True
             reading.raw["vitals_frozen"] = True

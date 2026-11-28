@@ -195,6 +195,9 @@ pub(crate) fn set_execution_state(_hold: bool) -> bool {
 pub(crate) const RESTART_SPACING: Duration = Duration::from_secs(45);
 pub(crate) const RESTART_WINDOW: Duration = Duration::from_secs(600);
 pub(crate) const MAX_RESTARTS: usize = 3;
+/// Consecutive poll failures (~30 s) after which a hung sidecar process is
+/// treated as wedged and restarted even though the child has not exited.
+pub(crate) const HUNG_AFTER: u32 = 15;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Watch {
@@ -208,7 +211,7 @@ pub(crate) enum Watch {
 /// `child_running`: the sidecar we spawned has not exited (false when we
 /// never spawned one). `history`: restart times, oldest first.
 pub(crate) fn watchdog_decision(failures: u32, child_running: bool, history: &VecDeque<Instant>, now: Instant) -> Watch {
-    if failures < UNREACHABLE_AFTER || child_running {
+    if failures < UNREACHABLE_AFTER || (child_running && failures < HUNG_AFTER) {
         return Watch::Idle;
     }
     let recent = history.iter().filter(|t| now.saturating_duration_since(**t) < RESTART_WINDOW).count();
@@ -518,6 +521,8 @@ mod tests {
         assert_eq!(watchdog_decision(2, false, &h, now), Watch::Idle);
         assert_eq!(watchdog_decision(3, true, &h, now), Watch::Idle);
         assert_eq!(watchdog_decision(3, false, &h, now), Watch::Restart);
+        assert_eq!(watchdog_decision(HUNG_AFTER - 1, true, &h, now), Watch::Idle);
+        assert_eq!(watchdog_decision(HUNG_AFTER, true, &h, now), Watch::Restart);
     }
 
     #[test]

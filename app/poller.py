@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from app.alerts import ALERTS, resolve_alert_timing
+from app.alerts import ALERTS, monotonic_now, resolve_alert_timing
 from app.analytics import resolve_o2_thresholds
 from app.models import OwletReading
 from app.owlet_client import OwletClient, is_auth_error
@@ -27,6 +27,7 @@ CUSTOM_ALERT_MIN_INTERVAL_SECONDS = 600
 
 ReadOnce = Callable[[], Awaitable[OwletReading | list[OwletReading]]]
 ConnectOnce = Callable[[], Awaitable[None]]
+ReauthOnce = Callable[[], Awaitable[bool]]
 TokenSnapshot = Callable[[], dict[str, Any]]
 
 
@@ -93,11 +94,13 @@ class Poller:
         account_id: int | None = None,
         token_snapshot: TokenSnapshot | None = None,
         connect: ConnectOnce | None = None,
+        reauth: ReauthOnce | None = None,
     ):
         self.store = store
         # Connecting happens inside the poll loop, so a failed start (no
         # network yet, Owlet outage) is retried instead of leaving no poller.
         self.connect = connect
+        self.reauth = reauth
         self._connected = connect is None
         self.consecutive_failures = 0
         self.has_succeeded = False
@@ -196,6 +199,22 @@ class Poller:
     async def _on_failure(self, exc: Exception) -> None:
         self.consecutive_failures += 1
         if is_auth_error(exc):
+            if self.reauth is not None and not self.needs_signin:
+                try:
+                    if await self.reauth():
+                        logger.info("Re-authenticated Owlet session for account_id=%s", self.account_id)
+                        self.consecutive_failures = 0
+                        self._auth_failures = 0
+                        self._connected = True
+                        return
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "Owlet re-authentication failed for account_id=%s",
+                        self.account_id,
+                        exc_info=True,
+                    )
             self._auth_failures += 1
             logger.warning(
                 "Owlet rejected the sign-in for account_id=%s (%d in a row)",
@@ -287,8 +306,10 @@ class Poller:
             _, stale_seconds = resolve_alert_timing(prefs)
             # A slow poll interval mustn't make every device look stale.
             stale_after = max(stale_seconds, 2 * self.interval_seconds + 15)
+            if self._stop.is_set():
+                return
             ALERTS.observe(
-                self.account_id, name, reading, warn, critical, time.time(),
+                self.account_id, name, reading, warn, critical, monotonic_now(),
                 stale_after=stale_after,
                 awake_chime=prefs.get("awake_chime") is True,
             )
@@ -468,6 +489,29 @@ class Poller:
         )
 
 
+def make_account_reauth(
+    store: ReadingStore, client: OwletClient, account_id: int
+) -> ReauthOnce:
+    """Re-authenticate an account using its locally stored desktop password."""
+
+    async def reauth() -> bool:
+        account = await store.get_account(account_id)
+        saved_pw = account.get("owlet_password")
+        if not isinstance(saved_pw, str) or not saved_pw:
+            return False
+        await client.reauthenticate(saved_pw)
+        await store.update_account_tokens(
+            account_id,
+            api_token=client.tokens.get("api_token"),
+            api_token_expiry=client.tokens.get("expiry"),
+            refresh_token=client.tokens.get("refresh"),
+            status="active",
+        )
+        return True
+
+    return reauth
+
+
 async def create_account_poller(
     store: ReadingStore,
     account: dict[str, Any],
@@ -504,6 +548,7 @@ async def create_account_poller(
         account_id=account_id,
         token_snapshot=lambda: client.tokens,
         connect=connect,
+        reauth=make_account_reauth(store, client, account_id),
     )
     poller.client = client
     return poller, client

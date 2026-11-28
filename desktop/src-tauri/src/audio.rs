@@ -341,6 +341,7 @@ pub(crate) fn play_chime() -> bool {
 /// Idempotent. Stops playback first, then restores what we changed.
 pub(crate) fn stop_alarm() {
     let mut guard = lock(&ALARM);
+    lock(&STATUS).using_fallback = false;
     let Some(mut active) = guard.take() else { return };
     {
         let _g = lock(&FALLBACK);
@@ -709,6 +710,7 @@ mod native {
             note_problem(&format!("selected output {} not found; using the default output", cfg.device));
         }
         let mut streams: Vec<Stream> = Vec::new();
+        let multi = sel.ids.len() > 1;
         for id in &sel.ids {
             if shared.stop.load(Ordering::SeqCst) {
                 break;
@@ -720,7 +722,8 @@ mod native {
             let dev = match dev {
                 Ok(d) => d,
                 Err(err) => {
-                    fallback(shared, &format!("could not open output {id}: {err}"));
+                    let msg = format!("could not open output {id}: {err}");
+                    if multi { note_problem(&msg) } else { fallback(shared, &msg) }
                     continue;
                 }
             };
@@ -732,7 +735,10 @@ mod native {
             }
             match Stream::open(&dev, id, &wav, data) {
                 Ok(s) => streams.push(s),
-                Err(err) => fallback(shared, &format!("WASAPI playback failed on {id}: {err}")),
+                Err(err) => {
+                    let msg = format!("WASAPI playback failed on {id}: {err}");
+                    if multi { note_problem(&msg) } else { fallback(shared, &msg) }
+                }
             }
         }
         if streams.is_empty() {
@@ -742,8 +748,11 @@ mod native {
             for s in streams.iter_mut().filter(|s| !s.failed) {
                 if let Err(err) = s.fill(data, block_align) {
                     s.failed = true;
-                    fallback(shared, &format!("playback failed mid-alarm on {}: {err}", s.id));
+                    note_problem(&format!("playback failed mid-alarm on {}: {err}", s.id));
                 }
+            }
+            if !streams.is_empty() && !streams.iter().any(|s| !s.failed) {
+                fallback(shared, "all WASAPI outputs failed mid-alarm");
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -899,5 +908,12 @@ mod tests {
         assert_eq!(sel("gone"), Selection { ids: vec!["spk".into()], device_missing: true });
         assert_eq!(select_devices("all", &[], Some("spk")).ids, vec!["spk".to_string()]);
         assert_eq!(select_devices("gone", &[], None), Selection { ids: vec![], device_missing: true });
+    }
+
+    #[test]
+    fn stop_alarm_clears_fallback_latch() {
+        lock(&STATUS).using_fallback = true;
+        stop_alarm();
+        assert!(!audio_status().using_fallback);
     }
 }

@@ -19,6 +19,9 @@ pub(crate) fn tooltip_for(state: &Value, dev: Option<&Value>) -> String {
     if state["snoozed"].as_bool() == Some(true) {
         return "Owlet \u{2014} alert snoozed".into();
     }
+    if state["acknowledged"].as_bool() == Some(true) && active == "none" {
+        return "Owlet \u{2014} alert acknowledged".into();
+    }
     if let Some(message) = state["message"].as_str() {
         return format!("Owlet \u{2014} {message}");
     }
@@ -58,6 +61,7 @@ pub(crate) fn tooltip_for(state: &Value, dev: Option<&Value>) -> String {
 /// line is kept as is. Tooltips stay under 127 characters.
 pub(crate) fn armed_tooltip(state: &Value, dev: Option<&Value>, fault: Option<&str>) -> String {
     let normal = state["snoozed"].as_bool() != Some(true)
+        && state["acknowledged"].as_bool() != Some(true)
         && state["message"].as_str().is_none()
         && !matches!(state["active_level"].as_str(), Some("red" | "amber"))
         && state["signal_lost"].as_bool() != Some(true)
@@ -220,12 +224,17 @@ mod tests {
             json!({ "active_level": "red" }),
             json!({ "active_level": "amber" }),
             json!({ "snoozed": true }),
+            json!({ "acknowledged": true, "active_level": "none" }),
             json!({ "message": "Dashboard server not responding" }),
             json!({ "signal_lost": true }),
             json!({ "collecting": false }),
         ] {
             assert_eq!(armed_tooltip(&state, Some(&dev), fault), tooltip_for(&state, Some(&dev)));
         }
+        assert_eq!(
+            tooltip_for(&json!({ "acknowledged": true, "active_level": "none" }), Some(&dev)),
+            "Owlet \u{2014} alert acknowledged"
+        );
         let stale = json!({ "stale": true });
         assert_eq!(armed_tooltip(&normal, Some(&stale), fault), "Owlet \u{2014} no recent data");
         let long = "x".repeat(300);
