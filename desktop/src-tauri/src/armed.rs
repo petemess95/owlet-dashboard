@@ -192,7 +192,7 @@ pub(crate) fn set_execution_state(_hold: bool) -> bool {
 // Sidecar watchdog
 // ---------------------------------------------------------------------------
 
-pub(crate) const RESTART_SPACING: Duration = Duration::from_secs(45);
+pub(crate) const RESTART_SPACING: Duration = Duration::from_secs(65);
 pub(crate) const RESTART_WINDOW: Duration = Duration::from_secs(600);
 pub(crate) const MAX_RESTARTS: usize = 3;
 /// Consecutive poll failures (~30 s) after which a hung sidecar process is
@@ -529,7 +529,7 @@ mod tests {
     fn watchdog_spacing_cap_and_rolling_recovery() {
         let t0 = Instant::now();
         let mut h = VecDeque::from([t0]);
-        assert_eq!(watchdog_decision(5, false, &h, t0 + Duration::from_secs(44)), Watch::Idle);
+        assert_eq!(watchdog_decision(5, false, &h, t0 + RESTART_SPACING - Duration::from_secs(1)), Watch::Idle);
         assert_eq!(watchdog_decision(5, false, &h, t0 + RESTART_SPACING), Watch::Restart);
         h.push_back(t0 + Duration::from_secs(60));
         h.push_back(t0 + Duration::from_secs(120));

@@ -26,8 +26,10 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::TcpStream;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -69,6 +71,7 @@ pub(crate) struct Shell {
     /// What the alert thread last applied; cleared to force a re-apply.
     pub(crate) applied: Mutex<AppliedState>,
     pub(crate) snooze_generation: AtomicU64,
+    pub(crate) snooze_in_flight: AtomicUsize,
     /// Latest armed verdict, `{armed, problems}`; see armed.rs.
     pub(crate) armed: Mutex<Value>,
     /// Last fullscreen-app detection, written by the alert thread after each
@@ -94,6 +97,7 @@ impl Default for Shell {
                 last_seen: None,
             }),
             snooze_generation: AtomicU64::new(0),
+            snooze_in_flight: AtomicUsize::new(0),
             armed: Mutex::new(armed::pending_verdict()),
             game_detected: AtomicBool::new(false),
             game_behaviour: AtomicBool::new(false),
@@ -103,10 +107,12 @@ impl Default for Shell {
 
 impl Shell {
     pub(crate) fn poll_state(&self, generation: u64) -> Option<MutexGuard<'_, AppliedState>> {
-        let applied = self.applied.lock().unwrap();
+        let applied = self.applied.lock().unwrap_or_else(|p| p.into_inner());
         // Keep this lock through all UI/audio effects: snooze cannot finish
         // between validation and starting an old alert.
-        (self.snooze_generation.load(Ordering::SeqCst) == generation).then_some(applied)
+        (self.snooze_in_flight.load(Ordering::SeqCst) == 0
+            && self.snooze_generation.load(Ordering::SeqCst) == generation)
+            .then_some(applied)
     }
 
     pub(crate) fn armed_verdict(&self) -> Value {
@@ -124,11 +130,44 @@ impl Shell {
     }
 
     pub(crate) fn snooze(&self, action: impl FnOnce(&mut AppliedState)) {
-        let mut applied = self.applied.lock().unwrap();
+        let mut applied = self.applied.lock().unwrap_or_else(|p| p.into_inner());
         self.snooze_generation.fetch_add(1, Ordering::SeqCst);
         action(&mut applied);
         // Also discard GETs begun while the POST was still in flight.
         self.snooze_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Run a local silence/acknowledge action whose HTTP POST must not hold
+    /// `applied` (H7) while still rejecting any poll started before or during it.
+    pub(crate) fn snooze_async_post<T>(
+        &self,
+        local: impl Fn(&mut AppliedState),
+        post: impl FnOnce() -> T,
+        on_done: impl FnOnce(&mut AppliedState, &T),
+    ) -> T {
+        struct InFlight<'a> {
+            gen: &'a AtomicU64,
+            flag: &'a AtomicUsize,
+        }
+        impl Drop for InFlight<'_> {
+            fn drop(&mut self) {
+                self.gen.fetch_add(1, Ordering::SeqCst);
+                self.flag.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.snooze_in_flight.fetch_add(1, Ordering::SeqCst);
+        self.snooze_generation.fetch_add(1, Ordering::SeqCst);
+        let _guard = InFlight { gen: &self.snooze_generation, flag: &self.snooze_in_flight };
+        if let Ok(mut applied) = self.applied.try_lock() {
+            local(&mut applied);
+        }
+        let res = post();
+        {
+            let mut applied = self.applied.lock().unwrap_or_else(|p| p.into_inner());
+            local(&mut applied);
+            on_done(&mut applied, &res);
+        }
+        res
     }
 }
 
@@ -146,10 +185,23 @@ pub(crate) fn log_line(msg: &str) {
     }
 }
 
+#[cfg(windows)]
+fn kill_process_tree(pid: u32) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+#[cfg(not(windows))]
+fn kill_process_tree(_pid: u32) {}
+
 fn kill_sidecar(app: &AppHandle) {
     let current = app.state::<ServerProcess>().0.lock().unwrap_or_else(|p| p.into_inner()).take();
     if let Some(sidecar) = current {
         log_line("stopping sidecar");
+        kill_process_tree(sidecar.child.pid());
         let _ = sidecar.child.kill();
     }
 }
@@ -162,12 +214,16 @@ pub(crate) fn spawn_sidecar(app: &AppHandle) -> Result<(), Box<dyn std::error::E
     if let Some(old) = previous {
         if !old.exited.load(Ordering::SeqCst) {
             log_line("stopping previous sidecar before respawn");
+            kill_process_tree(old.child.pid());
             let _ = old.child.kill();
             for _ in 0..20 {
                 if old.exited.load(Ordering::SeqCst) && TcpStream::connect(SERVER_ADDR).is_err() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
+            }
+            if TcpStream::connect(SERVER_ADDR).is_ok() {
+                log_line("previous sidecar port still open after kill");
             }
         }
     }

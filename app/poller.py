@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from app.alerts import ALERTS, monotonic_now, resolve_alert_timing
 from app.analytics import resolve_o2_thresholds
 from app.models import OwletReading
-from app.owlet_client import OwletClient, is_auth_error
+from app.owlet_client import OwletClient, is_auth_error, is_credential_error
 from app.quality import FrozenVitalsDetector, is_offline_reading
 from app.store import ReadingStore
 
@@ -136,8 +136,13 @@ class Poller:
         self._stop.set()
         if self._task:
             self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
+            try:
                 await asyncio.wait_for(asyncio.shield(self._task), timeout=drain_timeout)
+            except asyncio.TimeoutError:
+                pass
+            except asyncio.CancelledError:
+                if not self._task.cancelled():
+                    raise
         if self.account_id is not None:
             ALERTS.forget_account(self.account_id)
 
@@ -199,22 +204,26 @@ class Poller:
     async def _on_failure(self, exc: Exception) -> None:
         self.consecutive_failures += 1
         if is_auth_error(exc):
-            if self.reauth is not None and not self.needs_signin:
+            if self.reauth is not None:
                 try:
                     if await self.reauth():
                         logger.info("Re-authenticated Owlet session for account_id=%s", self.account_id)
                         self.consecutive_failures = 0
                         self._auth_failures = 0
+                        self.needs_signin = False
+                        self._signin_reported = False
                         self._connected = True
                         return
                 except asyncio.CancelledError:
                     raise
-                except Exception:
+                except Exception as reauth_exc:
                     logger.warning(
                         "Owlet re-authentication failed for account_id=%s",
                         self.account_id,
                         exc_info=True,
                     )
+                    if not is_credential_error(reauth_exc):
+                        return
             self._auth_failures += 1
             logger.warning(
                 "Owlet rejected the sign-in for account_id=%s (%d in a row)",
@@ -500,13 +509,18 @@ def make_account_reauth(
         if not isinstance(saved_pw, str) or not saved_pw:
             return False
         await client.reauthenticate(saved_pw)
-        await store.update_account_tokens(
-            account_id,
-            api_token=client.tokens.get("api_token"),
-            api_token_expiry=client.tokens.get("expiry"),
-            refresh_token=client.tokens.get("refresh"),
-            status="active",
-        )
+        try:
+            await store.update_account_tokens(
+                account_id,
+                api_token=client.tokens.get("api_token"),
+                api_token_expiry=client.tokens.get("expiry"),
+                refresh_token=client.tokens.get("refresh"),
+                status="active",
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Could not save refreshed Owlet tokens for account_id=%s", account_id)
         return True
 
     return reauth
@@ -533,13 +547,18 @@ async def create_account_poller(
     async def connect() -> None:
         await client.connect()
         client.discard_password()
-        await store.update_account_tokens(
-            account_id,
-            api_token=client.tokens.get("api_token"),
-            api_token_expiry=client.tokens.get("expiry"),
-            refresh_token=client.tokens.get("refresh"),
-            status="active",
-        )
+        try:
+            await store.update_account_tokens(
+                account_id,
+                api_token=client.tokens.get("api_token"),
+                api_token_expiry=client.tokens.get("expiry"),
+                refresh_token=client.tokens.get("refresh"),
+                status="active",
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Could not save Owlet tokens for account_id=%s", account_id)
 
     poller = Poller(
         store=store,

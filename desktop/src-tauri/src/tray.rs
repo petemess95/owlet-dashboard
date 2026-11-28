@@ -9,9 +9,13 @@ use crate::{launcher_url, Shell};
 pub(crate) const TRAY_ID: &str = "main";
 
 pub(crate) fn set_tooltip(app: &AppHandle, text: &str) {
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let _ = tray.set_tooltip(Some(text));
-    }
+    let app_handle = app.clone();
+    let owned = text.to_string();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(tray) = app_handle.tray_by_id(TRAY_ID) {
+            let _ = tray.set_tooltip(Some(owned.as_str()));
+        }
+    });
 }
 
 pub(crate) fn tooltip_for(state: &Value, dev: Option<&Value>) -> String {
@@ -80,19 +84,37 @@ pub(crate) fn snooze_label(secs: u64) -> String {
 
 /// Called by the alert thread only when the configured length changes.
 pub(crate) fn set_snooze_label(app: &AppHandle, secs: u64) {
-    if let Some(item) = app.state::<Shell>().snooze_item.lock().unwrap().as_ref() {
-        let _ = item.set_text(snooze_label(secs));
-    }
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(item) = app_handle
+            .state::<Shell>()
+            .snooze_item
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            let _ = item.set_text(snooze_label(secs));
+        }
+    });
 }
 
 pub(crate) fn sync_widget_toggle(app: &AppHandle) {
-    let visible = app
-        .get_webview_window("widget")
-        .and_then(|w| w.is_visible().ok())
-        .unwrap_or(false);
-    if let Some(item) = app.state::<Shell>().widget_toggle.lock().unwrap().as_ref() {
-        let _ = item.set_text(if visible { "Hide widget" } else { "Show widget" });
-    }
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let visible = app_handle
+            .get_webview_window("widget")
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+        if let Some(item) = app_handle
+            .state::<Shell>()
+            .widget_toggle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            let _ = item.set_text(if visible { "Hide widget" } else { "Show widget" });
+        }
+    });
 }
 
 pub(crate) fn build_tray(app: &tauri::App) -> tauri::Result<()> {

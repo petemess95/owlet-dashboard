@@ -5,10 +5,9 @@
 //! that order, then one key named by its `KeyboardEvent.code`, joined by `+`
 //! ("Ctrl+Shift+KeyS", "Alt+F9"). At least one modifier, except F1-F24.
 //!
-//! Safety: the only alert-affecting action is snooze, and it goes through
-//! `commands::do_snooze` exactly like the tray item. Only key presses act;
-//! releases, auto-repeat and registration itself never do. Acknowledge and
-//! click-through are placeholders that only write a log line.
+//! Safety: only snooze and acknowledge affect alerts, going through
+//! `commands::do_snooze` / `commands::do_acknowledge` like the tray items.
+//! Only key presses act; releases, auto-repeat and registration never do.
 
 use std::collections::HashMap;
 use std::str::FromStr;

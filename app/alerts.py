@@ -37,6 +37,7 @@ TEST_MAX_SECONDS = 120
 ACK_GRACE_SECONDS = 180  # silence kept after recovery while acknowledged
 ACK_MAX_SECONDS = 600  # hard cap on an acknowledge, from when it was pressed
 TEST_SERIAL = "TEST"
+FUTURE_TIMESTAMP_SLACK_SECONDS = 120.0
 # Soft "awake" chime: at most one per device in this window, measured from the
 # last event that fired. It never touches the oxygen alert state.
 AWAKE_MIN_INTERVAL_SECONDS = 300
@@ -129,6 +130,7 @@ class DeviceAlertTracker:
     _amber_out: int = 0
     _red_out: int = 0
     _last_sample_key: tuple[Any, ...] | None = field(default=None, repr=False)
+    _last_rejected_ts: datetime | None = field(default=None, repr=False)
     _warned_missing_timestamp: bool = field(default=False, repr=False)
     # Soft awake event (separate from the oxygen alert state above).
     _last_observe_new: bool = field(default=False, repr=False)
@@ -159,24 +161,42 @@ class DeviceAlertTracker:
         raw = reading.raw or {}
         crit_flag = raw_flag_active(raw, *CRIT_FLAGS)
         low_flag = raw_flag_active(raw, *LOW_FLAGS)
-        if reading.timestamp_synthesized:
-            sample_key = ("vitals", reading.oxygen_saturation, reading.heart_rate,
-                          crit_flag, low_flag, reading.charging,
-                          reading.sock_off, reading.sock_disconnected)
-            if not self._warned_missing_timestamp:
+        vitals_key = ("vitals", reading.oxygen_saturation, reading.heart_rate,
+                      crit_flag, low_flag, reading.charging,
+                      reading.sock_off, reading.sock_disconnected)
+        rec_utc = _to_utc(reading.recorded_at)
+        future_untrusted = (
+            not reading.timestamp_synthesized
+            and rec_utc.timestamp() > now + FUTURE_TIMESTAMP_SLACK_SECONDS
+        )
+        if reading.timestamp_synthesized or future_untrusted:
+            sample_key = vitals_key
+            if reading.timestamp_synthesized and not self._warned_missing_timestamp:
                 logger.warning(
                     "Missing Owlet timestamp for account_id=%s device=%s; deduplicating alert samples by vitals and flags",
                     self.account_id, self.device_serial,
                 )
                 self._warned_missing_timestamp = True
             duplicate = sample_key == self._last_sample_key
+            if not duplicate:
+                self._last_rejected_ts = None
         else:
             sample_key = ("timestamp", reading.recorded_at)
-            out_of_order = (
-                self.recorded_at is not None
-                and _to_utc(reading.recorded_at) <= _to_utc(self.recorded_at)
-            )
-            duplicate = (sample_key == self._last_sample_key) or out_of_order
+            cur_utc = _to_utc(self.recorded_at) if self.recorded_at is not None else None
+            if cur_utc is not None and rec_utc < cur_utc:
+                if self._last_rejected_ts is not None and rec_utc > self._last_rejected_ts:
+                    # Consecutive advancing timestamps below a prior clock jump: re-baseline.
+                    duplicate = False
+                    self._last_rejected_ts = None
+                else:
+                    duplicate = True
+                    self._last_rejected_ts = rec_utc
+            else:
+                duplicate = (sample_key == self._last_sample_key) or (
+                    cur_utc is not None and rec_utc == cur_utc
+                )
+                if not duplicate:
+                    self._last_rejected_ts = None
         self._last_observe_new = not duplicate
         self.last_observed_wall = now
         self.warn_threshold = warn
@@ -184,7 +204,8 @@ class DeviceAlertTracker:
         self.stale_after = stale_after
         if not duplicate:
             self._last_sample_key = sample_key
-            self.recorded_at = reading.recorded_at
+            if not future_untrusted:
+                self.recorded_at = reading.recorded_at
             self.last_new_reading_wall = now
         self.heart_rate = reading.heart_rate if reading.heart_rate and reading.heart_rate > 0 else None
 
@@ -338,11 +359,13 @@ class _UserAlerts:
     snoozed_until: float | None = None
     snoozed_level: str | None = None
     snoozed_test_only: bool = False
+    snoozed_devices: dict[tuple[int, str], str] = field(default_factory=dict)
     test_level: str | None = None
     test_until: float | None = None
     acknowledged_at: float | None = None
     acknowledged_level: str | None = None
     acknowledged_test_only: bool = False
+    acknowledged_devices: dict[tuple[int, str], str] = field(default_factory=dict)
     recovered_at: float | None = None
 
     def ack_until(self) -> float | None:
@@ -356,10 +379,32 @@ class _UserAlerts:
     def clear_ack(self) -> None:
         self.acknowledged_at = self.acknowledged_level = self.recovered_at = None
         self.acknowledged_test_only = False
+        self.acknowledged_devices.clear()
 
     def clear_snooze(self) -> None:
         self.snoozed_until = self.snoozed_level = None
         self.snoozed_test_only = False
+        self.snoozed_devices.clear()
+
+
+def _device_levels(devices: list[dict[str, Any]]) -> dict[tuple[int, str], str]:
+    return {
+        (int(d["account_id"]), str(d["device_serial"])): str(d["level"])
+        for d in devices
+        if d.get("device_serial") != TEST_SERIAL and d["level"] != "none"
+    }
+
+
+def _device_broke_through(
+    devices: list[dict[str, Any]], silenced: dict[tuple[int, str], str]
+) -> bool:
+    if not silenced:
+        return False
+    return any(
+        _RANK[str(d["level"])] > _RANK[silenced.get((int(d["account_id"]), str(d["device_serial"])), "none")]
+        for d in devices
+        if d.get("device_serial") != TEST_SERIAL and d["level"] != "none"
+    )
 
 
 class AlertMonitor:
@@ -434,6 +479,13 @@ class AlertMonitor:
             user.clear_ack()
             user.clear_snooze()
 
+    def clear_all_silence(self) -> None:
+        """Clear ack, snooze, and test alerts for every user (e.g. desktop reset)."""
+        for user in self.users.values():
+            user.clear_ack()
+            user.clear_snooze()
+            user.test_level = user.test_until = None
+
     def snooze(
         self, user_id: int, account_ids: list[int] | None, now: float,
         *, snooze_seconds: int = SNOOZE_SECONDS,
@@ -445,7 +497,7 @@ class AlertMonitor:
             return None
         real_level = _real_worst(devices)
         user = self._user(user_id)
-        self._update_ack(user, level, now, real_level=real_level)
+        self._update_ack(user, level, now, real_level=real_level, devices=devices)
         until = now + secs
         ack_until = user.ack_until()
         if ack_until is not None:
@@ -454,6 +506,7 @@ class AlertMonitor:
         user.snoozed_until = until
         user.snoozed_level = level
         user.snoozed_test_only = (real_level == "none")
+        user.snoozed_devices = _device_levels(devices)
         return user.snoozed_until
 
     def acknowledge(self, user_id: int, account_ids: list[int] | None, now: float) -> float | None:
@@ -468,17 +521,28 @@ class AlertMonitor:
         user.acknowledged_at = now
         user.acknowledged_level = level
         user.acknowledged_test_only = (real_level == "none")
+        user.acknowledged_devices = _device_levels(devices)
         user.recovered_at = None
         user.clear_snooze()
         return user.ack_until()
 
     def _update_ack(
-        self, user: _UserAlerts, level: str, now: float, *, real_level: str = "none"
+        self,
+        user: _UserAlerts,
+        level: str,
+        now: float,
+        *,
+        real_level: str = "none",
+        devices: list[dict[str, Any]] | None = None,
     ) -> None:
         """Apply the acknowledge ending rules for the current level."""
         if user.acknowledged_at is None:
             return
         if user.acknowledged_test_only and real_level != "none":
+            user.clear_ack()
+            user.clear_snooze()
+            return
+        if devices is not None and _device_broke_through(devices, user.acknowledged_devices):
             user.clear_ack()
             user.clear_snooze()
             return
@@ -548,14 +612,15 @@ class AlertMonitor:
             if t.awake_event_id is not None and (allowed is None or key[0] in allowed)
         ]
         user = self._user(user_id)
-        self._update_ack(user, level, now, real_level=real_level)
+        self._update_ack(user, level, now, real_level=real_level, devices=devices)
         acknowledged = user.acknowledged_at is not None
         ack_until = user.ack_until()
         if user.snoozed_until is not None:
             expired = now >= user.snoozed_until
             escalated = _RANK[level] > _RANK[user.snoozed_level or "none"]
             real_broke_test = user.snoozed_test_only and real_level != "none"
-            if expired or escalated or real_broke_test or level == "none":
+            device_broke = _device_broke_through(devices, user.snoozed_devices)
+            if expired or escalated or real_broke_test or device_broke or level == "none":
                 user.clear_snooze()
         snoozed = user.snoozed_until is not None
         return {

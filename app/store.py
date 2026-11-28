@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import UTC, datetime, timedelta
@@ -101,7 +102,7 @@ class ReadingStore:
         lock out the 5s poller writes (or vice versa)."""
         return _WALConnection(self.db_path)
 
-    async def init(self) -> None:
+    async def init(self, *, run_backfills: bool = True) -> None:
         if self._schema_ready:
             return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -233,10 +234,25 @@ class ReadingStore:
                 """
             )
             await self._ensure_account_schema(db)
-            await self._ensure_notification_backfill(db)
-            await self._ensure_frozen_vitals_backfill(db)
+            if run_backfills:
+                await self._ensure_notification_backfill(db)
+                await self._ensure_frozen_vitals_backfill(db)
             await db.commit()
         self._schema_ready = True
+
+    async def run_deferred_backfills(self) -> None:
+        """Run non-blocking schema data backfills after startup begins serving."""
+        if not self._schema_ready:
+            return
+        try:
+            async with self._connect() as db:
+                await self._ensure_notification_backfill(db)
+                await self._ensure_frozen_vitals_backfill(db)
+                await db.commit()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Deferred database backfill failed")
 
     async def _ensure_account_schema(self, db: aiosqlite.Connection) -> None:
         await self._ensure_account_preference_schema(db)
@@ -1634,7 +1650,11 @@ class ReadingStore:
         )
         frozen_ids: list[int] = []
         detector, current = FrozenVitalsDetector(), None
+        scanned = 0
         async for row_id, account_id, serial, recorded_at, hr, spo2, raw_json in cursor:
+            scanned += 1
+            if scanned % 1000 == 0:
+                await asyncio.sleep(0)
             if (account_id, serial) != current:
                 detector, current = FrozenVitalsDetector(), (account_id, serial)
             try:
@@ -1657,6 +1677,8 @@ class ReadingStore:
                 f"WHERE id IN ({','.join('?' * len(chunk))})",
                 chunk,
             )
+            await db.commit()
+            await asyncio.sleep(0)
         if frozen_ids:
             logger.info("Marked %d stored readings as frozen vitals (base station off)", len(frozen_ids))
         return len(frozen_ids)

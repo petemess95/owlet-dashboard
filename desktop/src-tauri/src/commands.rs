@@ -43,18 +43,21 @@ pub(crate) fn do_toggle_widget(app: &AppHandle) {
 pub(crate) fn do_snooze(app: &AppHandle) {
     let shell = app.state::<Shell>();
     let secs = shell.snooze_secs();
-    shell.snooze(|applied| {
-        // Silence locally before doing any HTTP, including when the server is
-        // down. Preserve the previous level for an amber disconnection warning.
-        hide_overlay(app);
-        stop_alarm();
-        applied.key.clear();
-        applied.snoozed_until = Some(Instant::now() + Duration::from_secs(secs));
-        if let Err(err) = http_json("POST", "/api/alert/snooze", None) {
-            log_line(&format!("snooze failed: {err}"));
-        }
-        // The next fresh poll always re-applies, even if the POST failed.
-    });
+    // Silence locally before doing any HTTP or waiting on `applied`.
+    hide_overlay(app);
+    stop_alarm();
+    shell.snooze_async_post(
+        |applied| {
+            applied.key.clear();
+            applied.snoozed_until = Some(Instant::now() + Duration::from_secs(secs));
+        },
+        || {
+            if let Err(err) = http_json("POST", "/api/alert/snooze", None) {
+                log_line(&format!("snooze failed: {err}"));
+            }
+        },
+        |_applied, _| {},
+    );
 }
 
 /// "I'm checking": silence every overlay and the alarm, then POST
@@ -73,22 +76,27 @@ pub(crate) fn do_acknowledge(app: &AppHandle) {
     );
 }
 
-/// The testable body of `do_acknowledge`: everything runs inside
-/// `Shell::snooze`, so a poll begun before (or during the POST) is discarded.
+/// The testable body of `do_acknowledge`: silences immediately without waiting
+/// on `applied`, then rejects any poll started before or during the POST.
 pub(crate) fn acknowledge_on(
     shell: &Shell,
     silence: impl FnOnce(),
     post: impl FnOnce() -> Result<Value, String>,
 ) {
     let secs = shell.snooze_secs();
-    shell.snooze(|applied| {
-        silence();
-        applied.key.clear();
-        if let Err(err) = post() {
-            log_line(&format!("acknowledge failed, snoozing {secs} s instead: {err}"));
-            applied.snoozed_until = Some(Instant::now() + Duration::from_secs(secs));
-        }
-    });
+    silence();
+    let _ = shell.snooze_async_post(
+        |applied| {
+            applied.key.clear();
+        },
+        post,
+        |applied, res| {
+            if let Err(err) = res {
+                log_line(&format!("acknowledge failed, snoozing {secs} s instead: {err}"));
+                applied.snoozed_until = Some(Instant::now() + Duration::from_secs(secs));
+            }
+        },
+    );
 }
 
 /// Click-through hotkey (and tray/menu): toggles the widget's ghost mode.

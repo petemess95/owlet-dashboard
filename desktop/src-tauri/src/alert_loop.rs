@@ -59,43 +59,52 @@ pub(crate) fn alert_loop(app: AppHandle) {
         // (awake_event_id, active_level) of this poll, only when it succeeded.
         let mut chime_poll: Option<(Option<i64>, String)> = None;
         let generation = app.state::<Shell>().snooze_generation.load(Ordering::SeqCst);
-        match http_json("GET", "/api/alert-state", None) {
-            Ok(state) => {
-                if failures >= FAILS_BEFORE_GIVING_UP {
-                    // The widget may be showing a webview error page from
-                    // while the server was down: reload it.
-                    if let Some(w) = app.get_webview_window("widget") {
-                        let _ = w.eval("location.reload()");
+        let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match http_json("GET", "/api/alert-state", None) {
+                Ok(state) => {
+                    if failures >= FAILS_BEFORE_GIVING_UP {
+                        // The widget may be showing a webview error page from
+                        // while the server was down: reload it.
+                        if let Some(w) = app.get_webview_window("widget") {
+                            let _ = w.eval("location.reload()");
+                        }
+                    }
+                    failures = 0;
+                    if let Some(secs) = snooze_seconds_of(&state) {
+                        let old = app.state::<Shell>().snooze_seconds.swap(secs, Ordering::SeqCst);
+                        if old != secs {
+                            set_snooze_label(&app, secs);
+                        }
+                    }
+                    apply_state(&app, &state, generation);
+                    chime_poll = Some((
+                        state["awake_event_id"].as_i64(),
+                        state["active_level"].as_str().unwrap_or("none").to_string(),
+                    ));
+                    tracker.last_state = Some(state);
+                }
+                Err(err) => {
+                    failures += 1;
+                    if failures == FAILS_BEFORE_GIVING_UP {
+                        log_line(&format!("alert-state unreachable: {err}"));
+                    }
+                    if failures >= FAILS_BEFORE_GIVING_UP {
+                        let shell = app.state::<Shell>();
+                        if let Some(mut applied) = shell.poll_state(generation) {
+                            let mut state = unreachable_state(&applied, Instant::now());
+                            state["snooze_seconds"] = json!(shell.snooze_secs());
+                            apply_ui(&app, &state, &mut applied);
+                        };
                     }
                 }
-                failures = 0;
-                if let Some(secs) = snooze_seconds_of(&state) {
-                    let old = app.state::<Shell>().snooze_seconds.swap(secs, Ordering::SeqCst);
-                    if old != secs {
-                        set_snooze_label(&app, secs);
-                    }
-                }
-                apply_state(&app, &state, generation);
-                chime_poll = Some((
-                    state["awake_event_id"].as_i64(),
-                    state["active_level"].as_str().unwrap_or("none").to_string(),
-                ));
-                tracker.last_state = Some(state);
             }
-            Err(err) => {
-                failures += 1;
-                if failures == FAILS_BEFORE_GIVING_UP {
-                    log_line(&format!("alert-state unreachable: {err}"));
-                }
-                if failures >= FAILS_BEFORE_GIVING_UP {
-                    let shell = app.state::<Shell>();
-                    if let Some(mut applied) = shell.poll_state(generation) {
-                        let mut state = unreachable_state(&applied, Instant::now());
-                        state["snooze_seconds"] = json!(shell.snooze_secs());
-                        apply_ui(&app, &state, &mut applied);
-                    };
-                }
-            }
+        }));
+        if polled.is_err() {
+            log_line("alert poll/apply panicked");
+            app.state::<Shell>().set_armed_verdict(serde_json::json!({
+                "armed": false,
+                "problems": [{ "code": "server", "text": "Alert loop recovered from an error" }],
+            }));
         }
         // After the alert has been applied, so these checks never delay it.
         // A panic here must not stop the alert loop; it reports "not armed".
@@ -261,8 +270,6 @@ pub(crate) fn apply_ui(app: &AppHandle, state: &Value, applied: &mut AppliedStat
         .find(|d| d["level"].as_str() == Some(level) && level != "none" && d["signal_lost"].as_bool() == Some(true))
         .or_else(|| devices.iter().find(|d| d["level"].as_str() == Some(level) && level != "none"))
         .or_else(|| devices.first());
-    let fault = first_fault(&app.state::<Shell>().armed_verdict());
-    set_tooltip(app, &armed_tooltip(state, dev, fault.as_deref()));
     // Tell the controller poller (short lock, never blocks on XInput).
     crate::controller::publish(&active);
     // Game behaviour from the previous poll's detection; only ever widens
@@ -300,6 +307,8 @@ pub(crate) fn apply_ui(app: &AppHandle, state: &Value, applied: &mut AppliedStat
         }
         stop_alarm();
     }
+    let fault = first_fault(&app.state::<Shell>().armed_verdict());
+    set_tooltip(app, &armed_tooltip(state, dev, fault.as_deref()));
     // After the alarm and overlay: amber/red makes the widget clickable and
     // opaque. Only queues window calls (never waits on the main thread), and
     // a panic here can't stop the alert loop.
@@ -453,5 +462,19 @@ mod tests {
         let payload = overlay_payload(&state, None, target);
         assert_eq!(payload["level"], "amber");
         assert_eq!(payload["message"], "Dashboard server not responding");
+    }
+
+    #[test]
+    fn shell_applied_recovers_after_panic_poisoning() {
+        let shell = Arc::new(Shell::default());
+        let poisoned = shell.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.applied.lock().unwrap();
+            panic!("simulated UI panic while holding applied lock");
+        })
+        .join();
+        let gen = shell.snooze_generation.load(Ordering::SeqCst);
+        let guard = shell.poll_state(gen);
+        assert!(guard.is_some());
     }
 }

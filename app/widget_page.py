@@ -653,10 +653,16 @@ WIDGET_HTML = r"""<!doctype html>
   function refresh() {
     pollArmed();
     var seq = ++reqSeq;
-    return fetch("/api/alert-state", { credentials: "same-origin", cache: "no-store" })
+    var ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 4000) : null;
+    return fetch("/api/alert-state", {
+      credentials: "same-origin",
+      cache: "no-store",
+      signal: ctrl ? ctrl.signal : undefined,
+    })
       .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
-      .then(function (j) { if (seq !== reqSeq) return; last = j; lastAt = Date.now(); failed = false; observe(j); render(); })
-      .catch(function () { if (seq !== reqSeq) return; failed = true; render(); });
+      .then(function (j) { if (timer) clearTimeout(timer); if (seq !== reqSeq) return; last = j; lastAt = Date.now(); failed = false; observe(j); render(); })
+      .catch(function () { if (timer) clearTimeout(timer); if (seq !== reqSeq) return; failed = true; render(); });
   }
 
   render();

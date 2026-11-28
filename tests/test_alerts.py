@@ -1404,3 +1404,60 @@ def test_clear_user_silence_resets_ack_and_snooze():
     s = m.state(1, [1], False, T0 + 25)
     assert s["acknowledged"] is False
     assert s["snoozed"] is False
+
+
+def test_future_timestamp_does_not_silence_real_alerts():
+    t_now = BASE.timestamp()
+    t = DeviceAlertTracker(1, "AC1")
+    t.observe(reading(0, 97), 90, 86, t_now)
+    # One clock-skewed reading 6 hours in the future must not freeze recorded_at.
+    t.observe(reading(2160, 97), 90, 86, t_now + 10)
+    assert t.recorded_at == reading(0, 97).recorded_at
+    # Normal timestamped low readings afterwards still escalate to red.
+    t.observe(reading(1, 80), 90, 86, t_now + 20)
+    t.observe(reading(2, 80), 90, 86, t_now + 30)
+    assert t.level == "red"
+    assert not t.is_stale(t_now + 35)
+
+
+def test_backward_clock_step_stream_rebaselines_and_alerts():
+    t = DeviceAlertTracker(1, "AC1")
+    t.observe(reading(0, 97), 90, 86, T0)
+    # Clock jumps forward slightly (+90s, inside future slack), then drops back.
+    t.observe(reading(9, 97), 90, 86, T0 + 10)
+    # First older sample is treated as an out-of-order replay.
+    t.observe(reading(2, 80), 90, 86, T0 + 20)
+    assert t.level == "none"
+    # Second advancing sample below the prior jump re-baselines the stream, third hits red.
+    t.observe(reading(3, 80), 90, 86, T0 + 30)
+    assert t.level == "none"
+    t.observe(reading(4, 80), 90, 86, T0 + 40)
+    assert t.level == "red"
+
+
+def test_acknowledge_and_snooze_break_through_for_second_device():
+    m = AlertMonitor()
+    # Device 1 goes red and is acknowledged.
+    m.observe(1, "Baby 1", OwletReading(device_serial="AC1", recorded_at=datetime.fromtimestamp(T0, UTC), oxygen_saturation=80, heart_rate=130), 90, 86, T0)
+    m.observe(1, "Baby 1", OwletReading(device_serial="AC1", recorded_at=datetime.fromtimestamp(T0 + 5, UTC), oxygen_saturation=80, heart_rate=130), 90, 86, T0 + 5)
+    assert m.acknowledge(1, [1, 2], T0 + 6) is not None
+    assert m.state(1, [1, 2], True, T0 + 7)["active_level"] == "none"
+
+    # Device 2 (second baby) then goes red: must break through Device 1's acknowledge.
+    m.observe(2, "Baby 2", OwletReading(device_serial="AC2", recorded_at=datetime.fromtimestamp(T0 + 10, UTC), oxygen_saturation=80, heart_rate=130), 90, 86, T0 + 10)
+    m.observe(2, "Baby 2", OwletReading(device_serial="AC2", recorded_at=datetime.fromtimestamp(T0 + 15, UTC), oxygen_saturation=80, heart_rate=130), 90, 86, T0 + 15)
+    s = m.state(1, [1, 2], True, T0 + 16)
+    assert s["acknowledged"] is False
+    assert s["active_level"] == "red"
+
+    # Same for snooze: Device 1 snoozed, Device 2 escalates -> breaks through snooze.
+    m2 = AlertMonitor()
+    m2.observe(1, "Baby 1", OwletReading(device_serial="AC1", recorded_at=datetime.fromtimestamp(T0, UTC), oxygen_saturation=88, heart_rate=130), 90, 86, T0)
+    m2.observe(1, "Baby 1", OwletReading(device_serial="AC1", recorded_at=datetime.fromtimestamp(T0 + 5, UTC), oxygen_saturation=88, heart_rate=130), 90, 86, T0 + 5)
+    assert m2.snooze(1, [1, 2], T0 + 6, snooze_seconds=60) is not None
+    assert m2.state(1, [1, 2], True, T0 + 7)["snoozed"] is True
+    m2.observe(2, "Baby 2", OwletReading(device_serial="AC2", recorded_at=datetime.fromtimestamp(T0 + 10, UTC), oxygen_saturation=88, heart_rate=130), 90, 86, T0 + 10)
+    m2.observe(2, "Baby 2", OwletReading(device_serial="AC2", recorded_at=datetime.fromtimestamp(T0 + 15, UTC), oxygen_saturation=88, heart_rate=130), 90, 86, T0 + 15)
+    s2 = m2.state(1, [1, 2], True, T0 + 16)
+    assert s2["snoozed"] is False
+    assert s2["active_level"] == "amber"

@@ -337,3 +337,56 @@ def test_frozen_vitals_detector_tracks_devices_independently():
         marked_b = detector.mark(r_b)
     assert marked_a.vitals_frozen is True
     assert marked_b.vitals_frozen is False
+
+
+@pytest.mark.asyncio
+async def test_reauth_transient_network_error_does_not_wedge_needs_signin():
+    store = FakeStore()
+    reauth_calls = 0
+
+    async def read_once():
+        if reauth_calls < 5:
+            raise OwletAuthenticationError("token expired")
+        poller._stop.set()
+        return OwletReading(
+            device_serial="S1",
+            recorded_at=datetime(2026, 11, 14, 1, 0, 0, tzinfo=UTC),
+            oxygen_saturation=98,
+            heart_rate=125,
+        )
+
+    async def reauth():
+        nonlocal reauth_calls
+        reauth_calls += 1
+        if reauth_calls <= 4:
+            raise ConnectionError("temporary network blip")
+        return True
+
+    poller = Poller(store, read_once=read_once, interval_seconds=0, account_id=1, reauth=reauth)
+    poller._retry_delay = lambda: 0  # type: ignore[method-assign]
+    await poller._run()
+    assert reauth_calls == 5
+    assert poller.needs_signin is False
+    assert poller.has_succeeded is True
+
+
+@pytest.mark.asyncio
+async def test_owlet_client_reauthenticate_preserves_tokens_on_failure():
+    client = OwletClient(
+        email="a@b.c",
+        region="world",
+        api_token="old-tok",
+        api_token_expiry=9999999999.0,
+        refresh_token="old-ref",
+    )
+
+    async def fail_connect():
+        raise ConnectionError("offline")
+
+    client.connect = fail_connect  # type: ignore[method-assign]
+    with pytest.raises(ConnectionError):
+        await client.reauthenticate("secret-pw")
+    assert client.password is None
+    assert client.api._auth_token == "old-tok"
+    assert client.api._refresh == "old-ref"
+    await client.close()

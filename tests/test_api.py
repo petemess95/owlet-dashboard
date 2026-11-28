@@ -1078,8 +1078,6 @@ async def test_share_link_serves_read_only_dashboard_and_api_without_basic_auth(
     )
     token = "share-token-with-enough-length"
     settings = _test_settings(
-        owlet_basic_auth_username="parent",
-        owlet_basic_auth_password="secret-pass",
         owlet_share_token=token,
     )
     auth = AuthStore(store.db_path)

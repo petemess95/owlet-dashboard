@@ -1184,3 +1184,39 @@ test('widget discards stale out-of-order refresh responses', async () => {
   await flush();
   assert.equal(element('spo2').innerHTML, '99<small>%</small>');
 });
+
+test('widget fetch timeout marks hung server as unresponsive', async () => {
+  const elements = new Map();
+  const element = (id) => {
+    if (!elements.has(id)) elements.set(id, {
+      className: '', textContent: '', innerHTML: '', hidden: false, title: '',
+      style: { setProperty() {} }, setAttribute() {},
+    });
+    return elements.get(id);
+  };
+  const timers = [];
+  const intervals = new Map();
+  vm.runInNewContext(script('app/widget_page.py'), {
+    window: { location: { search: '' }, addEventListener: () => {} },
+    document: { getElementById: element, addEventListener: () => {} },
+    Date: { now: () => 1800000000000, parse: Date.parse },
+    setInterval: (fn, ms) => intervals.set(ms, fn),
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    clearTimeout: () => {},
+    AbortController: function () {
+      this.signal = { aborted: false, onabort: null };
+      this.abort = () => {
+        this.signal.aborted = true;
+        if (this.signal.onabort) this.signal.onabort();
+      };
+    },
+    fetch: (_url, opts) => new Promise((_resolve, reject) => {
+      opts.signal.onabort = () => reject(new Error('Aborted'));
+    }),
+  });
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].ms, 4000);
+  timers[0].fn();
+  await flush();
+  assert.equal(element('status').textContent, 'Dashboard server not responding');
+});

@@ -281,6 +281,10 @@ fn join_bounded(handle: JoinHandle<()>, limit: Duration) -> bool {
 /// alarm actually starts.
 pub(crate) fn start_alarm(settings: impl FnOnce() -> Settings) {
     let mut guard = lock(&ALARM);
+    if guard.as_ref().is_some_and(|a| a.handle.as_ref().is_some_and(|h| h.is_finished())) {
+        crate::log_line("alarm audio worker exited unexpectedly; relaunching");
+        *guard = None;
+    }
     if guard.is_some() {
         return;
     }

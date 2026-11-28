@@ -195,6 +195,7 @@ def create_app(
                 await client.close()
             except Exception:
                 logger.exception("Could not close an Owlet client")
+        ALERTS.clear_all_silence()
 
     async def _start_local_pollers() -> None:
         if not start_poller or is_remote_mode():
@@ -261,7 +262,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        await store.init()
+        await store.init(run_backfills=False)
         await auth_store.init()
         if settings.seed_default_admin and await auth_store.get_user_by_email("admin") is None:
             await auth_store.create_user("admin", hash_password("password"))
@@ -272,9 +273,18 @@ def create_app(
         # When the desktop app is pointed at a remote server it's a pure viewer —
         # a local collector here would just fight the remote for the Owlet token.
         await _start_local_pollers()
+        backfill_task = asyncio.create_task(store.run_deferred_backfills(), name="owlet-backfill")
         try:
             yield
         finally:
+            if not backfill_task.done():
+                backfill_task.cancel()
+            try:
+                await backfill_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.exception("Deferred backfill task ended with an error")
             await _stop_all_pollers()
 
     app = FastAPI(title="Owlet History Server", lifespan=lifespan)
@@ -880,7 +890,7 @@ def create_app(
         ids = await _scope(user, account)
         rows = await store.get_analysis_readings(hours=hours, limit=100_000, device_serial=device, account_ids=ids)
         rows = await store.exclude_challenge_readings(rows, account_ids=ids)
-        return build_insights(rows)
+        return await asyncio.to_thread(build_insights, rows)
 
     @app.get("/share/{token}/api/insights")
     async def shared_insights(
@@ -894,7 +904,7 @@ def create_app(
             hours=hours, limit=100_000, device_serial=device, account_ids=ids
         )
         rows = await store.exclude_challenge_readings(rows, account_ids=ids)
-        return build_insights(rows)
+        return await asyncio.to_thread(build_insights, rows)
 
     async def _o2_thresholds_for(user: dict, ids: list[int]) -> tuple[int, int]:
         """The account's oxygen tiers, so rollup counters match what the pages
@@ -934,8 +944,12 @@ def create_app(
             rows = await store.exclude_challenge_readings(rows, account_ids=ids)
             payload = {
                 "bucket": bucket,
-                "rollups": build_rollups(
-                    rows, bucket=bucket, o2_warn=o2_warn, o2_critical=o2_critical
+                "rollups": await asyncio.to_thread(
+                    build_rollups,
+                    rows,
+                    bucket=bucket,
+                    o2_warn=o2_warn,
+                    o2_critical=o2_critical,
                 ),
             }
             rollup_cache[key] = (now_monotonic, payload)
@@ -956,7 +970,10 @@ def create_app(
             hours=hours, limit=300_000, device_serial=device, account_ids=ids
         )
         rows = await store.exclude_challenge_readings(rows, account_ids=ids)
-        return {"bucket": bucket, "rollups": build_rollups(rows, bucket=bucket)}
+        return {
+            "bucket": bucket,
+            "rollups": await asyncio.to_thread(build_rollups, rows, bucket=bucket),
+        }
 
 
     @app.get("/api/notifications")
@@ -1256,7 +1273,12 @@ def create_app(
         ]
         if not mine:
             return False, "none"
-        statuses = {getattr(p, "status", "ok") for p in mine}  # test fakes have no status
+        statuses = {
+            "retrying"
+            if (getattr(p, "_task", None) is not None and p._task.done())
+            else getattr(p, "status", "ok")
+            for p in mine
+        }  # test fakes have no status
         for worst in ("needs_signin", "retrying", "starting"):
             if worst in statuses:
                 return True, worst

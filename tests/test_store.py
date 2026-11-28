@@ -430,3 +430,26 @@ async def test_startup_backfills_frozen_vitals_once(tmp_path):
     with sqlite3.connect(path) as db:
         marker = db.execute("SELECT value FROM metadata WHERE key = 'frozen_vitals_backfill'").fetchone()
     assert marker == ("2",)
+
+
+@pytest.mark.asyncio
+async def test_init_can_defer_backfills_until_serving(tmp_path):
+    path = tmp_path / "owlet.sqlite3"
+    store = ReadingStore(path)
+    await store.init()
+    account = await store.create_account(email="old@example.test")
+    for s in range(0, 300, 10):
+        await store.insert_reading(_base_off_reading(s), account_id=account["id"])
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE metadata SET value = '1' WHERE key = 'frozen_vitals_backfill'")
+
+    deferred = ReadingStore(path)
+    await deferred.init(run_backfills=False)
+    with sqlite3.connect(path) as db:
+        before = db.execute("SELECT value FROM metadata WHERE key = 'frozen_vitals_backfill'").fetchone()
+    assert before == ("1",)
+
+    await deferred.run_deferred_backfills()
+    with sqlite3.connect(path) as db:
+        after = db.execute("SELECT value FROM metadata WHERE key = 'frozen_vitals_backfill'").fetchone()
+    assert after == ("2",)
