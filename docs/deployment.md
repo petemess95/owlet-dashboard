@@ -1,16 +1,16 @@
 # Deployment (Unraid + nginx)
 
-Image: `ghcr.io/pbozzay/owlet-dashboard:latest` — published by GitHub Actions on every
+Image: `ghcr.io/petemess95/owlet-dashboard:latest` — published by GitHub Actions on every
 push to `main` (tests must pass first).
 
-Current durable deployment target:
+Example durable deployment target:
 
-- Public hostname: `https://owlet.bozzay.app`
+- Public hostname: `https://owlet.example.com`
 - Host: Unraid, single Docker container behind the existing nginx reverse proxy
 
 ## Unraid container
 
-- Repository: `ghcr.io/pbozzay/owlet-dashboard:latest`
+- Repository: `ghcr.io/petemess95/owlet-dashboard:latest`
 - Volume: `/mnt/user/appdata/owlet-dashboard` -> `/data`
 - Port: `8888` -> host port of your choice
 - Env (all optional): `POLL_INTERVAL_SECONDS` (default 30); `PUID`/`PGID` to set

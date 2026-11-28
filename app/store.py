@@ -13,6 +13,7 @@ from app.models import OwletReading, raw_alert_mask_has, raw_flag_active
 from app.notifications import NotificationEvent, extract_notifications
 from app.oxygen_challenges import challenge_analysis, parse_time, reading_in_any_period
 from app.quality import FrozenVitalsDetector, is_offline_reading
+from app.security import protect_secret, unprotect_secret
 
 logger = logging.getLogger(__name__)
 
@@ -496,7 +497,7 @@ class ReadingStore:
                     api_token_expiry,
                     refresh_token,
                     status,
-                    owlet_password,
+                    protect_secret(owlet_password),
                 ),
             )
             await db.commit()
@@ -664,7 +665,7 @@ class ReadingStore:
             await db.execute(
                 "UPDATE accounts SET region = ?, owlet_password = ?, "
                 "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                (region or "world", owlet_password, account_id),
+                (region or "world", protect_secret(owlet_password), account_id),
             )
             await db.commit()
 
@@ -1800,7 +1801,7 @@ class ReadingStore:
             "last_validated_at": row[11],
             "user_id": int(row[12]) if len(row) > 12 and row[12] is not None else None,
             "poll_interval_seconds": int(row[13]) if len(row) > 13 and row[13] is not None else None,
-            "owlet_password": row[14] if len(row) > 14 else None,
+            "owlet_password": unprotect_secret(row[14]) if len(row) > 14 else None,
         }
 
     def _row_to_reading(self, row: tuple[Any, ...]) -> OwletReading:

@@ -15,7 +15,7 @@ import datetime
 import json
 import os
 
-REPO = "pbozzay/owlet-dashboard"
+REPO = "petemess95/owlet-dashboard"
 
 
 def main() -> None:

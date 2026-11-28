@@ -12,8 +12,8 @@ on:
 
 env:
   DOCKER_REGISTRY: docker.io
-  DOCKER_USERNAME: pbozzay
-  IMAGE_NAME: pbozzay/owlet-dashboard
+  DOCKER_USERNAME: petemess95
+  IMAGE_NAME: petemess95/owlet-dashboard
 
 jobs:
   test:

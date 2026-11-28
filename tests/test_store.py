@@ -453,3 +453,40 @@ async def test_init_can_defer_backfills_until_serving(tmp_path):
     with sqlite3.connect(path) as db:
         after = db.execute("SELECT value FROM metadata WHERE key = 'frozen_vitals_backfill'").fetchone()
     assert after == ("2",)
+
+
+@pytest.mark.asyncio
+async def test_owlet_password_encrypted_with_dpapi_on_windows_and_legacy_plaintext_readable(tmp_path):
+    import sys
+
+    path = tmp_path / "owlet.sqlite3"
+    store = ReadingStore(path)
+    await store.init()
+    account = await store.create_account(email="dpapi@example.test", owlet_password="my-secret-pw")
+    assert account["owlet_password"] == "my-secret-pw"
+
+    with sqlite3.connect(path) as db:
+        raw_val = db.execute(
+            "SELECT owlet_password FROM accounts WHERE id = ?", (account["id"],)
+        ).fetchone()[0]
+    if sys.platform == "win32":
+        assert raw_val.startswith("dpapi:")
+        assert "my-secret-pw" not in raw_val
+
+    await store.update_account_login(account["id"], region="world", owlet_password="updated-pw")
+    assert (await store.get_account(account["id"]))["owlet_password"] == "updated-pw"
+    if sys.platform == "win32":
+        with sqlite3.connect(path) as db:
+            raw_updated = db.execute(
+                "SELECT owlet_password FROM accounts WHERE id = ?", (account["id"],)
+            ).fetchone()[0]
+        assert raw_updated.startswith("dpapi:")
+        assert "updated-pw" not in raw_updated
+
+    # Legacy unencrypted desktop rows remain readable transparently.
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "UPDATE accounts SET owlet_password = ? WHERE id = ?",
+            ("legacy-plain", account["id"]),
+        )
+    assert (await store.get_account(account["id"]))["owlet_password"] == "legacy-plain"

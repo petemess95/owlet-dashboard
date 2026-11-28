@@ -82,7 +82,7 @@ cookie loses its `Secure` flag, and all visitors count as one IP, so five failed
 everyone out for the limit window.
 
 Open the site, create an account, and link your Owlet login (region `world` or `europe`).
-In Docker/server deployments, Owlet passwords are verified once and never stored (only OAuth tokens are kept). The Windows desktop app stores the Owlet login in `%LOCALAPPDATA%\owlet-dashboard\owlet.sqlite3` so it can automatically sign back in if a refresh token expires while the PC is off; treat that file as a secret (desktop mode also trusts local processes on `127.0.0.1:8877`).
+In Docker/server deployments, Owlet passwords are verified once and never stored (only OAuth tokens are kept). The Windows desktop app stores the Owlet password encrypted with Windows DPAPI (tied to your Windows user account) in `%LOCALAPPDATA%\owlet-dashboard\owlet.sqlite3` so it can automatically sign back in if a refresh token expires while the PC is off (desktop mode also trusts local processes on `127.0.0.1:8877`).
 
 Sign-ups are enabled by default. Set this environment variable to close sign-ups once your
 own login exists; creating the first user is always allowed:
