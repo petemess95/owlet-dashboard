@@ -39,6 +39,13 @@ controller snooze).
 | ![Tonight page](docs/screenshots/tonight.png) | ![Rhythms page](docs/screenshots/rhythms.png) | ![Data workbench](docs/screenshots/data.png) |
 | Minute-by-minute sleep stages paired with 5-minute oxygen lows and dip summaries. | Half-hour sleep heatmap and day-night rhythm trend over two weeks. | Full zoomable raw-data trace, CSV export, daily insights, and O₂ challenge tracking. |
 
+### Desktop Alert Overlays (Ambient Horizon)
+
+| Warning — Low Oxygen (Amber) | Red Alert — Low Oxygen (Red) |
+|---|---|
+| ![Amber warning overlay](docs/screenshots/alert-amber.png) | ![Red alert overlay](docs/screenshots/alert-red.png) |
+| Full-monitor amber horizon flash with 15 s click-to-snooze and "I'm checking" acknowledge. | High-visibility crimson horizon flash paired with the WASAPI alarm (unmutes and raises volume on red). |
+
 *All screenshots use synthetic demo data.*
 
 ---
