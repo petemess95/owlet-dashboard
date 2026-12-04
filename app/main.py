@@ -43,7 +43,7 @@ from app.analytics import (
 from app.auth_routes import current_user, require_user
 from app.auth_routes import router as auth_router
 from app.auth_store import AuthStore
-from app.config import Settings
+from app.config import Settings, valid_share_token
 from app.dashboard import render_dashboard
 from app.night_page import render_night_page
 from app.now_page import render_now_page
@@ -171,6 +171,10 @@ def create_app(
     auth_store: AuthStore | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
+    if settings.owlet_share_token and valid_share_token(settings.owlet_share_token) is None:
+        logger.warning(
+            "OWLET_SHARE_TOKEN is blank, too short, or uses a placeholder value; anonymous sharing is disabled"
+        )
     store = store or ReadingStore(settings.database_path)
     auth_store = auth_store or AuthStore(settings.database_path)
     state: dict[str, object] = {"store": store}
@@ -1142,6 +1146,7 @@ def create_app(
     async def readings_window(
         around: str = Query(min_length=10),
         span: int = Query(default=45, ge=5, le=24 * 60),
+        device: str | None = Query(default=None),
         account: int | None = Query(default=None, ge=1),
         user: dict = Depends(require_user),
     ):
@@ -1157,6 +1162,7 @@ def create_app(
         rows = await store.get_readings_window(
             start=center - half,
             end=center + half,
+            device_serial=device,
             account_ids=await _scope(user, account),
         )
         return [_reading_response(row) for row in rows]
@@ -1284,6 +1290,35 @@ def create_app(
                 return True, worst
         return True, "ok"
 
+    def _recording_fault(ids: list[int]) -> bool:
+        wanted = set(ids)
+        return any(
+            bool(getattr(p, "recording_fault", False))
+            for p in state.get("pollers", [])  # type: ignore[union-attr]
+            if getattr(p, "account_id", None) in wanted
+        )
+
+    async def _poll_interval_seconds(user: dict, ids: list[int]) -> int | None:
+        wanted = set(ids)
+        poller_intervals = [
+            int(interval)
+            for p in state.get("pollers", [])  # type: ignore[union-attr]
+            if getattr(p, "account_id", None) in wanted
+            and isinstance((interval := getattr(p, "interval_seconds", None)), int)
+            and interval > 0
+        ]
+        if poller_intervals:
+            return max(poller_intervals)
+        accounts = await store.list_accounts(user_id=user["id"])
+        account_intervals = [
+            int(interval)
+            for a in accounts
+            if int(a["id"]) in wanted
+            and isinstance((interval := a.get("poll_interval_seconds")), int)
+            and interval > 0
+        ]
+        return max(account_intervals, default=None)
+
     @app.get("/api/alert-state")
     async def alert_state(user: dict = Depends(require_user)):
         ids = await _scope(user, None)
@@ -1294,6 +1329,8 @@ def create_app(
             snooze_seconds=await _snooze_seconds_for(user, ids),
         )
         payload["collector_status"] = collector_status
+        payload["recording_fault"] = _recording_fault(ids)
+        payload["poll_interval_seconds"] = await _poll_interval_seconds(user, ids)
         return payload
 
     # Sleep timer on the expanded widget: how far back a run may reach, and the
@@ -1471,6 +1508,8 @@ def create_app(
             snooze_seconds=await _snooze_seconds_for(user, ids),
         )
         payload["collector_status"] = collector_status
+        payload["recording_fault"] = _recording_fault(ids)
+        payload["poll_interval_seconds"] = await _poll_interval_seconds(user, ids)
         return payload
 
     @app.get("/widget")
@@ -1690,16 +1729,17 @@ def _public_account(account: dict[str, object]) -> dict[str, object]:
 
 
 def _require_share_token(token: str, settings: Settings) -> None:
-    expected = settings.owlet_share_token or ""
+    expected = valid_share_token(settings.owlet_share_token)
     if not expected or not secrets.compare_digest(token, expected):
         raise HTTPException(status_code=404)
 
 
 def _share_path_is_authorized(path: str, token: str | None) -> bool:
-    if not token or not path.startswith("/share/"):
+    expected = valid_share_token(token)
+    if not expected or not path.startswith("/share/"):
         return False
     candidate = path.removeprefix("/share/").split("/", 1)[0]
-    return bool(candidate) and secrets.compare_digest(candidate, token)
+    return bool(candidate) and secrets.compare_digest(candidate, expected)
 
 
 app = create_app()

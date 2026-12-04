@@ -132,6 +132,7 @@ class DeviceAlertTracker:
     _last_sample_key: tuple[Any, ...] | None = field(default=None, repr=False)
     _last_rejected_ts: datetime | None = field(default=None, repr=False)
     _warned_missing_timestamp: bool = field(default=False, repr=False)
+    _signal_lost_since: float | None = field(default=None, repr=False)
     # Soft awake event (separate from the oxygen alert state above).
     _last_observe_new: bool = field(default=False, repr=False)
     _prev_sleep_state: str | None = field(default=None, repr=False)
@@ -151,9 +152,17 @@ class DeviceAlertTracker:
         stale_after: float = STALE_SECONDS,
     ) -> None:
         # Capture staleness before updating wall clocks for this poll.
+        prev_rec_utc = _to_utc(self.recorded_at) if self.recorded_at is not None else None
+        was_stale = (
+            self.last_new_reading_wall is not None
+            and (now - self.last_new_reading_wall) > self.stale_after
+        )
         was_expired = (
             self.last_new_reading_wall is not None
             and (now - self.last_new_reading_wall) > (self.stale_after + SIGNAL_LOST_SECONDS)
+        ) or (
+            self._signal_lost_since is not None
+            and (now - self._signal_lost_since) > SIGNAL_LOST_SECONDS
         )
 
         # 1. Count distinct samples once, but always process status/alarm flags:
@@ -169,6 +178,32 @@ class DeviceAlertTracker:
             not reading.timestamp_synthesized
             and rec_utc.timestamp() > now + FUTURE_TIMESTAMP_SLACK_SECONDS
         )
+        source_stale = (
+            not reading.timestamp_synthesized
+            and not future_untrusted
+            and (now - rec_utc.timestamp()) > stale_after
+        )
+        if source_stale:
+            self._last_observe_new = False
+            self.last_observed_wall = now
+            self.warn_threshold = warn
+            self.critical_threshold = critical
+            self.stale_after = stale_after
+            if prev_rec_utc is None or rec_utc > prev_rec_utc:
+                self.recorded_at = rec_utc
+            if self.last_new_reading_wall is None or rec_utc.timestamp() > self.last_new_reading_wall:
+                self.last_new_reading_wall = rec_utc.timestamp()
+            if reading.charging:
+                self.sock_reporting = False
+                self.charging = True
+                self.level = "none"
+                self.reason = None
+                self._signal_lost_since = None
+                self._reset_streaks()
+            elif self.level == "none":
+                self._red_in = self._amber_in = 0
+            return
+
         if reading.timestamp_synthesized or future_untrusted:
             sample_key = vitals_key
             if reading.timestamp_synthesized and not self._warned_missing_timestamp:
@@ -182,7 +217,7 @@ class DeviceAlertTracker:
                 self._last_rejected_ts = None
         else:
             sample_key = ("timestamp", reading.recorded_at)
-            cur_utc = _to_utc(self.recorded_at) if self.recorded_at is not None else None
+            cur_utc = prev_rec_utc
             if cur_utc is not None and rec_utc < cur_utc:
                 if self._last_rejected_ts is not None and rec_utc > self._last_rejected_ts:
                     # Consecutive advancing timestamps below a prior clock jump: re-baseline.
@@ -202,31 +237,61 @@ class DeviceAlertTracker:
         self.warn_threshold = warn
         self.critical_threshold = critical
         self.stale_after = stale_after
+        self.heart_rate = reading.heart_rate if reading.heart_rate and reading.heart_rate > 0 else None
+
+        # 2. Charging clears an alert silently; unexpected offline/disconnect during an
+        # active alert enters signal_lost and preserves the alert level.
+        if reading.charging:
+            if not duplicate:
+                self._last_sample_key = sample_key
+                if not future_untrusted:
+                    self.recorded_at = reading.recorded_at
+                self.last_new_reading_wall = (
+                    now if (reading.timestamp_synthesized or future_untrusted) else min(now, rec_utc.timestamp())
+                )
+            self.sock_reporting = False
+            self.charging = True
+            self.level = "none"
+            self.reason = None
+            self._signal_lost_since = None
+            self._reset_streaks()
+            return
+
+        if is_offline_reading(reading) or reading.oxygen_saturation is None:
+            self.sock_reporting = False
+            self.charging = False
+            if self.level in ("amber", "red"):
+                if self._signal_lost_since is None:
+                    self._signal_lost_since = now
+                return
+            self._signal_lost_since = None
+            self._reset_streaks()
+            return
+
         if not duplicate:
             self._last_sample_key = sample_key
             if not future_untrusted:
                 self.recorded_at = reading.recorded_at
-            self.last_new_reading_wall = now
-        self.heart_rate = reading.heart_rate if reading.heart_rate and reading.heart_rate > 0 else None
-
-        # 2. Sock off / charging / disconnected never alerts.
-        if reading.charging or is_offline_reading(reading) or reading.oxygen_saturation is None:
-            self.sock_reporting = False
-            self.charging = bool(reading.charging)
-            self.level = "none"
-            self.reason = None
-            self._reset_streaks()
-            return
+            self.last_new_reading_wall = (
+                now if (reading.timestamp_synthesized or future_untrusted) else min(now, rec_utc.timestamp())
+            )
         self.sock_reporting = True
-        self.charging = bool(reading.charging)
+        self.charging = False
+        self._signal_lost_since = None
 
         spo2 = float(reading.oxygen_saturation)
         self.spo2 = spo2
 
+        gap_stale = was_stale or (
+            prev_rec_utc is not None
+            and not reading.timestamp_synthesized
+            and not future_untrusted
+            and (rec_utc - prev_rec_utc).total_seconds() > stale_after
+        )
         if not duplicate:
-            if was_expired and self.level == "none":
-                # Discard pre-outage sub-threshold streaks after a long outage so 1
-                # post-outage sample cannot pair with 1 sample from long ago.
+            if gap_stale and self.level == "none":
+                # Discard pre-outage sub-threshold streaks once the stream goes stale
+                # so 1 post-outage sample cannot pair with 1 pre-outage sample.
                 self._red_in = self._amber_in = 0
             if was_expired and self.level in ("amber", "red"):
                 # Clear or step down held alerts after a long outage if the first
@@ -323,14 +388,22 @@ class DeviceAlertTracker:
         return self.last_new_reading_wall is None or now - self.last_new_reading_wall > self.stale_after
 
     def is_signal_lost(self, now: float) -> bool:
-        if self.level not in ("amber", "red") or self.last_new_reading_wall is None:
+        if self.level not in ("amber", "red"):
+            return False
+        if self._signal_lost_since is not None:
+            return 0 <= (now - self._signal_lost_since) <= SIGNAL_LOST_SECONDS
+        if self.last_new_reading_wall is None:
             return False
         silent = now - self.last_new_reading_wall
         return self.stale_after < silent <= self.stale_after + SIGNAL_LOST_SECONDS
 
+    def _disconnect_expired(self, now: float) -> bool:
+        return self._signal_lost_since is not None and (now - self._signal_lost_since) > SIGNAL_LOST_SECONDS
+
     def as_dict(self, now: float) -> dict[str, Any]:
         stale = self.is_stale(now)
         signal_lost = self.is_signal_lost(now)
+        expired = self._disconnect_expired(now)
         ref_wall = self.last_new_reading_wall
         if ref_wall is None and not self.sock_reporting:
             ref_wall = self.last_observed_wall
@@ -339,8 +412,8 @@ class DeviceAlertTracker:
             "account_id": self.account_id,
             "account_name": self.account_name,
             "device_serial": self.device_serial,
-            "level": "amber" if signal_lost else "none" if stale else self.level,
-            "reason": "signal_lost" if signal_lost else None if stale else self.reason,
+            "level": self.level if signal_lost else "none" if (stale or expired) else self.level,
+            "reason": "signal_lost" if signal_lost else None if (stale or expired) else self.reason,
             "spo2": None if self.spo2 is None else round(self.spo2),
             "heart_rate": None if self.heart_rate is None else round(self.heart_rate),
             "recorded_at": _iso_dt(self.recorded_at),

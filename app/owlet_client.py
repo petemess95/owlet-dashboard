@@ -83,7 +83,15 @@ class OwletClient:
             expiry=api_token_expiry,
             refresh=refresh_token,
         )
-        self.sock: Sock | None = None
+        self.socks: list[Sock] = []
+
+    @property
+    def sock(self) -> Sock | None:
+        return self.socks[0] if self.socks else None
+
+    @sock.setter
+    def sock(self, value: Sock | None) -> None:
+        self.socks = [] if value is None else [value]
 
     @property
     def tokens(self) -> dict[str, Any]:
@@ -103,22 +111,18 @@ class OwletClient:
         if not devices:
             raise RuntimeError("No Owlet devices found for this account")
 
-        # Prefer Smart Sock / Dream Sock v3 devices, but fall back to first device.
-        chosen = devices[0]
-        for candidate in devices:
-            device = candidate.get("device", candidate)
-            model = str(device.get("oem_model") or device.get("model") or "").lower()
-            if "ss3" in model or "sock" in model:
-                chosen = candidate
-                break
+        sock_candidates = [c for c in devices if _is_sock_device(c.get("device", c))]
+        if not sock_candidates:
+            sock_candidates = [c for c in devices if not _is_non_sock_device(c.get("device", c))]
+        if not sock_candidates:
+            raise RuntimeError("No Owlet sock devices found for this account")
 
-        device_data = chosen.get("device", chosen)
-        self.sock = Sock(self.api, device_data)
-        if len(devices) > 1:
-            logger.warning(
-                "Owlet account has %d devices; monitoring %s only", len(devices), self.sock.serial
-            )
-        logger.info("Connected to Owlet device serial=%s", self.sock.serial)
+        self.socks = [Sock(self.api, c.get("device", c)) for c in sock_candidates]
+        logger.info(
+            "Connected to %d Owlet sock(s): %s",
+            len(self.socks),
+            ", ".join(s.serial for s in self.socks),
+        )
 
     async def reauthenticate(self, password: str) -> None:
         """Force a fresh password sign-in (e.g. when a refresh token expired)."""
@@ -146,20 +150,53 @@ class OwletClient:
         finally:
             self.discard_password()
 
-    async def read_once(self) -> OwletReading:
-        if self.sock is None:
-            await self.connect()
-        assert self.sock is not None
+    async def _read_sock(self, sock: Sock) -> OwletReading:
         response: dict[str, Any] = await asyncio.wait_for(
-            self.sock.update_properties(), timeout=REQUEST_TIMEOUT_SECONDS
+            sock.update_properties(), timeout=REQUEST_TIMEOUT_SECONDS
         )
         properties = response.get("properties") or {}
         raw_properties = response.get("raw_properties") or {}
         merged = {**raw_properties, **properties}
-        return normalize_reading(merged, device_serial=self.sock.serial)
+        return normalize_reading(merged, device_serial=sock.serial)
+
+    async def read_once(self) -> OwletReading | list[OwletReading]:
+        if not self.socks:
+            await self.connect()
+        assert self.socks
+        if len(self.socks) == 1:
+            return await self._read_sock(self.socks[0])
+        readings: list[OwletReading] = []
+        last_exc: Exception | None = None
+        for sock in self.socks:
+            try:
+                readings.append(await self._read_sock(sock))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("Failed reading Owlet sock serial=%s", sock.serial, exc_info=True)
+        if not readings and last_exc is not None:
+            raise last_exc
+        return readings
 
     async def close(self) -> None:
         await self.api.close()
+
+
+def _device_text(device_data: dict[str, Any]) -> str:
+    return " ".join(
+        str(device_data.get(key) or "") for key in ("oem_model", "model", "product_name")
+    ).lower()
+
+
+def _is_sock_device(device_data: dict[str, Any]) -> bool:
+    text = _device_text(device_data)
+    return any(marker in text for marker in ("ss3", "ss2", "sock", "dream", "oss"))
+
+
+def _is_non_sock_device(device_data: dict[str, Any]) -> bool:
+    text = _device_text(device_data)
+    return "cam" in text
 
 
 def _unwrap_devices(devices_response: Any) -> list[dict[str, Any]]:

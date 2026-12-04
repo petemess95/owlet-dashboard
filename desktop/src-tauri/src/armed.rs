@@ -33,7 +33,7 @@ pub(crate) struct VerdictInputs<'a> {
 }
 
 /// Fault order; `not_collecting` (informational) always last.
-const ORDER: [&str; 8] = ["server", "collector", "watchdog", "no_audio", "muted", "sleep", "stale", "not_collecting"];
+const ORDER: [&str; 10] = ["server", "collector", "watchdog", "no_audio", "muted", "sleep", "stale", "recording", "slow_poll", "not_collecting"];
 
 fn problem(code: &str, text: impl Into<String>) -> Value {
     json!({ "code": code, "text": text.into() })
@@ -73,15 +73,43 @@ fn server_checks(state: &Value, problems: &mut Vec<Value>) {
         };
         problems.push(problem("not_collecting", text));
     }
+    let mut collector_fault = false;
     match state["collector_status"].as_str() {
-        Some("needs_signin") => problems.push(problem("collector", "Owlet sign-in needed")),
-        Some("retrying") => problems.push(problem("collector", "Can't reach Owlet, retrying")),
+        Some("needs_signin") => {
+            problems.push(problem("collector", "Owlet sign-in needed"));
+            collector_fault = true;
+        }
+        Some("retrying") => {
+            problems.push(problem("collector", "Can't reach Owlet, retrying"));
+            collector_fault = true;
+        }
+        Some("starting") => {
+            problems.push(problem("collector", "Connecting to Owlet"));
+            collector_fault = true;
+        }
         _ => {}
     }
     let devices: Vec<&Value> = state["devices"]
         .as_array()
         .map(|a| a.iter().filter(|d| d["device_serial"].as_str() != Some("TEST")).collect())
         .unwrap_or_default();
+    if state["collecting"].as_bool() == Some(true) && devices.is_empty() && !collector_fault {
+        problems.push(problem("collector", "Waiting for first reading"));
+    }
+    if state["recording_fault"].as_bool() == Some(true) {
+        problems.push(problem("recording", "Not saving readings"));
+    }
+    if state["collecting"].as_bool() == Some(true) {
+        if let Some(secs) = state["poll_interval_seconds"].as_u64().filter(|&s| s > 30) {
+            let worst = 2 * secs;
+            let delay = if worst >= 120 {
+                format!("{}m", (worst + 30) / 60)
+            } else {
+                format!("{worst}s")
+            };
+            problems.push(problem("slow_poll", format!("Slow polling (up to {delay} delay)")));
+        }
+    }
     let multi = devices.len() > 1;
     for d in devices {
         let prefix = if multi {
@@ -95,6 +123,8 @@ fn server_checks(state: &Value, problems: &mut Vec<Value>) {
                 None => "No recent data".into(),
             };
             problems.push(problem("stale", format!("{prefix}{text}")));
+        } else if d["signal_lost"].as_bool() == Some(true) {
+            problems.push(problem("stale", format!("{prefix}Signal lost")));
         } else if d["sock_reporting"].as_bool() == Some(false) {
             let text = if d["charging"].as_bool() == Some(true) { "Charging" } else { "Sock off" };
             problems.push(problem("not_collecting", format!("{prefix}{text}")));
@@ -340,6 +370,102 @@ mod tests {
             assert_eq!(v, json!({ "armed": true, "problems": [] }));
             assert_eq!(first_fault(&v), None);
         }
+    }
+
+    #[test]
+    fn starting_collector_or_empty_devices_is_not_armed() {
+        let v = Case::new(json!({ "collecting": true, "collector_status": "starting", "devices": [] })).run();
+        assert_eq!(v["armed"], false);
+        assert_eq!(codes(&v), ["collector"]);
+        assert_eq!(texts(&v), ["Connecting to Owlet"]);
+
+        let v = Case::new(json!({ "collecting": true, "collector_status": "ok", "devices": [] })).run();
+        assert_eq!(v["armed"], false);
+        assert_eq!(codes(&v), ["collector"]);
+        assert_eq!(texts(&v), ["Waiting for first reading"]);
+
+        let v = Case::new(json!({
+            "collecting": true,
+            "collector_status": "ok",
+            "devices": [{ "device_serial": "TEST", "sock_reporting": true }]
+        })).run();
+        assert_eq!(v["armed"], false);
+        assert_eq!(codes(&v), ["collector"]);
+    }
+
+    #[test]
+    fn signal_lost_without_stale_is_reported_as_fault_not_sock_off() {
+        let v = Case::new(json!({
+            "collecting": true,
+            "devices": [{ "device_serial": "A1", "sock_reporting": false, "signal_lost": true, "stale": false }]
+        })).run();
+        assert_eq!(v["armed"], false);
+        assert_eq!(codes(&v), ["stale"]);
+        assert_eq!(texts(&v), ["Signal lost"]);
+    }
+
+    #[test]
+    fn recording_fault_is_reported_and_ordered_after_stale_before_not_collecting() {
+        let v = Case::new(json!({
+            "collecting": true,
+            "recording_fault": true,
+            "devices": [
+                { "device_serial": "A", "account_name": "Ann", "stale": true, "age_seconds": 120 },
+                { "device_serial": "B", "account_name": "Bob", "sock_reporting": false }
+            ]
+        })).run();
+        assert_eq!(v["armed"], false);
+        assert_eq!(codes(&v), ["stale", "recording", "not_collecting"]);
+        assert_eq!(texts(&v), ["Ann: No data for 2m", "Not saving readings", "Bob: Sock off"]);
+
+        let only_rec = Case::new(json!({
+            "collecting": true,
+            "recording_fault": true,
+            "devices": [{ "device_serial": "A1", "account_name": "Baby", "sock_reporting": true }]
+        })).run();
+        assert_eq!(only_rec["armed"], false);
+        assert_eq!(codes(&only_rec), ["recording"]);
+        assert_eq!(first_fault(&only_rec).as_deref(), Some("Not saving readings"));
+    }
+
+    #[test]
+    fn slow_poll_is_reported_above_30_seconds_when_collecting() {
+        for interval in [None, Some(5), Some(10), Some(30)] {
+            let mut state = healthy();
+            if let Some(secs) = interval {
+                state["poll_interval_seconds"] = json!(secs);
+            }
+            assert_eq!(Case::new(state).run()["armed"], true);
+        }
+
+        let v60 = Case::new(json!({
+            "collecting": true,
+            "recording_fault": true,
+            "poll_interval_seconds": 60,
+            "devices": [
+                { "device_serial": "A", "account_name": "Ann", "sock_reporting": true },
+                { "device_serial": "B", "account_name": "Bob", "sock_reporting": false }
+            ]
+        })).run();
+        assert_eq!(v60["armed"], false);
+        assert_eq!(codes(&v60), ["recording", "slow_poll", "not_collecting"]);
+        assert_eq!(texts(&v60), ["Not saving readings", "Slow polling (up to 2m delay)", "Bob: Sock off"]);
+
+        let v300 = Case::new(json!({
+            "collecting": true,
+            "poll_interval_seconds": 300,
+            "devices": [{ "device_serial": "A1", "sock_reporting": true }]
+        })).run();
+        assert_eq!(v300["armed"], false);
+        assert_eq!(codes(&v300), ["slow_poll"]);
+        assert_eq!(texts(&v300), ["Slow polling (up to 10m delay)"]);
+
+        let idle = Case::new(json!({
+            "collecting": false,
+            "poll_interval_seconds": 300,
+            "devices": []
+        })).run();
+        assert_eq!(codes(&idle), ["not_collecting"]);
     }
 
     #[test]

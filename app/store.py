@@ -44,10 +44,24 @@ _SLIM_RAW_KEYS = (
     "vitals_frozen",   # set by the poller, not Owlet (see quality.FrozenVitalsDetector)
 )
 
+_SLIM_RAW_ALIASES: dict[str, tuple[str, ...]] = {
+    "sock_disconnected": ("SOCK_DISCON_ALRT",),
+    "sock_off": ("SOCK_OFF",),
+    "critical_oxygen_alert": ("CRIT_OX_ALRT",),
+    "low_oxygen_alert": ("LOW_OX_ALRT",),
+    "high_oxygen_alert": ("HIGH_OX_ALRT",),
+    "critical_battery_alert": ("CRIT_BATT_ALRT",),
+    "low_battery_alert": ("LOW_BATT_ALRT",),
+    "low_heart_rate_alert": ("LOW_HR_ALRT",),
+    "high_heart_rate_alert": ("HIGH_HR_ALRT",),
+    "lost_power_alert": ("LOST_POWER_ALRT",),
+}
+
 # Properties whose values change reading-to-reading; everything else in the
 # payload is static device/config state that belongs in the snapshot.
 _DYNAMIC_PAYLOAD_KEYS = frozenset(
-    (*_SLIM_RAW_KEYS, "REAL_TIME_VITALS", "MOBILE_VITALS", "MONITORING_SUMMARY",
+    (*_SLIM_RAW_KEYS, *(alias for aliases in _SLIM_RAW_ALIASES.values() for alias in aliases),
+     "REAL_TIME_VITALS", "MOBILE_VITALS", "MONITORING_SUMMARY",
      "RED_ALERT_SUMMARY", "last_updated", "battery", "battery_percentage",
      "battery_minutes", "heart_rate", "oxygen_saturation", "oxygen_10_av",
      "movement", "movement_bucket", "signal_strength", "skin_temperature",
@@ -71,6 +85,18 @@ def slim_raw(raw: dict[str, Any]) -> dict[str, Any]:
                 scalar = scalar.get("value")
             if scalar is not None:
                 slim[key] = scalar
+    for canonical, aliases in _SLIM_RAW_ALIASES.items():
+        for alias in aliases:
+            if alias not in raw:
+                continue
+            scalar = raw[alias]
+            if isinstance(scalar, dict) and "value" in scalar:
+                scalar = scalar.get("value")
+            if scalar is not None and (
+                canonical not in slim
+                or (not _sqlite_bool(slim[canonical]) and _sqlite_bool(scalar))
+            ):
+                slim[canonical] = scalar
     return slim
 
 
@@ -682,48 +708,83 @@ class ReadingStore:
         await self.init()
         if not account_id:
             raise ValueError("account_id is required")
+        recorded_at_iso = (
+            reading.recorded_at.replace(tzinfo=UTC)
+            if reading.recorded_at.tzinfo is None
+            else reading.recorded_at.astimezone(UTC)
+        ).isoformat()
+        slim = slim_raw(reading.raw)
+        if reading.sock_disconnected and not _sqlite_bool(slim.get("sock_disconnected")):
+            slim["sock_disconnected"] = True
+        if reading.sock_off and not _sqlite_bool(slim.get("sock_off")):
+            slim["sock_off"] = True
+        if reading.vitals_frozen and not _sqlite_bool(slim.get("vitals_frozen")):
+            slim["vitals_frozen"] = True
+
         async with self._connect() as db:
-            await db.execute(
-                """
-                INSERT INTO readings (
-                    account_id, device_serial, recorded_at, heart_rate, oxygen_saturation, battery,
-                    movement, sleep_state, skin_temperature, raw_json,
-                    battery_minutes, movement_bucket, oxygen_10_av, signal_strength, charging
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(account_id, device_serial, recorded_at) DO UPDATE SET
-                    heart_rate=excluded.heart_rate,
-                    oxygen_saturation=excluded.oxygen_saturation,
-                    battery=excluded.battery,
-                    movement=excluded.movement,
-                    sleep_state=excluded.sleep_state,
-                    skin_temperature=excluded.skin_temperature,
-                    raw_json=excluded.raw_json,
-                    battery_minutes=excluded.battery_minutes,
-                    movement_bucket=excluded.movement_bucket,
-                    oxygen_10_av=excluded.oxygen_10_av,
-                    signal_strength=excluded.signal_strength,
-                    charging=excluded.charging
-                """,
-                (
-                    account_id,
-                    reading.device_serial,
-                    reading.recorded_at.isoformat(),
-                    reading.heart_rate,
-                    reading.oxygen_saturation,
-                    reading.battery,
-                    reading.movement,
-                    reading.sleep_state,
-                    reading.skin_temperature,
-                    json.dumps(slim_raw(reading.raw), default=str),
-                    reading.battery_minutes,
-                    reading.movement_bucket,
-                    reading.oxygen_10_av,
-                    reading.signal_strength,
-                    1 if reading.charging else 0,
-                ),
-            )
-            await self._insert_notification_rows(db, reading, account_id=account_id)
-            await db.commit()
+            if is_offline_reading(reading):
+                cursor = await db.execute(
+                    """
+                    SELECT device_serial, recorded_at, heart_rate, oxygen_saturation, battery,
+                           movement, sleep_state, skin_temperature, raw_json,
+                           battery_minutes, movement_bucket, oxygen_10_av, signal_strength, charging
+                    FROM readings
+                    WHERE account_id = ? AND device_serial = ? AND recorded_at = ?
+                    """,
+                    (account_id, reading.device_serial, recorded_at_iso),
+                )
+                existing_row = await cursor.fetchone()
+                if existing_row is not None and not is_offline_reading(self._row_to_reading(existing_row)):
+                    await self._insert_notification_rows(db, reading, account_id=account_id)
+                    await db.commit()
+                    existing_preserved = True
+                else:
+                    existing_preserved = False
+            else:
+                existing_preserved = False
+
+            if not existing_preserved:
+                await db.execute(
+                    """
+                    INSERT INTO readings (
+                        account_id, device_serial, recorded_at, heart_rate, oxygen_saturation, battery,
+                        movement, sleep_state, skin_temperature, raw_json,
+                        battery_minutes, movement_bucket, oxygen_10_av, signal_strength, charging
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(account_id, device_serial, recorded_at) DO UPDATE SET
+                        heart_rate=excluded.heart_rate,
+                        oxygen_saturation=excluded.oxygen_saturation,
+                        battery=excluded.battery,
+                        movement=excluded.movement,
+                        sleep_state=excluded.sleep_state,
+                        skin_temperature=excluded.skin_temperature,
+                        raw_json=excluded.raw_json,
+                        battery_minutes=excluded.battery_minutes,
+                        movement_bucket=excluded.movement_bucket,
+                        oxygen_10_av=excluded.oxygen_10_av,
+                        signal_strength=excluded.signal_strength,
+                        charging=excluded.charging
+                    """,
+                    (
+                        account_id,
+                        reading.device_serial,
+                        recorded_at_iso,
+                        reading.heart_rate,
+                        reading.oxygen_saturation,
+                        reading.battery,
+                        reading.movement,
+                        reading.sleep_state,
+                        reading.skin_temperature,
+                        json.dumps(slim, default=str),
+                        reading.battery_minutes,
+                        reading.movement_bucket,
+                        reading.oxygen_10_av,
+                        reading.signal_strength,
+                        1 if reading.charging else 0,
+                    ),
+                )
+                await self._insert_notification_rows(db, reading, account_id=account_id)
+                await db.commit()
         await self._maybe_update_device_snapshot(reading, account_id)
 
     async def _maybe_update_device_snapshot(self, reading: OwletReading, account_id: int) -> None:
@@ -848,11 +909,22 @@ class ReadingStore:
         if device_serial:
             where_parts.append("device_serial = ?")
             params.append(device_serial)
-        if latest and hours is not None:
+        if latest:
             latest_dt = datetime.fromisoformat(latest)
-            cutoff = latest_dt - timedelta(hours=int(hours))
-            where_parts.append("recorded_at >= ?")
-            params.append(cutoff.isoformat())
+            if latest_dt.tzinfo is None:
+                latest_dt = latest_dt.replace(tzinfo=UTC)
+            else:
+                latest_dt = latest_dt.astimezone(UTC)
+            now_utc = datetime.now(UTC)
+            max_allowed = now_utc + timedelta(seconds=120)
+            if latest_dt > max_allowed:
+                where_parts.append("recorded_at <= ?")
+                params.append(max_allowed.isoformat())
+            if hours is not None:
+                anchor = min(latest_dt, now_utc)
+                cutoff = anchor - timedelta(hours=int(hours))
+                where_parts.append("recorded_at >= ?")
+                params.append(cutoff.isoformat())
         where = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
         params.append(limit)
 
@@ -904,22 +976,45 @@ class ReadingStore:
     ) -> list[tuple[str, float]]:
         """(recorded_at, spo2) for one device since `since`, oldest first.
 
-        Skips null/0 spo2 and never touches raw_json; served by the
+        Skips null/0 spo2, charging rows, and offline/frozen rows; served by the
         (account_id, device_serial, recorded_at) unique index."""
         await self.init()
+        since_utc = since.replace(tzinfo=UTC) if since.tzinfo is None else since.astimezone(UTC)
         async with self._connect() as db:
             cursor = await db.execute(
                 """
-                SELECT recorded_at, oxygen_saturation FROM readings
+                SELECT recorded_at, oxygen_saturation,
+                       json_extract(raw_json, '$.sock_disconnected'),
+                       json_extract(raw_json, '$.SOCK_DISCON_ALRT.value'),
+                       json_extract(raw_json, '$.sock_off'),
+                       json_extract(raw_json, '$.SOCK_OFF.value'),
+                       json_extract(raw_json, '$.alerts_mask'),
+                       json_extract(raw_json, '$.vitals_frozen')
+                FROM readings
                 WHERE account_id = ? AND device_serial = ? AND recorded_at >= ?
                   AND oxygen_saturation IS NOT NULL AND oxygen_saturation > 0
+                  AND (heart_rate IS NULL OR heart_rate > 0)
+                  AND charging = 0
                 ORDER BY recorded_at DESC
                 LIMIT ?
                 """,
-                (int(account_id), device_serial, since.isoformat(), int(limit)),
+                (int(account_id), device_serial, since_utc.isoformat(), int(limit)),
             )
             rows = await cursor.fetchall()
-        return [(str(r[0]), float(r[1])) for r in reversed(rows)]
+        result: list[tuple[str, float]] = []
+        for r in reversed(rows):
+            if (
+                _sqlite_bool(r[2])
+                or _sqlite_bool(r[3])
+                or _sqlite_bool(r[4])
+                or _sqlite_bool(r[5])
+                or _mask_has(_sqlite_float(r[6]), 16)
+                or _mask_has(_sqlite_float(r[6]), 64)
+                or _sqlite_bool(r[7])
+            ):
+                continue
+            result.append((str(r[0]), float(r[1])))
+        return result
 
     async def get_latest_device_reading(
         self, *, account_id: int, device_serial: str
@@ -976,6 +1071,7 @@ class ReadingStore:
         start: datetime,
         end: datetime,
         limit: int = 20000,
+        device_serial: str | None = None,
         account_ids: list[int] | None = None,
     ) -> list[OwletReading]:
         """Readings inside [start, end) — the fast path for the focus modal."""
@@ -988,6 +1084,9 @@ class ReadingStore:
             placeholders = ",".join("?" for _ in account_ids)
             where_parts.append(f"account_id IN ({placeholders})")
             params.extend(account_ids)
+        if device_serial:
+            where_parts.append("device_serial = ?")
+            params.append(device_serial)
         async with self._connect() as db:
             cursor = await db.execute(
                 f"""
@@ -1032,11 +1131,22 @@ class ReadingStore:
         if device_serial:
             where_parts.append("device_serial = ?")
             params.append(device_serial)
-        if latest and hours is not None:
+        if latest:
             latest_dt = datetime.fromisoformat(latest)
-            cutoff = latest_dt - timedelta(hours=int(hours))
-            where_parts.append("recorded_at >= ?")
-            params.append(cutoff.isoformat())
+            if latest_dt.tzinfo is None:
+                latest_dt = latest_dt.replace(tzinfo=UTC)
+            else:
+                latest_dt = latest_dt.astimezone(UTC)
+            now_utc = datetime.now(UTC)
+            max_allowed = now_utc + timedelta(seconds=120)
+            if latest_dt > max_allowed:
+                where_parts.append("recorded_at <= ?")
+                params.append(max_allowed.isoformat())
+            if hours is not None:
+                anchor = min(latest_dt, now_utc)
+                cutoff = anchor - timedelta(hours=int(hours))
+                where_parts.append("recorded_at >= ?")
+                params.append(cutoff.isoformat())
         where = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
         params.append(limit)
 
@@ -1550,11 +1660,22 @@ class ReadingStore:
         if device_serial:
             where_parts.append("device_serial = ?")
             params.append(device_serial)
-        if latest and hours is not None:
+        if latest:
             latest_dt = datetime.fromisoformat(latest)
-            cutoff = latest_dt - timedelta(hours=int(hours))
-            where_parts.append("recorded_at >= ?")
-            params.append(cutoff.isoformat())
+            if latest_dt.tzinfo is None:
+                latest_dt = latest_dt.replace(tzinfo=UTC)
+            else:
+                latest_dt = latest_dt.astimezone(UTC)
+            now_utc = datetime.now(UTC)
+            max_allowed = now_utc + timedelta(seconds=120)
+            if latest_dt > max_allowed:
+                where_parts.append("recorded_at <= ?")
+                params.append(max_allowed.isoformat())
+            if hours is not None:
+                anchor = min(latest_dt, now_utc)
+                cutoff = anchor - timedelta(hours=int(hours))
+                where_parts.append("recorded_at >= ?")
+                params.append(cutoff.isoformat())
         where = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
 
         async with self._connect() as db:

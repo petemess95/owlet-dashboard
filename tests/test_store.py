@@ -1,8 +1,9 @@
 import sqlite3
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from app.models import normalize_reading
+from app.models import OwletReading, normalize_reading
 from app.store import ReadingStore
 
 
@@ -490,3 +491,183 @@ async def test_owlet_password_encrypted_with_dpapi_on_windows_and_legacy_plainte
             ("legacy-plain", account["id"]),
         )
     assert (await store.get_account(account["id"]))["owlet_password"] == "legacy-plain"
+
+
+@pytest.mark.asyncio
+async def test_future_dated_row_does_not_hide_live_readings_and_offsets_normalize_to_utc(tmp_path):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    account = await store.create_account(email="tz@example.test")
+    now = datetime.now(UTC)
+    live_local = normalize_reading(
+        {
+            "oxygen_saturation": 98,
+            "heart_rate": 130,
+            "last_updated": (now - timedelta(minutes=5)).astimezone(
+                datetime.now().astimezone().tzinfo
+            ).isoformat(),
+        },
+        "AC1",
+    )
+    assert live_local.recorded_at.tzinfo == UTC
+    await store.insert_reading(live_local, account_id=account["id"])
+    # Rogue far-future row must not displace live readings from the 1h window.
+    await store.insert_reading(
+        OwletReading(
+            device_serial="AC1",
+            recorded_at=now + timedelta(days=5),
+            oxygen_saturation=80,
+            heart_rate=120,
+        ),
+        account_id=account["id"],
+    )
+    recent = await store.get_readings(hours=1, account_ids=[account["id"]])
+    assert [r.oxygen_saturation for r in recent] == [98]
+    analysis = await store.get_analysis_readings(hours=1, account_ids=[account["id"]])
+    assert [r.oxygen_saturation for r in analysis] == [98]
+
+
+@pytest.mark.asyncio
+async def test_offline_or_charging_status_update_does_not_overwrite_captured_live_vitals(tmp_path):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    account = await store.create_account(email="protect@example.test")
+    ts = "2026-07-02T01:00:00Z"
+
+    live = normalize_reading(
+        {"heart_rate": 125, "oxygen_saturation": 97, "sleep_state": 8, "last_updated": ts},
+        device_serial="AC1",
+    )
+    await store.insert_reading(live, account_id=account["id"])
+
+    charging_dup = normalize_reading(
+        {"heart_rate": 0, "oxygen_saturation": 0, "charging": 1, "last_updated": ts},
+        device_serial="AC1",
+    )
+    sock_off_dup = normalize_reading(
+        {"heart_rate": 125, "oxygen_saturation": 97, "SOCK_OFF": {"value": 1}, "last_updated": ts},
+        device_serial="AC1",
+    )
+    await store.insert_reading(charging_dup, account_id=account["id"])
+    await store.insert_reading(sock_off_dup, account_id=account["id"])
+
+    rows = await store.get_readings(hours=None, account_ids=[account["id"]])
+    assert len(rows) == 1
+    assert rows[0].heart_rate == 125
+    assert rows[0].oxygen_saturation == 97
+    assert rows[0].charging is False
+    assert rows[0].sock_off is False
+
+    notifications = await store.get_notifications(hours=None, account_ids=[account["id"]])
+    assert any(n["event_type"] == "sock_off" for n in notifications["items"])
+
+
+@pytest.mark.asyncio
+async def test_raw_only_disconnect_and_sock_off_flags_survive_slim_raw_and_storage(tmp_path):
+    from app.quality import is_offline_reading
+
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    account = await store.create_account(email="flags@example.test")
+
+    r_discon = normalize_reading(
+        {
+            "heart_rate": 120,
+            "oxygen_saturation": 97,
+            "SOCK_DISCON_ALRT": {"value": 1},
+            "last_updated": "2026-07-02T01:00:00Z",
+        },
+        device_serial="AC1",
+    )
+    r_off = normalize_reading(
+        {
+            "heart_rate": 120,
+            "oxygen_saturation": 97,
+            "SOCK_OFF": {"value": 1},
+            "last_updated": "2026-07-02T01:05:00Z",
+        },
+        device_serial="AC1",
+    )
+    await store.insert_reading(r_discon, account_id=account["id"])
+    await store.insert_reading(r_off, account_id=account["id"])
+
+    rows = await store.get_readings(hours=None, account_ids=[account["id"]])
+    analysis = await store.get_analysis_readings(hours=None, account_ids=[account["id"]])
+    assert rows[0].sock_disconnected is True and is_offline_reading(rows[0])
+    assert rows[1].sock_off is True and is_offline_reading(rows[1])
+    assert analysis[0].sock_disconnected is True and is_offline_reading(analysis[0])
+    assert analysis[1].sock_off is True and is_offline_reading(analysis[1])
+
+
+@pytest.mark.asyncio
+async def test_get_spo2_series_excludes_charging_offline_and_frozen_rows(tmp_path):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    account = await store.create_account(email="series@example.test")
+    now = datetime.now(UTC)
+
+    await store.insert_reading(
+        OwletReading(
+            device_serial="AC1",
+            recorded_at=now - timedelta(minutes=6),
+            heart_rate=130,
+            oxygen_saturation=98,
+        ),
+        account_id=account["id"],
+    )
+    await store.insert_reading(
+        OwletReading(
+            device_serial="AC1",
+            recorded_at=now - timedelta(minutes=5),
+            heart_rate=130,
+            oxygen_saturation=95,
+            charging=True,
+        ),
+        account_id=account["id"],
+    )
+    await store.insert_reading(
+        OwletReading(
+            device_serial="AC1",
+            recorded_at=now - timedelta(minutes=4),
+            heart_rate=130,
+            oxygen_saturation=94,
+            sock_off=True,
+        ),
+        account_id=account["id"],
+    )
+    await store.insert_reading(
+        OwletReading(
+            device_serial="AC1",
+            recorded_at=now - timedelta(minutes=3),
+            heart_rate=130,
+            oxygen_saturation=93,
+            sock_disconnected=True,
+        ),
+        account_id=account["id"],
+    )
+    await store.insert_reading(
+        OwletReading(
+            device_serial="AC1",
+            recorded_at=now - timedelta(minutes=2),
+            heart_rate=130,
+            oxygen_saturation=92,
+            vitals_frozen=True,
+        ),
+        account_id=account["id"],
+    )
+    await store.insert_reading(
+        OwletReading(
+            device_serial="AC1",
+            recorded_at=now - timedelta(minutes=1),
+            heart_rate=132,
+            oxygen_saturation=97,
+        ),
+        account_id=account["id"],
+    )
+
+    series = await store.get_spo2_series(
+        account_id=account["id"],
+        device_serial="AC1",
+        since=now - timedelta(minutes=10),
+    )
+    assert [spo2 for _, spo2 in series] == [98.0, 97.0]

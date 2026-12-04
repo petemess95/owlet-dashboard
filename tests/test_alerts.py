@@ -20,13 +20,23 @@ from app.poller import Poller
 from tests.conftest import client_for, make_user
 
 T0 = 1_800_000_000.0
-BASE = datetime(2026, 11, 6, 20, 0, 0, tzinfo=UTC)
+BASE = datetime.fromtimestamp(T0, tz=UTC)
 
 
 def reading(i: int, spo2: float | None, hr: float | None = 130, **kw) -> OwletReading:
     return OwletReading(
         device_serial=kw.pop("serial", "AC1"),
         recorded_at=BASE + timedelta(seconds=10 * i),
+        oxygen_saturation=spo2,
+        heart_rate=hr,
+        **kw,
+    )
+
+
+def now_reading(i: int, spo2: float | None, hr: float | None = 130, **kw) -> OwletReading:
+    return OwletReading(
+        device_serial=kw.pop("serial", "AC1"),
+        recorded_at=datetime.now(UTC) + timedelta(seconds=10 * i),
         oxygen_saturation=spo2,
         heart_rate=hr,
         **kw,
@@ -108,12 +118,12 @@ def test_duplicate_flag_clear_does_not_count_as_recovery(flag):
 
 
 @pytest.mark.parametrize("offline", [{"sock_off": True}, {"sock_disconnected": True}])
-def test_duplicate_offline_reading_clears_alert(offline):
+def test_duplicate_offline_reading_enters_signal_lost_and_keeps_alert(offline):
     t = feed(DeviceAlertTracker(1, "AC1"), [80, 80])
     t.observe(reading(1, 80, raw={"CRIT_OX_ALRT": 1}, **offline), 90, 86, T0 + 15)
-    assert t.level == "none" and t.reason is None
+    assert t.level == "red"
     assert t.sock_reporting is False
-    assert (t._red_in, t._amber_in, t._red_out, t._amber_out) == (0, 0, 0, 0)
+    assert t.is_signal_lost(T0 + 15) is True
     assert t.last_new_reading_wall == T0 + 10
 
 
@@ -212,8 +222,12 @@ def test_missing_timestamp_deduplicates_vitals_and_logs_once_per_device(caplog):
     assert t.last_new_reading_wall == T0
     assert t.is_stale(T0 + 61)
     assert len([r for r in caplog.records if "Missing Owlet timestamp" in r.message]) == 1
+    # A new reading after > stale_after resets the pre-outage streak, so 1 sample isn't red;
+    # a second fresh distinct sample triggers red.
     t.observe(normalize_reading(raw | {"heart_rate": 131}, "AC1"), 90, 86, T0 + 62)
-    assert t.level == "red" and t.last_new_reading_wall == T0 + 62
+    assert t.level == "none" and t.last_new_reading_wall == T0 + 62
+    t.observe(normalize_reading(raw | {"heart_rate": 132}, "AC1"), 90, 86, T0 + 67)
+    assert t.level == "red" and t.last_new_reading_wall == T0 + 67
 
 
 def test_missing_timestamp_still_processes_changed_alarm_and_offline_flags():
@@ -223,7 +237,9 @@ def test_missing_timestamp_still_processes_changed_alarm_and_offline_flags():
     t.observe(normalize_reading(raw | {"CRIT_OX_ALRT": 1}, "AC1"), 90, 86, T0 + 1)
     assert t.level == "red" and t.reason == "owlet_flag"
     t.observe(normalize_reading(raw | {"sock_off": True}, "AC1"), 90, 86, T0 + 2)
-    assert t.level == "none" and not t.sock_reporting
+    assert t.level == "red" and not t.sock_reporting and t.is_signal_lost(T0 + 2)
+    t.observe(normalize_reading(raw | {"charging": True}, "AC1"), 90, 86, T0 + 3)
+    assert t.level == "none" and t.charging is True
 
 
 @pytest.mark.parametrize("timestamp_key", ["last_updated", "lastUpdated", "timestamp", "data_updated_at"])
@@ -237,12 +253,14 @@ def test_real_timestamps_count_identical_vitals_as_distinct_samples(timestamp_ke
     assert t.level == "red" and t.last_new_reading_wall == T0 + 1
 
 
-def test_offline_reading_clears_and_never_triggers():
+def test_offline_reading_enters_signal_lost_from_red_and_never_triggers_from_none():
     t = feed(DeviceAlertTracker(1, "AC1"), [80, 80])
     assert t.level == "red"
     t.observe(reading(2, 0, hr=0), 90, 86, T0 + 20)
-    assert t.level == "none" and t.sock_reporting is False
-    # Zeros and sock-off never count toward a level.
+    assert t.level == "red" and t.sock_reporting is False and t.is_signal_lost(T0 + 20)
+    # Charging clears the alert; zeros and sock-off never start a new alert from none.
+    t.observe(reading(2, 0, hr=0, charging=True), 90, 86, T0 + 25)
+    assert t.level == "none"
     feed(t, [0, 0, 0], start=3)
     t.observe(reading(6, 80, sock_off=True), 90, 86, T0 + 60)
     t.observe(reading(7, 80, sock_off=True), 90, 86, T0 + 70)
@@ -282,16 +300,16 @@ def test_first_charging_reading_clears_red_even_with_duplicate_timestamp(sample)
 
 
 @pytest.mark.parametrize("spo2,level", [(80, "red"), (88, "amber")])
-def test_stale_alert_becomes_amber_signal_lost(spo2, level):
+def test_stale_alert_keeps_level_as_signal_lost(spo2, level):
     m = AlertMonitor()
     for i, v in enumerate([spo2, spo2]):
         m.observe(1, "Baby", reading(i, v), 90, 86, T0 + 10 * i)
     assert m.state(1, [1], True, T0 + 10)["level"] == level
     s = m.state(1, [1], True, T0 + 10 + 61)
-    assert s["level"] == s["active_level"] == "amber"
+    assert s["level"] == s["active_level"] == level
     assert s["signal_lost"] is True
     d = s["devices"][0]
-    assert d["stale"] is True and d["level"] == "amber"
+    assert d["stale"] is True and d["level"] == level
     assert d["signal_lost"] is True and d["reason"] == "signal_lost"
 
 
@@ -322,7 +340,7 @@ def test_signal_lost_expires_after_ten_minutes():
     m = _red_monitor()  # red, last new sample at T0 + 10, stale_after 60
     lost_until = T0 + 10 + 60 + SIGNAL_LOST_SECONDS
     s = m.state(1, [1], True, lost_until)
-    assert s["active_level"] == "amber" and s["signal_lost"] is True
+    assert s["active_level"] == "red" and s["signal_lost"] is True
     s = m.state(1, [1], True, lost_until + 1)
     assert s["level"] == s["active_level"] == "none"
     assert s["signal_lost"] is False
@@ -351,12 +369,12 @@ def test_forget_account_drops_only_that_accounts_devices():
 def test_stopping_a_poller_clears_its_alert_and_ignores_late_readings():
     poller = Poller(_FakeStore({}), read_once=None, interval_seconds=10, account_id=7)  # type: ignore[arg-type]
     for i in range(2):
-        asyncio.run(poller._feed_alerts(reading(i, 80)))
+        asyncio.run(poller._feed_alerts(now_reading(i, 80)))
     assert ALERTS.state(1, [7], True, time.time())["active_level"] == "red"
     asyncio.run(poller.stop())
     assert (7, "AC1") not in ALERTS.trackers
     # A poll that was still in flight when stop() ran must not re-add the device.
-    asyncio.run(poller._feed_alerts(reading(2, 80)))
+    asyncio.run(poller._feed_alerts(now_reading(2, 80)))
     assert ALERTS.trackers == {}
 
 
@@ -368,12 +386,12 @@ def test_signal_lost_is_snoozed_for_15_seconds():
     assert s["signal_lost"] is True and s["active_level"] == "none"
     assert s["snoozed"] is True
     s = m.state(1, [1], True, now + 15)
-    assert s["signal_lost"] is True and s["active_level"] == "amber"
+    assert s["signal_lost"] is True and s["active_level"] == "red"
 
 
 def test_signal_lost_does_not_mask_another_devices_red_alert():
     m = _red_monitor()
-    m.observe(2, "Other baby", reading(0, 80, serial="AC2", raw={"CRIT_OX_ALRT": 1}), 90, 86, T0 + 71)
+    m.observe(2, "Other baby", reading(7, 80, serial="AC2", raw={"CRIT_OX_ALRT": 1}), 90, 86, T0 + 71)
     s = m.state(1, [1, 2], True, T0 + 71)
     assert s["active_level"] == "red" and s["signal_lost"] is True
     s = m.state(2, [2], True, T0 + 71)
@@ -594,7 +612,7 @@ class _FakeStore:
 def test_thresholds_come_from_preferences_and_critical_is_clamped():
     poller = Poller(_FakeStore({"o2_warn_threshold": 94, "o2_critical_threshold": 97}),
                     read_once=None, interval_seconds=5, account_id=7)  # type: ignore[arg-type]
-    asyncio.run(poller._feed_alerts(reading(0, 95)))
+    asyncio.run(poller._feed_alerts(now_reading(0, 95)))
     d = ALERTS.state(1, [7], True, time.time())
     tracker = ALERTS.trackers[(7, "AC1")]
     assert tracker.warn_threshold == 94 and tracker.critical_threshold == 93
@@ -624,7 +642,7 @@ def test_collection_survives_alert_engine_failure(monkeypatch):
 
         async def read_once():
             poller._stop.set()
-            return reading(0, 80)
+            return now_reading(0, 80)
 
         poller = Poller(Store({}), read_once=read_once, interval_seconds=0, account_id=1)
         poller._maybe_send_readiness = lambda: asyncio.sleep(0)  # type: ignore[method-assign]
@@ -653,7 +671,7 @@ def test_alerts_survive_a_failing_database_write():
     async def read_once():
         nonlocal count
         count += 1
-        return reading(count, 80)
+        return now_reading(count, 80)
 
     poller = Poller(Store({}), read_once=read_once, interval_seconds=0, account_id=1)
     poller._maybe_send_readiness = lambda: asyncio.sleep(0)  # type: ignore[method-assign]
@@ -677,9 +695,9 @@ def test_alerts_keep_the_last_settings_when_the_account_row_cannot_be_read():
     # Custom tiers: 93 is amber only under the account's own warn threshold.
     poller = Poller(Store({"o2_warn_threshold": 95, "o2_critical_threshold": 88}),
                     read_once=None, interval_seconds=10, account_id=7)  # type: ignore[arg-type]
-    asyncio.run(poller._feed_alerts(reading(0, 93)))
+    asyncio.run(poller._feed_alerts(now_reading(0, 93)))
     Store.broken = True
-    asyncio.run(poller._feed_alerts(reading(1, 93)))
+    asyncio.run(poller._feed_alerts(now_reading(1, 93)))
     state = ALERTS.state(1, [7], True, time.time())
     assert state["active_level"] == "amber"
     assert state["devices"][0]["warn_threshold"] == 95
@@ -688,7 +706,7 @@ def test_alerts_keep_the_last_settings_when_the_account_row_cannot_be_read():
     ALERTS.reset()
     fresh = Poller(Store({}), read_once=None, interval_seconds=10, account_id=8)  # type: ignore[arg-type]
     for i in range(2):
-        asyncio.run(fresh._feed_alerts(reading(i, 80)))
+        asyncio.run(fresh._feed_alerts(now_reading(i, 80)))
     assert ALERTS.state(1, [8], True, time.time())["active_level"] == "red"
     ALERTS.reset()
 
@@ -704,7 +722,7 @@ STATE_KEYS = {
     "generated_at", "collecting", "level", "active_level", "snoozed", "snoozed_until",
     "snooze_seconds_left", "snooze_seconds", "test", "devices", "signal_lost", "remote_mode",
     "acknowledged", "acknowledged_until", "ack_seconds_left", "awake_event_id",
-    "collector_status",
+    "collector_status", "recording_fault", "poll_interval_seconds",
 }
 
 
@@ -727,7 +745,7 @@ def test_api_alert_routes(app_bundle):
 
         now = time.time()
         for i, v in enumerate([80, 80]):
-            ALERTS.observe(account_id, "Baby", reading(i, v), 90, 86, now)
+            ALERTS.observe(account_id, "Baby", now_reading(i, v), 90, 86, now)
         s = client.get("/api/alert-state").json()
         assert s["level"] == "red" and s["active_level"] == "red"
         assert set(s["devices"][0]) == DEVICE_KEYS
@@ -766,6 +784,25 @@ def test_api_alert_state_requires_login(app_bundle):
         assert client.get("/api/alert-state").status_code == 401
 
 
+def test_api_alert_state_exposes_poll_interval_seconds(app_bundle):
+    app, store, auth_store = app_bundle
+
+    async def setup():
+        await store.init()
+        await auth_store.init()
+        user, token = await make_user(auth_store, "poll@example.com")
+        account = await store.create_account(email="poll-owlet@example.com", user_id=user["id"])
+        return token, int(account["id"])
+
+    token, account_id = asyncio.run(setup())
+    with client_for(app, token) as client:
+        assert client.get("/api/alert-state").json()["poll_interval_seconds"] is None
+        for interval in (5, 60, 300):
+            r = client.patch(f"/api/accounts/{account_id}", json={"poll_interval_seconds": interval})
+            assert r.status_code == 200
+            assert client.get("/api/alert-state").json()["poll_interval_seconds"] == interval
+
+
 @pytest.fixture
 def two_alert_users(app_bundle):
     app, store, auth_store = app_bundle
@@ -778,7 +815,7 @@ def two_alert_users(app_bundle):
             user, token = await make_user(auth_store, f"{name}@example.com")
             account = await store.create_account(email=f"{name}-sock@example.com", user_id=user["id"])
             for i in range(2):
-                ALERTS.observe(account["id"], name, reading(i, 80), 90, 86, time.time())
+                ALERTS.observe(account["id"], name, now_reading(i, 80), 90, 86, time.time())
             users.append((token, account["id"]))
         return users
 
@@ -792,7 +829,7 @@ def test_api_snooze_is_user_scoped_and_other_users_polls_cannot_cancel_it(two_al
         assert bob.get("/api/alert-state").json()["active_level"] == "red"
         # A poll with no alert in Bob's scope must not clear Alice's snooze.
         for i in (2, 3):
-            ALERTS.observe(bob_account, "bob", reading(i, 97), 90, 86, time.time())
+            ALERTS.observe(bob_account, "bob", now_reading(i, 97), 90, 86, time.time())
         assert bob.get("/api/alert-state").json()["level"] == "none"
         s = alice.get("/api/alert-state").json()
         assert s["snoozed"] is True and s["active_level"] == "none"
@@ -805,7 +842,7 @@ def test_api_acknowledge_is_user_scoped(two_alert_users):
         b = bob.get("/api/alert-state").json()
         assert b["active_level"] == "red" and b["acknowledged"] is False
         for i in (2, 3):
-            ALERTS.observe(bob_account, "bob", reading(i, 97), 90, 86, time.time())
+            ALERTS.observe(bob_account, "bob", now_reading(i, 97), 90, 86, time.time())
         assert bob.get("/api/alert-state").json()["level"] == "none"
         s = alice.get("/api/alert-state").json()
         assert s["acknowledged"] is True and s["active_level"] == "none" and s["level"] == "red"
@@ -976,7 +1013,7 @@ def test_configured_snooze_still_cancelled_by_escalation():
 def test_per_account_stale_timeout(interval, configured, not_stale_at, stale_at):
     poller = Poller(_FakeStore({"alert_stale_seconds": configured}),
                     read_once=None, interval_seconds=interval, account_id=7)  # type: ignore[arg-type]
-    asyncio.run(poller._feed_alerts(reading(0, 97)))
+    asyncio.run(poller._feed_alerts(now_reading(0, 97)))
     tracker = ALERTS.trackers[(7, "AC1")]
     start = tracker.last_new_reading_wall
     assert not tracker.is_stale(start + not_stale_at)
@@ -1005,7 +1042,7 @@ def _user_with_accounts(app_bundle, prefs_list):
 def _make_red(account_id):
     now = time.time()
     for i in range(2):
-        ALERTS.observe(account_id, "Baby", reading(i, 80), 90, 86, now)
+        ALERTS.observe(account_id, "Baby", now_reading(i, 80), 90, 86, now)
 
 
 def _epoch(iso: str) -> float:
@@ -1266,8 +1303,8 @@ def test_api_awake_event_is_user_scoped(two_alert_users):
     app, users = two_alert_users
     (alice_token, alice_id), (bob_token, _) = users
     now = time.time()
-    ALERTS.observe(alice_id, "alice", reading(10, 97, sleep_state="8"), 90, 86, now, awake_chime=True)
-    ALERTS.observe(alice_id, "alice", reading(11, 97, sleep_state="1"), 90, 86, now, awake_chime=True)
+    ALERTS.observe(alice_id, "alice", now_reading(10, 97, sleep_state="8"), 90, 86, now, awake_chime=True)
+    ALERTS.observe(alice_id, "alice", now_reading(11, 97, sleep_state="1"), 90, 86, now, awake_chime=True)
     with client_for(app, alice_token) as client:
         assert isinstance(client.get("/api/alert-state").json()["awake_event_id"], int)
     with client_for(app, bob_token) as client:
@@ -1288,7 +1325,7 @@ def test_poller_passes_awake_chime(monkeypatch, prefs, expected):
 
     monkeypatch.setattr(ALERTS, "observe", spy)
     poller = Poller(_FakeStore(prefs), read_once=None, interval_seconds=5, account_id=7)  # type: ignore[arg-type]
-    asyncio.run(poller._feed_alerts(reading(0, 95)))
+    asyncio.run(poller._feed_alerts(now_reading(0, 95)))
     assert seen["awake_chime"] is expected
 
 
@@ -1299,7 +1336,7 @@ def test_poller_awake_failure_still_alerts(monkeypatch):
     monkeypatch.setattr(DeviceAlertTracker, "awake_transition", boom)
     poller = Poller(_FakeStore({"awake_chime": True}), read_once=None, interval_seconds=10, account_id=7)  # type: ignore[arg-type]
     for i in range(2):
-        asyncio.run(poller._feed_alerts(reading(i, 80, sleep_state="1")))
+        asyncio.run(poller._feed_alerts(now_reading(i, 80, sleep_state="1")))
     assert ALERTS.state(1, [7], True, time.time())["active_level"] == "red"
 
 
@@ -1341,21 +1378,27 @@ def test_long_outage_clears_or_steps_down_held_alert_without_false_red():
     feed(t, [80, 80])  # red
     assert t.level == "red"
     after_expiry = T0 + 10 + t.stale_after + SIGNAL_LOST_SECONDS + 5
+    at_expiry = lambda spo2: OwletReading(  # noqa: E731
+        device_serial="AC1",
+        recorded_at=datetime.fromtimestamp(after_expiry, tz=UTC),
+        oxygen_saturation=spo2,
+        heart_rate=130,
+    )
     # Healthy 98% after long outage must immediately clear held red (no flash).
-    t.observe(reading(10, 98), 90, 86, after_expiry)
+    t.observe(at_expiry(98), 90, 86, after_expiry)
     assert t.level == "none"
     assert t.as_dict(after_expiry)["level"] == "none"
 
     # Moderately low 88% after long red outage steps down to amber, not red.
     t2 = DeviceAlertTracker(1, "AC1")
     feed(t2, [80, 80])
-    t2.observe(reading(10, 88), 90, 86, after_expiry)
+    t2.observe(at_expiry(88), 90, 86, after_expiry)
     assert t2.level == "amber"
 
     # Critical 80% after long outage still resumes red immediately.
     t3 = DeviceAlertTracker(1, "AC1")
     feed(t3, [80, 80])
-    t3.observe(reading(10, 80), 90, 86, after_expiry)
+    t3.observe(at_expiry(80), 90, 86, after_expiry)
     assert t3.level == "red"
 
 
@@ -1461,3 +1504,54 @@ def test_acknowledge_and_snooze_break_through_for_second_device():
     s2 = m2.state(1, [1, 2], True, T0 + 16)
     assert s2["snoozed"] is False
     assert s2["active_level"] == "amber"
+
+
+def test_stale_cloud_reading_does_not_trigger_alert_and_reports_real_age():
+    m = AlertMonitor()
+    # Two advancing samples from 1 hour ago must not trigger a live alert.
+    m.observe(1, "Baby", reading(-361, 80), 90, 86, T0)
+    m.observe(1, "Baby", reading(-360, 80), 90, 86, T0 + 5)
+    s = m.state(1, [1], True, T0 + 5)
+    assert s["level"] == "none"
+    assert s["active_level"] == "none"
+    d = s["devices"][0]
+    assert d["stale"] is True
+    assert d["age_seconds"] >= 3600
+
+
+def test_pending_streak_resets_after_stale_gap():
+    t = DeviceAlertTracker(1, "AC1")
+    t.observe(reading(0, 80), 90, 86, T0, stale_after=60)
+    assert t._red_in == 1 and t.level == "none"
+    # 65s gap (> stale_after=60) must reset the pre-outage streak.
+    t.observe(reading(6, 80), 90, 86, T0 + 65, stale_after=60)
+    assert t._red_in == 1 and t.level == "none"
+    t.observe(reading(7, 80), 90, 86, T0 + 70, stale_after=60)
+    assert t.level == "red"
+
+
+@pytest.mark.parametrize("offline", [{"sock_off": True}, {"sock_disconnected": True}])
+def test_red_alert_with_sock_off_or_disconnected_stays_red_and_charging_clears(offline):
+    m = AlertMonitor()
+    for i in range(2):
+        m.observe(1, "Baby", reading(i, 80), 90, 86, T0 + 10 * i)
+    assert m.state(1, [1], True, T0 + 10)["active_level"] == "red"
+    m.observe(1, "Baby", reading(2, 80, **offline), 90, 86, T0 + 20)
+    s = m.state(1, [1], True, T0 + 20)
+    assert s["level"] == "red" and s["active_level"] == "red" and s["signal_lost"] is True
+    # Charging is intentional dock -> clears silently.
+    m.observe(1, "Baby", reading(3, 80, charging=True), 90, 86, T0 + 30)
+    s = m.state(1, [1], True, T0 + 30)
+    assert s["level"] == "none" and s["active_level"] == "none" and s["signal_lost"] is False
+
+
+def test_malformed_timestamp_marks_synthesized_and_deduplicates_frozen_vitals():
+    t = DeviceAlertTracker(1, "AC1")
+    for i in range(3):
+        r = normalize_reading(
+            {"oxygen_saturation": 80, "heart_rate": 130, "last_updated": "not-a-timestamp"},
+            "AC1",
+        )
+        assert r.timestamp_synthesized is True
+        t.observe(r, 90, 86, T0 + i)
+    assert t.level == "none" and t._red_in == 1

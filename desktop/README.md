@@ -33,11 +33,11 @@ Nothing leaves your machine.
 > backfill). Gaps are shown honestly in the charts as "collector off" bands.
 > For uninterrupted 24/7 history, run the Docker/server version instead.
 >
-> **One collector per Owlet login.** The desktop app is its own collector, not a
-> viewer for a server instance. If a Docker/server instance is already polling
-> your Owlet account, don't run this app alongside it — the two refresh the same
-> Owlet token and sign each other out, leaving gaps on both sides. Server users
-> should open the server's web page in a browser (installable as a PWA) instead.
+> **Remote server vs. Collect on this PC.** Connecting the desktop app to a live Docker/server
+> instance runs it as a **view-only** window (no local collector and no native PC alerts,
+> widget, or alarm). Standalone **Collect on this PC** mode runs its own collector and enables
+> native PC alerts — do not run it alongside a server instance for the same Owlet login, or the
+> two refresh the same Owlet token and sign each other out, leaving gaps on both sides.
 
 ## Using the alerts (version 0.2)
 
@@ -54,6 +54,18 @@ alarm. Until you confirm, every start shows this step again. You can run the tes
 time with the **Test amber** / **Test red** buttons (each runs for 20 seconds; the tray
 menu and the widget's right-click menu have them too). **Test red** uses the real alarm
 path, so you hear the volume you chose.
+
+### What triggers PC alerts (and what doesn't)
+
+- **Oxygen-only flash and alarm:** Amber/red screen flashes and the WASAPI alarm are driven by
+  oxygen only (two consecutive readings below your thresholds, or Owlet's low/critical oxygen
+  flags). Owlet low/high heart-rate flags are recorded as warning notifications in the bell
+  menu only and do not flash or sound the PC alarm.
+- **Single-reading custom Low-O₂ notification:** The optional **Low-O₂ alert** under Settings →
+  Alerts & reports rings the bell and shows a toast/ping on a single reading below the chosen
+  threshold, unlike the two-reading rule for amber/red PC alerts.
+- **Sidecar restarts:** Active alert, snooze, and acknowledge state are kept in memory on the
+  local server, so a sidecar restart briefly resets them until the next fresh readings arrive.
 
 ### Settings: Alerts
 
@@ -72,6 +84,7 @@ path, so you hear the volume you chose.
 | Alarm device | Default device | The default device, **all outputs** (speakers and headset together), or one device from the list. |
 | Unmute and raise volume on red | On | A red alert unmutes the alarm device and raises it to the level below, then puts the previous mute and volume back when the alert ends. With it off, the alarm plays at whatever the PC is set to, and a muted PC shows up as an armed problem. |
 | Alarm volume level | 60% (range 20-100) | The level a red alert raises the volume to. It only ever raises: if the PC is already louder, it is left alone. |
+| Monitoring-loss notice | Off | Shows a one-time Windows notification and gentle chime after the chosen silence (2–15 min) if readings stop arriving or the sock disconnects while no oxygen alert is active (excluding charging). |
 | Keep this PC awake | On | Stops the PC sleeping on its idle timer while readings are being collected. The screen may still turn off. |
 | Start at login | Off | Starts the app with Windows, hidden: you see only the widget, not the dashboard. (First run takes priority: until you confirm the test alerts, the dashboard opens on the test step.) |
 | Game mode | Automatic | Automatic: when Windows reports a fullscreen game or app, flash every monitor and shrink the widget to the small pill, then restore both afterwards. Always: do that all the time. Never: use your own flash target and widget size. |
@@ -169,11 +182,15 @@ shown in words:
 | Alert status unknown | The widget stopped getting answers from the app's alert check. Restart the app. |
 | Dashboard server not responding | The built-in server isn't answering. The app restarts it automatically; if this stays, quit and reopen the app. |
 | Dashboard server keeps stopping | It restarted 3 times in 10 minutes and the app has stopped trying. Quit and reopen the app. |
+| Connecting to Owlet / Waiting for first reading | The collector is starting up or waiting for the first real sock reading. |
+| Owlet sign-in needed / Can't reach Owlet, retrying | The collector cannot reach Owlet or needs your Owlet login refreshed. |
 | No audio device / Chosen audio device not found / Can't check the audio device | The alarm may have nowhere to play. Plug in or choose a working device in Settings, This PC. |
 | Alarm sound fell back to basic playback | The normal alarm path failed, so a basic sound on the default device is used instead. Press Test red to check; restarting the app usually fixes it. |
 | Windows is muted | Windows is muted and "Unmute and raise volume on red" is off. Unmute, or turn that setting on. |
 | PC may sleep | The app isn't holding the PC awake. Turn "Keep this PC awake" on, or check the Windows power settings. |
-| No data for Nm / No recent data | No new reading for longer than the stale timeout. Check the sock, the base station, the Owlet app and your internet. |
+| No data for Nm / No recent data / Signal lost | No new reading for longer than the stale timeout, or the sock lost signal. Check the sock, the base station, the Owlet app and your internet. |
+| Not saving readings | Readings are still arriving for live alerts, but writing to the local SQLite history database failed (disk full or file locked). |
+| Slow polling (up to Nm delay) | Update interval is above 30 seconds, so a two-reading low-oxygen alert can take up to `2 × interval` to fire. Lower **Update every** in Settings → Display for faster alerts. |
 | Not monitoring: No Owlet account linked / Viewing a remote server / Sock off / Charging | Shown in grey, not as a fault: this PC isn't the one watching right now, or the sock isn't reporting. Link an account, or check the sock is on and not charging. |
 
 With more than one baby or account, a problem is prefixed with the account name. The

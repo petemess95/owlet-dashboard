@@ -685,21 +685,40 @@
       return section(heading, caveat + `<div class="tiles">${tiles.join('')}</div>`);
     }
 
+    let bootRetryMs = 5000, bootTimer = null;
+    async function fetchJson(url) {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res.json();
+    }
+
     async function boot() {
       let rollups = [], rollups5 = [], careEvents = [], challenges = [], deviceName = null;
       try {
-        const [r30, r5, ev, ch, accounts] = await Promise.all([
-          fetch('/api/rollups?bucket=30m&hours=336&limit=100000').then(r => r.json()),
-          fetch('/api/rollups?bucket=5m&hours=336&limit=100000').then(r => r.json()).catch(() => ({})),
-          fetch('/api/events?hours=336&limit=2000').then(r => r.json()).catch(() => ({})),
-          fetch('/api/oxygen-challenges?hours=336&limit=100').then(r => r.json()).catch(() => ({})),
-          fetch('/api/accounts').then(r => r.json())
+        const accounts = await fetchJson('/api/accounts');
+        const list = accounts.accounts || [];
+        const account = window.owletActiveAccount ? window.owletActiveAccount(list) : list[0];
+        const accountId = account ? account.id : null;
+        const devUrl = accountId != null
+          ? `/api/devices?account=${encodeURIComponent(String(accountId))}`
+          : '/api/devices';
+        const devices = await fetch(devUrl).then(r => r.json()).catch(() => ({}));
+        const devList = devices.devices || [];
+        const storedSerial = localStorage.getItem('owletSelectedDeviceSerial');
+        const chosenDev = (storedSerial && devList.find(d => d.serial === storedSerial)) || devList[0];
+        const deviceSerial = chosenDev ? chosenDev.serial : null;
+        const scopeQ = window.owletScopeParams ? window.owletScopeParams(accountId, deviceSerial) : '';
+        const accQ = window.owletScopeParams ? window.owletScopeParams(accountId, null) : '';
+        const [r30, r5, ev, ch] = await Promise.all([
+          fetchJson(`/api/rollups?bucket=30m&hours=336&limit=100000${scopeQ}`),
+          fetch(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQ}`).then(r => r.json()).catch(() => ({})),
+          fetch(`/api/events?hours=336&limit=2000${accQ}`).then(r => r.json()).catch(() => ({})),
+          fetch(`/api/oxygen-challenges?hours=336&limit=100${scopeQ}`).then(r => r.json()).catch(() => ({}))
         ]);
         rollups = r30.rollups || [];
         rollups5 = r5.rollups || [];
         careEvents = (ev.events || []).map(e => ({ ...e, t: Date.parse(e.at) }));
         challenges = ch.items || [];
-        const account = (accounts.accounts || [])[0];
         const prefs = (account && account.dashboard_preferences) || {};
         O2 = window.owletO2(prefs);
         deviceName = prefs.baby_name || null;
@@ -707,9 +726,15 @@
         BIRTH = prefs.birth_date || null;
         FEEDS = prefs.feed_tracking !== false;
       } catch (error) {
-        el('content').innerHTML = '<div class="empty">Could not load readings — is the collector running?</div>';
+        el('content').innerHTML = '<div class="empty">Could not load readings — is the collector running? Retrying…</div>';
+        if (bootTimer) clearTimeout(bootTimer);
+        const wait = bootRetryMs;
+        bootRetryMs = Math.min(30000, bootRetryMs * 2);
+        bootTimer = setTimeout(boot, wait);
         return;
       }
+      bootRetryMs = 5000;
+      bootTimer = null;
       el('title').innerHTML = deviceName ? `The shape of <em>${deviceName}’s</em> days` : 'The shape of the days';
       const days = dayGrid(rollups);
       if (!days.length) {

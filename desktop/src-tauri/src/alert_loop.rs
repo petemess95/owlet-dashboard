@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -51,10 +51,159 @@ struct ArmedTracker {
     last_unmute: bool,
 }
 
+#[derive(Clone, Debug)]
+struct DeviceSilence {
+    account_name: Option<String>,
+    quiet_since: Option<Instant>,
+    notified: bool,
+}
+
+/// Tracks live-monitored sock devices and emits a one-time notice if
+/// monitoring goes silent for `threshold_minutes` while `level == "none"`.
+#[derive(Default)]
+pub(crate) struct DisconnectNoticeTracker {
+    monitored: BTreeMap<String, DeviceSilence>,
+}
+
+impl DisconnectNoticeTracker {
+    pub(crate) fn on_poll(
+        &mut self,
+        state: Option<&Value>,
+        applied_level: &str,
+        threshold_minutes: u8,
+        now: Instant,
+    ) -> Vec<(String, String)> {
+        if threshold_minutes == 0 {
+            for entry in self.monitored.values_mut() {
+                entry.quiet_since = None;
+                entry.notified = false;
+            }
+            return Vec::new();
+        }
+        let threshold = Duration::from_secs(u64::from(threshold_minutes) * 60);
+        let Some(state) = state else {
+            if applied_level != "none" || self.monitored.is_empty() {
+                for entry in self.monitored.values_mut() {
+                    entry.quiet_since = None;
+                }
+                return Vec::new();
+            }
+            let mut should_notify = false;
+            for entry in self.monitored.values_mut() {
+                let since = *entry.quiet_since.get_or_insert(now);
+                if !entry.notified && now.saturating_duration_since(since) >= threshold {
+                    should_notify = true;
+                }
+            }
+            if should_notify {
+                for entry in self.monitored.values_mut() {
+                    entry.notified = true;
+                }
+                return vec![(
+                    "Owlet monitoring stopped".into(),
+                    format!("Dashboard server not responding for {threshold_minutes} min."),
+                )];
+            }
+            return Vec::new();
+        };
+
+        if state["collecting"].as_bool() != Some(true) {
+            self.monitored.clear();
+            return Vec::new();
+        }
+        if state["level"].as_str().unwrap_or("none") != "none" {
+            for entry in self.monitored.values_mut() {
+                entry.quiet_since = None;
+            }
+            return Vec::new();
+        }
+
+        let devices: Vec<&Value> = state["devices"]
+            .as_array()
+            .map(|arr| arr.iter().filter(|d| d["device_serial"].as_str() != Some("TEST")).collect())
+            .unwrap_or_default();
+        let collector_status = state["collector_status"].as_str().unwrap_or("ok");
+        let collector_fault = matches!(collector_status, "retrying" | "needs_signin");
+
+        for d in &devices {
+            let Some(serial) = d["device_serial"].as_str() else { continue };
+            let reporting = !collector_fault
+                && d["sock_reporting"].as_bool() == Some(true)
+                && d["stale"].as_bool() != Some(true)
+                && d["charging"].as_bool() != Some(true);
+            if reporting {
+                let account_name = d["account_name"].as_str().map(String::from);
+                self.monitored.insert(
+                    serial.to_string(),
+                    DeviceSilence { account_name, quiet_since: None, notified: false },
+                );
+            }
+        }
+
+        let keys: Vec<String> = self.monitored.keys().cloned().collect();
+        for serial in &keys {
+            let dev = devices.iter().find(|d| d["device_serial"].as_str() == Some(serial.as_str())).copied();
+            if dev.is_some_and(|d| d["charging"].as_bool() == Some(true)) {
+                self.monitored.remove(serial);
+            }
+        }
+
+        let multi = self.monitored.len() > 1;
+        let mut notices = Vec::new();
+        for (serial, entry) in &mut self.monitored {
+            let dev = devices.iter().find(|d| d["device_serial"].as_str() == Some(serial.as_str())).copied();
+            let healthy = dev.is_some_and(|d| {
+                !collector_fault
+                    && d["sock_reporting"].as_bool() == Some(true)
+                    && d["stale"].as_bool() != Some(true)
+            });
+            if healthy {
+                continue;
+            }
+            let since = *entry.quiet_since.get_or_insert_with(|| {
+                if let Some(age) = dev
+                    .filter(|d| d["stale"].as_bool() == Some(true))
+                    .and_then(|d| d["age_seconds"].as_f64())
+                    .filter(|a| a.is_finite() && *a > 0.0)
+                {
+                    now.checked_sub(Duration::from_secs_f64(age.min(86400.0))).unwrap_or(now)
+                } else {
+                    now
+                }
+            });
+            if !entry.notified && now.saturating_duration_since(since) >= threshold {
+                entry.notified = true;
+                let prefix = if multi {
+                    entry
+                        .account_name
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("{s}: "))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let reason = if collector_status == "needs_signin" {
+                    "Owlet sign-in needed".to_string()
+                } else if collector_status == "retrying" {
+                    "Can't reach Owlet".to_string()
+                } else if dev.is_some_and(|d| d["stale"].as_bool() == Some(true)) {
+                    format!("No new readings for {threshold_minutes} min")
+                } else {
+                    format!("Sock disconnected or off for {threshold_minutes} min")
+                };
+                notices.push(("Owlet monitoring stopped".to_string(), format!("{prefix}{reason}")));
+            }
+        }
+        notices
+    }
+}
+
 pub(crate) fn alert_loop(app: AppHandle) {
     let mut failures: u32 = 0;
     let mut tracker = ArmedTracker::default();
     let mut chime = crate::gamemode::ChimeMemory::default();
+    let mut disconnect_notice = DisconnectNoticeTracker::default();
     loop {
         // (awake_event_id, active_level) of this poll, only when it succeeded.
         let mut chime_poll: Option<(Option<i64>, String)> = None;
@@ -134,6 +283,34 @@ pub(crate) fn alert_loop(app: AppHandle) {
                     }
                     Chime::Play | Chime::SkipBusy => log_line("awake chime skipped: alert or alarm active"),
                     Chime::No => {}
+                }
+            }
+            let notice_minutes = app
+                .state::<crate::settings::DesktopSettings>()
+                .get()
+                .disconnect_notice_minutes;
+            let reachable = failures < FAILS_BEFORE_GIVING_UP;
+            let notice_state = if reachable { tracker.last_state.as_ref() } else { None };
+            let applied_level = if let Some(s) = notice_state {
+                s["level"].as_str().unwrap_or("none").to_string()
+            } else {
+                app.state::<Shell>()
+                    .applied
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .level
+                    .clone()
+            };
+            let notices = disconnect_notice.on_poll(notice_state, &applied_level, notice_minutes, Instant::now());
+            if !notices.is_empty() {
+                let mut chime_played = false;
+                for (title, body) in notices {
+                    log_line(&format!("disconnect notice: {body}"));
+                    crate::commands::native_toast(&app, title, body);
+                    if !chime_played && !crate::audio::alarm_active() {
+                        crate::audio::play_chime();
+                        chime_played = true;
+                    }
                 }
             }
         }));
@@ -231,9 +408,11 @@ pub(crate) fn unreachable_state(applied: &AppliedState, now: Instant) -> Value {
     let acked = applied.ack_until.is_some_and(|until| now < until);
     let recent = applied.last_seen.is_some_and(|seen| now.saturating_duration_since(seen) < SIGNAL_LOST_WINDOW);
     let had_alert = recent && matches!(applied.level.as_str(), "amber" | "red");
+    let held_level = if had_alert { applied.level.as_str() } else { "none" };
+    let active_level = if had_alert && !snoozed && !acked { held_level } else { "none" };
     json!({
-        "level": if had_alert { "amber" } else { "none" },
-        "active_level": if had_alert && !snoozed && !acked { "amber" } else { "none" },
+        "level": held_level,
+        "active_level": active_level,
         "signal_lost": had_alert,
         "snoozed": snoozed,
         "acknowledged": acked,
@@ -390,7 +569,7 @@ mod tests {
             assert_eq!(state["active_level"], "none");
             assert_eq!(state["signal_lost"], true);
             let state = unreachable_state(&applied, now + Duration::from_secs(15));
-            assert_eq!(state["active_level"], "amber");
+            assert_eq!(state["active_level"], level);
             assert_eq!(state["message"], "Dashboard server not responding");
         }
     }
@@ -406,7 +585,7 @@ mod tests {
             last_seen: Some(now),
         };
         let just_before = unreachable_state(&applied, now + SIGNAL_LOST_WINDOW - Duration::from_secs(1));
-        assert_eq!(just_before["active_level"], "amber");
+        assert_eq!(just_before["active_level"], "red");
         let after = unreachable_state(&applied, now + SIGNAL_LOST_WINDOW);
         assert_eq!(after["active_level"], "none");
         assert_eq!(after["signal_lost"], false);
@@ -428,7 +607,7 @@ mod tests {
         assert_eq!(acked["acknowledged"], true);
         assert_eq!(acked["signal_lost"], true);
         let expired = unreachable_state(&applied, now + Duration::from_secs(120));
-        assert_eq!(expired["active_level"], "amber");
+        assert_eq!(expired["active_level"], "red");
         assert_eq!(expired["acknowledged"], false);
     }
 
@@ -460,7 +639,7 @@ mod tests {
         applied.last_seen = Some(Instant::now());
         let state = unreachable_state(&applied, Instant::now());
         let payload = overlay_payload(&state, None, target);
-        assert_eq!(payload["level"], "amber");
+        assert_eq!(payload["level"], "red");
         assert_eq!(payload["message"], "Dashboard server not responding");
     }
 
@@ -476,5 +655,114 @@ mod tests {
         let gen = shell.snooze_generation.load(Ordering::SeqCst);
         let guard = shell.poll_state(gen);
         assert!(guard.is_some());
+    }
+
+    fn reporting_state(serial: &str, name: &str) -> Value {
+        json!({
+            "collecting": true,
+            "collector_status": "ok",
+            "level": "none",
+            "devices": [{
+                "device_serial": serial,
+                "account_name": name,
+                "sock_reporting": true,
+                "stale": false,
+                "charging": false
+            }]
+        })
+    }
+
+    #[test]
+    fn disconnect_notice_disabled_or_never_reported_stays_silent() {
+        let now = Instant::now();
+        let mut tracker = DisconnectNoticeTracker::default();
+        let live = reporting_state("A1", "Baby");
+        assert!(tracker.on_poll(Some(&live), "none", 0, now).is_empty());
+        let off = json!({
+            "collecting": true,
+            "level": "none",
+            "devices": [{ "device_serial": "A1", "sock_reporting": false, "stale": true, "age_seconds": 600 }]
+        });
+        assert!(tracker.on_poll(Some(&off), "none", 0, now + Duration::from_secs(600)).is_empty());
+
+        // Startup with sock already off: never seen live reporting -> silent.
+        let mut fresh = DisconnectNoticeTracker::default();
+        assert!(fresh.on_poll(Some(&off), "none", 2, now).is_empty());
+        assert!(fresh.on_poll(Some(&off), "none", 2, now + Duration::from_secs(300)).is_empty());
+    }
+
+    #[test]
+    fn disconnect_notice_fires_once_on_stale_or_disconnect_and_resets_on_recovery() {
+        let now = Instant::now();
+        let mut tracker = DisconnectNoticeTracker::default();
+        let live = reporting_state("A1", "Baby");
+        assert!(tracker.on_poll(Some(&live), "none", 2, now).is_empty());
+
+        // Stale with age_seconds=90 backdates quiet_since by 90s; 30s later reaches 2m.
+        let stale = json!({
+            "collecting": true,
+            "collector_status": "ok",
+            "level": "none",
+            "devices": [{ "device_serial": "A1", "account_name": "Baby", "sock_reporting": true, "stale": true, "age_seconds": 90.0 }]
+        });
+        assert!(tracker.on_poll(Some(&stale), "none", 2, now + Duration::from_secs(100)).is_empty());
+        let fired = tracker.on_poll(Some(&stale), "none", 2, now + Duration::from_secs(130));
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].0, "Owlet monitoring stopped");
+        assert_eq!(fired[0].1, "No new readings for 2 min");
+        // Subsequent polls during the same outage do not repeat.
+        assert!(tracker.on_poll(Some(&stale), "none", 2, now + Duration::from_secs(300)).is_empty());
+
+        // Recovery resets the tracker so a later sock-off can notify once again.
+        assert!(tracker.on_poll(Some(&live), "none", 2, now + Duration::from_secs(310)).is_empty());
+        let sock_off = json!({
+            "collecting": true,
+            "collector_status": "ok",
+            "level": "none",
+            "devices": [{ "device_serial": "A1", "account_name": "Baby", "sock_reporting": false, "stale": false, "charging": false }]
+        });
+        assert!(tracker.on_poll(Some(&sock_off), "none", 2, now + Duration::from_secs(320)).is_empty());
+        let fired_again = tracker.on_poll(Some(&sock_off), "none", 2, now + Duration::from_secs(440));
+        assert_eq!(fired_again.len(), 1);
+        assert_eq!(fired_again[0].1, "Sock disconnected or off for 2 min");
+    }
+
+    #[test]
+    fn disconnect_notice_ignores_charging_and_active_alerts() {
+        let now = Instant::now();
+        let mut tracker = DisconnectNoticeTracker::default();
+        let live = reporting_state("A1", "Baby");
+        assert!(tracker.on_poll(Some(&live), "none", 2, now).is_empty());
+
+        // Charging removes the device cleanly and never notifies.
+        let charging = json!({
+            "collecting": true,
+            "level": "none",
+            "devices": [{ "device_serial": "A1", "sock_reporting": false, "charging": true }]
+        });
+        assert!(tracker.on_poll(Some(&charging), "none", 2, now + Duration::from_secs(10)).is_empty());
+        assert!(tracker.on_poll(Some(&charging), "none", 2, now + Duration::from_secs(600)).is_empty());
+
+        // Active amber/red alert suppresses monitoring-loss notice.
+        assert!(tracker.on_poll(Some(&live), "none", 2, now + Duration::from_secs(610)).is_empty());
+        let amber = json!({
+            "collecting": true,
+            "level": "amber",
+            "devices": [{ "device_serial": "A1", "sock_reporting": false, "stale": true, "age_seconds": 300.0 }]
+        });
+        assert!(tracker.on_poll(Some(&amber), "amber", 2, now + Duration::from_secs(900)).is_empty());
+    }
+
+    #[test]
+    fn disconnect_notice_fires_once_when_server_unreachable_while_quiet() {
+        let now = Instant::now();
+        let mut tracker = DisconnectNoticeTracker::default();
+        let live = reporting_state("A1", "Baby");
+        assert!(tracker.on_poll(Some(&live), "none", 3, now).is_empty());
+        assert!(tracker.on_poll(None, "none", 3, now + Duration::from_secs(10)).is_empty());
+        let fired = tracker.on_poll(None, "none", 3, now + Duration::from_secs(190));
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].1, "Dashboard server not responding for 3 min.");
+        assert!(tracker.on_poll(None, "none", 3, now + Duration::from_secs(300)).is_empty());
     }
 }

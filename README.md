@@ -73,7 +73,14 @@ controller snooze).
   opacity, click-through mode, an "armed" health dot, and a live SpO₂ system tray icon.
 - **Layered Low-Oxygen Alerts:** Configurable amber and red alerts with a monitor flash
   (secondary monitor, primary border frame, or all monitors) and a WASAPI alarm (Beep,
-  Two-tone, or Pulse) that can unmute and raise volume on red.
+  Two-tone, or Pulse) that can unmute and raise volume on red. Flash overlays and the alarm
+  are **oxygen-only** (two consecutive low-SpO₂ readings or Owlet oxygen flags; Owlet
+  low/high heart-rate flags appear as warning notifications only). The optional **Low-O₂
+  notification** (bell/toast) fires on a single reading, and an optional **Monitoring-loss
+  notice** (Settings → This PC) can show a one-time toast and gentle chime if readings stop
+  or the sock disconnects while no oxygen alert is active (excluding charging). Active alert,
+  snooze, and acknowledge state are held in memory and briefly reset on a sidecar restart
+  until fresh readings arrive.
 - **Snooze & Acknowledge:** Quick **Snooze** (configurable length) or **"I'm checking"**
   acknowledge mode, controllable from the overlay, widget, tray, global hotkeys, or a
   **game controller button** (Xbox / PlayStation, with a 2-second accidental-press guard).
@@ -93,10 +100,12 @@ controller snooze).
 On first launch, choose how you want to run it:
 
 - **Connect to a live server (Recommended if you run Docker):** Uses the desktop app as a
-  viewer for your always-on server, giving you uninterrupted 24/7 history plus native PC
-  alerts.
+  **view-only** window for your always-on server, giving you uninterrupted 24/7 history
+  (view-only — no native PC alerts, widget, or alarm; use **Collect on this PC** for native
+  PC alerts).
 - **Collect on this PC:** Standalone mode with no server required. Records only while the
-  app is open and the PC is awake (sleep leaves permanent gaps).
+  app is open and the PC is awake (sleep leaves permanent gaps), and enables native PC
+  alerts, the desktop widget, and the alarm.
 
 > [!IMPORTANT]
 > Run **only one collector per Owlet login**, or the collectors will sign each other out and

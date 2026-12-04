@@ -6,11 +6,11 @@ from types import SimpleNamespace
 
 import pytest
 
+import app.owlet_client as owlet_client_mod
 from app.alerts import ALERTS
 from app.auth_store import AuthStore
 from app.main import create_app
 from app.models import OwletReading, normalize_reading
-import app.owlet_client as owlet_client_mod
 from app.owlet_client import OwletClient, is_auth_error
 from app.poller import Poller
 from app.quality import FrozenVitalsDetector
@@ -390,3 +390,202 @@ async def test_owlet_client_reauthenticate_preserves_tokens_on_failure():
     assert client.api._auth_token == "old-tok"
     assert client.api._refresh == "old-ref"
     await client.close()
+
+
+def test_normalize_reading_extracts_v2_and_v3_raw_timestamps_and_ms_epochs():
+    # Smart Sock 2 payload: flattened properties omit last_updated, raw properties carry data_updated_at.
+    v2 = normalize_reading(
+        {
+            "oxygen_saturation": 97,
+            "heart_rate": 128,
+            "OXYGEN_LEVEL": {"value": 97, "data_updated_at": "2026-12-03T10:00:05Z"},
+            "HEART_RATE": {"value": 128, "data_updated_at": "2026-12-03T10:00:04Z"},
+        },
+        "SS2-1",
+    )
+    assert v2.timestamp_synthesized is False
+    assert v2.recorded_at == datetime(2026, 12, 3, 10, 0, 5, tzinfo=UTC)
+
+    # v3 raw payload with REAL_TIME_VITALS.data_updated_at and no top-level last_updated.
+    v3 = normalize_reading(
+        {
+            "REAL_TIME_VITALS": {
+                "value": '{"ox": 96, "hr": 124}',
+                "data_updated_at": "2026-12-03T10:01:00Z",
+            }
+        },
+        "SS3-1",
+    )
+    assert v3.timestamp_synthesized is False
+    assert v3.recorded_at == datetime(2026, 12, 3, 10, 1, 0, tzinfo=UTC)
+
+    # Millisecond epoch parses cleanly to UTC.
+    ms = normalize_reading({"last_updated": 1_764_756_000_000, "oxygen_saturation": 98}, "SS3-2")
+    assert ms.timestamp_synthesized is False
+    assert ms.recorded_at == datetime.fromtimestamp(1_764_756_000, tz=UTC)
+
+
+@pytest.mark.asyncio
+async def test_poller_skips_duplicate_synthesized_inserts_and_future_readings(tmp_path):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    account = await store.create_account(email="poller@example.test")
+    now = datetime(2026, 12, 3, 12, 0, 0, tzinfo=UTC)
+    poller = Poller(store, read_once=None, account_id=account["id"])
+    poller._wall_clock = lambda: now.timestamp()
+
+    # Two identical readings without source timestamps -> stored only once.
+    r1 = normalize_reading({"oxygen_saturation": 97, "heart_rate": 130}, "AC1")
+    r2 = normalize_reading({"oxygen_saturation": 97, "heart_rate": 130}, "AC1")
+    assert r1.timestamp_synthesized is True
+    await poller._process_reading(r1)
+    await poller._process_reading(r2)
+
+    # A far-future reading (> 120s ahead) is skipped from storage.
+    future = normalize_reading(
+        {
+            "oxygen_saturation": 99,
+            "heart_rate": 120,
+            "last_updated": (now + timedelta(hours=3)).isoformat(),
+        },
+        "AC1",
+    )
+    await poller._process_reading(future)
+
+    rows = await store.get_readings(hours=None, account_ids=[account["id"]])
+    assert len(rows) == 1
+    assert rows[0].oxygen_saturation == 97
+
+
+@pytest.mark.asyncio
+async def test_owlet_client_polls_all_socks_and_skips_cams(monkeypatch):
+    class FakeAPI:
+        def __init__(self, *_a, **_kw):
+            self.tokens = {"api_token": "t", "expiry": 9999999999.0, "refresh": "r"}
+
+        async def authenticate(self):
+            return None
+
+        async def get_devices(self):
+            return [
+                {"device": {"dsn": "CAM1", "oem_model": "owlet_cam2", "product_name": "Owlet Cam"}},
+                {"device": {"dsn": "SOCK-A", "oem_model": "ss3", "product_name": "Dream Sock"}},
+                {"device": {"dsn": "SOCK-B", "oem_model": "ss3", "product_name": "Dream Sock 2"}},
+            ]
+
+        async def close(self):
+            return None
+
+    class FakeSock:
+        def __init__(self, _api, data):
+            self.serial = data["dsn"]
+
+        async def update_properties(self):
+            return {
+                "properties": {
+                    "oxygen_saturation": 98 if self.serial == "SOCK-A" else 95,
+                    "heart_rate": 130,
+                    "last_updated": "2026-12-03T12:00:00Z",
+                },
+                "raw_properties": {},
+            }
+
+    monkeypatch.setattr(owlet_client_mod, "OwletAPI", FakeAPI)
+    monkeypatch.setattr(owlet_client_mod, "Sock", FakeSock)
+
+    client = OwletClient(email="twins@example.test", password="pw")
+    await client.connect()
+    assert [s.serial for s in client.socks] == ["SOCK-A", "SOCK-B"]
+    readings = await client.read_once()
+    assert isinstance(readings, list)
+    assert [r.device_serial for r in readings] == ["SOCK-A", "SOCK-B"]
+    await client.close()
+
+
+def test_poller_rediscovers_devices_after_persistent_non_auth_failures():
+    store = FakeStore()
+    calls = {"connect": 0, "read": 0}
+
+    async def connect():
+        calls["connect"] += 1
+
+    async def read_once():
+        calls["read"] += 1
+        if calls["read"] <= 5:
+            raise OSError("stale sock endpoint")
+        poller._stop.set()
+        return _reading()
+
+    poller = Poller(store, read_once=read_once, interval_seconds=0, account_id=1, connect=connect)
+    poller._retry_delay = lambda: 0  # type: ignore[method-assign]
+    asyncio.run(poller._run())
+    assert calls["connect"] == 2
+    assert calls["read"] == 6
+    assert len(store.readings) == 1
+    assert poller.status == "ok"
+
+
+def test_poller_sets_recording_fault_on_db_write_failure_and_clears_on_recovery():
+    class FlakyStore(FakeStore):
+        def __init__(self):
+            super().__init__()
+            self.fail = True
+
+        async def insert_reading(self, reading, account_id=None):
+            if self.fail:
+                raise OSError("disk full")
+            await super().insert_reading(reading, account_id=account_id)
+
+    store = FlakyStore()
+    now = datetime.now(UTC)
+
+    async def run_cycle():
+        r1 = OwletReading(device_serial="SOCK1", recorded_at=now - timedelta(seconds=10), oxygen_saturation=80, heart_rate=130)
+        r2 = OwletReading(device_serial="SOCK1", recorded_at=now - timedelta(seconds=5), oxygen_saturation=80, heart_rate=130)
+        poller.read_once = lambda: asyncio.sleep(0, result=r1)
+        await poller._poll_once()
+        assert poller.recording_fault is True
+        assert poller.status == "ok"
+
+        store.fail = False
+        poller.read_once = lambda: asyncio.sleep(0, result=r2)
+        await poller._poll_once()
+        assert poller.recording_fault is False
+        assert len(store.readings) == 1
+        from app.alerts import monotonic_now
+
+        assert ALERTS.state(1, [1], True, monotonic_now())["level"] == "red"
+
+    poller = Poller(store, read_once=lambda: asyncio.sleep(0, result=_reading()), interval_seconds=5, account_id=1)
+    asyncio.run(run_cycle())
+
+
+@pytest.mark.asyncio
+async def test_alert_state_exposes_recording_fault_per_user(tmp_path):
+    db_path = tmp_path / "owlet.sqlite3"
+    store = ReadingStore(db_path)
+    await store.init()
+    auth = AuthStore(db_path)
+    alice, alice_session = await make_user(auth, "alice-rec@example.test")
+    bob, bob_session = await make_user(auth, "bob-rec@example.test")
+    alice_acc = await store.create_account(email="alice-sock@x.y", user_id=alice["id"])
+    await store.create_account(email="bob-sock@x.y", user_id=bob["id"])
+    app = create_app(store=store, settings=_settings(), start_poller=False, auth_store=auth)
+
+    async def stop(**kwargs):
+        return None
+
+    app.state.owlet_state.setdefault("pollers", []).append(
+        SimpleNamespace(
+            account_id=alice_acc["id"],
+            interval_seconds=5,
+            status="ok",
+            recording_fault=True,
+            client=None,
+            stop=stop,
+        )
+    )
+    with client_for(app, alice_session) as client:
+        assert client.get("/api/alert-state").json()["recording_fault"] is True
+    with client_for(app, bob_session) as client:
+        assert client.get("/api/alert-state").json()["recording_fault"] is False

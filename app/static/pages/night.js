@@ -493,31 +493,56 @@
       if (again) again.focus({ preventScroll: true });
     }
 
+    let bootRetryMs = 5000, bootTimer = null, booted = false;
+    async function fetchJson(url) {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res.json();
+    }
+
     async function boot() {
+      let scopeQ = '';
       try {
-        const [rollupData, accounts] = await Promise.all([
-          fetch('/api/rollups?bucket=5m&hours=336&limit=100000').then(r => r.json()),
-          fetch('/api/accounts').then(r => r.json())
-        ]);
+        const accounts = await fetchJson('/api/accounts');
+        const list = accounts.accounts || [];
+        const account = window.owletActiveAccount ? window.owletActiveAccount(list) : list[0];
+        const accountId = account ? account.id : null;
+        const devUrl = accountId != null
+          ? `/api/devices?account=${encodeURIComponent(String(accountId))}`
+          : '/api/devices';
+        const devices = await fetch(devUrl).then(r => r.json()).catch(() => ({}));
+        const devList = devices.devices || [];
+        const storedSerial = localStorage.getItem('owletSelectedDeviceSerial');
+        const chosenDev = (storedSerial && devList.find(d => d.serial === storedSerial)) || devList[0];
+        const deviceSerial = chosenDev ? chosenDev.serial : null;
+        scopeQ = window.owletScopeParams ? window.owletScopeParams(accountId, deviceSerial) : '';
+        const rollupData = await fetchJson(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQ}`);
         rollups = rollupData.rollups || [];
-        const account = (accounts.accounts || [])[0];
         const prefs = (account && account.dashboard_preferences) || {};
         if (prefs.baby_name) deviceName = prefs.baby_name;
         O2 = window.owletO2(prefs);
         NIGHT = nightWindowFrom(prefs);
       } catch (error) {
-        el('nightSub').textContent = 'could not load';
-        el('lede').textContent = 'Could not load readings — is the collector running?';
+        el('nightSub').textContent = 'could not load — retrying';
+        el('lede').textContent = 'Could not load readings — is the collector running? Retrying…';
+        if (bootTimer) clearTimeout(bootTimer);
+        const wait = bootRetryMs;
+        bootRetryMs = Math.min(30000, bootRetryMs * 2);
+        bootTimer = setTimeout(boot, wait);
         return;
       }
+      bootRetryMs = 5000;
+      bootTimer = null;
       render();
+      if (booted) return;
+      booted = true;
       el('content').addEventListener('click', onDipClick);
       window.addEventListener('resize', layoutMarks);
       el('prevNight').addEventListener('click', () => { nightOffset = Math.min(6, nightOffset + 1); render(); });
       el('nextNight').addEventListener('click', () => { nightOffset = Math.max(0, nightOffset - 1); render(); });
       setInterval(async () => {   // keep "still collecting" nights fresh
         if (nightOffset !== 0 || document.hidden) return;
-        const data = await fetch('/api/rollups?bucket=5m&hours=336&limit=100000').then(r => r.json()).catch(() => null);
+        const data = await fetch(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQ}`).then(r => r.json()).catch(() => null);
         if (data) { rollups = data.rollups || rollups; render(); }
       }, 300000);
     }
