@@ -227,7 +227,7 @@ pub(crate) fn show_overlays(app: &AppHandle, shown: &[(Target, Value)]) {
     for (label, (t, payload)) in labels.iter().zip(shown) {
         let payload = &with_label(payload, label);
         let Some(win) = ensure_overlay(app, label) else { continue };
-        app.state::<Shell>().overlay_payload.lock().unwrap().insert(label.clone(), payload.clone());
+        app.state::<Shell>().overlay_payload.lock().unwrap_or_else(|p| p.into_inner()).insert(label.clone(), payload.clone());
         place_overlay(&win, *t);
         let _ = win.set_ignore_cursor_events(t.border);
         let _ = app.emit_to(label.as_str(), "overlay-state", payload.clone());
@@ -242,7 +242,7 @@ pub(crate) fn update_overlay_text(app: &AppHandle, shown: &[(Target, Value)]) {
     for (i, (_, payload)) in shown.iter().enumerate() {
         let label = overlay_label(i);
         let payload = &with_label(payload, &label);
-        app.state::<Shell>().overlay_payload.lock().unwrap().insert(label.clone(), payload.clone());
+        app.state::<Shell>().overlay_payload.lock().unwrap_or_else(|p| p.into_inner()).insert(label.clone(), payload.clone());
         let _ = app.emit_to(label.as_str(), "overlay-state", payload.clone());
     }
 }
@@ -254,7 +254,7 @@ fn hide_surplus(app: &AppHandle, keep: &[String]) {
         if keep.contains(&label) {
             continue;
         }
-        app.state::<Shell>().overlay_payload.lock().unwrap().remove(&label);
+        app.state::<Shell>().overlay_payload.lock().unwrap_or_else(|p| p.into_inner()).remove(&label);
         let _ = app.emit_to(label.as_str(), "overlay-state", none.clone());
         let _ = win.hide();
     }
@@ -263,14 +263,14 @@ fn hide_surplus(app: &AppHandle, keep: &[String]) {
 /// Hides every overlay window together (snooze, acknowledge, alert end).
 pub(crate) fn hide_overlay(app: &AppHandle) {
     OVERLAY_SHOWING.store(false, Ordering::SeqCst);
-    app.state::<Shell>().overlay_payload.lock().unwrap().clear();
+    app.state::<Shell>().overlay_payload.lock().unwrap_or_else(|p| p.into_inner()).clear();
     hide_surplus(app, &[]);
 }
 
 /// What `overlay_state` returns to the overlay window `label`.
 pub(crate) fn payload_for(app: &AppHandle, label: &str) -> Value {
     let shell = app.state::<Shell>();
-    let payload = shell.overlay_payload.lock().unwrap().get(label).cloned();
+    let payload = shell.overlay_payload.lock().unwrap_or_else(|p| p.into_inner()).get(label).cloned();
     payload.unwrap_or_else(|| json!({ "level": "none" }))
 }
 

@@ -76,3 +76,13 @@ test('a 40-minute gap in a covered night is named, and listed in the legend', ()
   assert.match(text, /longest gap was 40m/);
   assert.match(ctx.gapLegend(WIN, buckets), /Gaps over 15 min: /);
 });
+
+test('baby name is escaped in the narrative', () => {
+  const ctx = load(END + 3600e3);
+  vm.runInContext('deviceName = "<img src=x onerror=alert(1)>"', ctx);
+  const buckets = [];
+  for (let t = START; t < END; t += BUCKET * 1e3) buckets.push(row(t));
+  const text = ctx.narrative(ctx.nightStats(buckets, WIN), [], false);
+  assert.ok(!text.includes('<img'), text);
+  assert.match(text, /&lt;img src=x onerror=alert\(1\)&gt;/);
+});

@@ -330,7 +330,12 @@ def create_app(
         if settings.desktop_mode:
             cfg = _read_desktop_config(settings)
             if cfg.get("backend"):
-                return HTMLResponse(auth_pages.desktop_redirect_page(str(cfg["backend"])))
+                backend = str(cfg["backend"])
+                if auth_pages.is_http_url(backend):
+                    return HTMLResponse(auth_pages.desktop_redirect_page(backend))
+                return HTMLResponse(auth_pages.desktop_launcher_page(
+                    error="The saved server address isn't an http(s) URL. Choose again."
+                ))
             if cfg.get("mode") != "local":  # first run — offer the launcher
                 return HTMLResponse(auth_pages.desktop_launcher_page())
         user = await current_user(request)
@@ -379,7 +384,7 @@ def create_app(
         if not settings.desktop_mode:
             raise HTTPException(status_code=404, detail="Not found")
         url = str(payload.get("url") or "").strip().rstrip("/")
-        if not url.startswith(("http://", "https://")):
+        if not auth_pages.is_http_url(url):
             raise HTTPException(status_code=400, detail="Enter a full http:// or https:// address")
         if not await _probe_owlet_instance(url):
             raise HTTPException(

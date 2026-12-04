@@ -8,6 +8,7 @@
     let nightOffset = 0; // 0 = most recent night
 
     const el = id => document.getElementById(id);
+    const esc = text => String(text ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     const pad = n => String(n).padStart(2, '0');
     const fmtClock = date => {
       let h = date.getHours(); const m = pad(date.getMinutes());
@@ -156,7 +157,7 @@
       if (!stats.coveredSec || stats.coveredSec < 1800) {
         return `Not enough readings for this night — the sock may not have been on.`;
       }
-      const name = `<b>${deviceName}</b>`;
+      const name = `<b>${esc(deviceName)}</b>`;
       const sleepText = `<b>${fmtDur(stats.sleep)}</b> of sleep` +
         (stats.deep ? ` (${fmtDur(stats.deep)} deep)` : '');
       // "The whole way" only when the readings actually cover the night.
@@ -551,8 +552,11 @@
     }
 
     let bootRetryMs = 5000, bootTimer = null, booted = false;
+    // Throws on any non-2xx so callers keep their last good data; a 401
+    // means the session ended, so go sign in again instead of showing stale numbers.
     async function fetchJson(url) {
       const res = await fetch(url);
+      if (res.status === 401) { window.location.assign('/login'); throw new Error('HTTP 401'); }
       if (!res.ok) throw new Error('HTTP ' + res.status);
       return res.json();
     }
@@ -615,7 +619,7 @@
       el('nextNight').addEventListener('click', () => { nightOffset = Math.max(0, nightOffset - 1); render(); });
       setInterval(async () => {   // keep "still collecting" nights fresh
         if (nightOffset !== 0 || document.hidden) return;
-        const data = await fetch(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQ}`).then(r => r.json()).catch(() => null);
+        const data = await fetchJson(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQ}`).catch(() => null);
         if (data) { rollups = data.rollups || rollups; render(); }
       }, 300000);
     }

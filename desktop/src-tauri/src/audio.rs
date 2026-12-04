@@ -283,7 +283,16 @@ pub(crate) fn start_alarm(settings: impl FnOnce() -> Settings) {
     let mut guard = lock(&ALARM);
     if guard.as_ref().is_some_and(|a| a.handle.as_ref().is_some_and(|h| h.is_finished())) {
         crate::log_line("alarm audio worker exited unexpectedly; relaunching");
-        *guard = None;
+        // Put back what the dead worker changed before the new one reads the
+        // endpoint: otherwise it records the raised volume as "previous" and
+        // the user's original volume and mute state are lost for good.
+        if let Some(mut dead) = guard.take() {
+            dead.shared.stop.store(true, Ordering::SeqCst);
+            if let Some(h) = dead.handle.take() {
+                let _ = h.join(); // already finished
+            }
+            restore_changed(&dead.shared);
+        }
     }
     if guard.is_some() {
         return;
@@ -363,8 +372,24 @@ pub(crate) fn stop_alarm() {
             log_line("alarm audio: playback thread did not stop within 2 s; restoring anyway");
         }
     }
-    let adjusted = lock(&active.shared.adjusted).take().unwrap_or_default();
+    restore_changed(&active.shared);
+    drop(guard);
+}
+
+/// Take the endpoints an alarm changed (leaving `None`, so a late worker
+/// restores its own change) and hand them to `restore` when there is
+/// anything to undo.
+fn take_adjusted(shared: &Shared, restore: impl FnOnce(Vec<Adjusted>)) {
+    let adjusted = lock(&shared.adjusted).take().unwrap_or_default();
     if !restore_plan(&adjusted).is_empty() {
+        restore(adjusted);
+    }
+}
+
+/// Restore the endpoints an alarm changed on a bounded helper thread. Shared
+/// by stop_alarm and the dead-worker relaunch in start_alarm.
+fn restore_changed(shared: &Shared) {
+    take_adjusted(shared, |adjusted| {
         match std::thread::Builder::new()
             .name("alarm-restore".into())
             .spawn(move || native::restore_endpoints(&adjusted))
@@ -376,8 +401,7 @@ pub(crate) fn stop_alarm() {
             }
             Err(err) => log_line(&format!("alarm audio: could not start restore thread: {err}")),
         }
-    }
-    drop(guard);
+    });
 }
 
 /// `[{id, name, is_default}]` for active render endpoints; empty on error.
@@ -912,6 +936,42 @@ mod tests {
         assert_eq!(sel("gone"), Selection { ids: vec!["spk".into()], device_missing: true });
         assert_eq!(select_devices("all", &[], Some("spk")).ids, vec!["spk".to_string()]);
         assert_eq!(select_devices("gone", &[], None), Selection { ids: vec![], device_missing: true });
+    }
+
+    #[test]
+    fn dead_worker_hands_back_the_original_volume_once() {
+        let original = Adjusted { id: "spk".into(), prev_muted: true, prev_volume: 0.15, changed_mute: true, changed_volume: true };
+        let shared = Shared {
+            stop: AtomicBool::new(false),
+            fallback_on: AtomicBool::new(false),
+            sound: SOUND_CHIME,
+            adjusted: Mutex::new(Some(vec![original])),
+        };
+        let mut restored = Vec::new();
+        take_adjusted(&shared, |list| restored = list);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].prev_volume, 0.15);
+        assert!(restored[0].prev_muted);
+        // Taken: a relaunched worker starts from the restored endpoint, and a
+        // second take (stop after relaunch) has nothing left to "restore" to.
+        assert!(lock(&shared.adjusted).is_none());
+        let mut again = false;
+        take_adjusted(&shared, |_| again = true);
+        assert!(!again);
+    }
+
+    #[test]
+    fn nothing_changed_means_nothing_restored() {
+        let untouched = Adjusted { id: "spk".into(), prev_muted: false, prev_volume: 0.5, changed_mute: false, changed_volume: false };
+        let shared = Shared {
+            stop: AtomicBool::new(false),
+            fallback_on: AtomicBool::new(false),
+            sound: SOUND_CHIME,
+            adjusted: Mutex::new(Some(vec![untouched])),
+        };
+        let mut called = false;
+        take_adjusted(&shared, |_| called = true);
+        assert!(!called);
     }
 
     #[test]
