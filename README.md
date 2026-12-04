@@ -168,3 +168,8 @@ API, only that adapter should need updates.
 [Pydantic](https://docs.pydantic.dev/) ·
 [Chart.js](https://www.chartjs.org/) ·
 [argon2-cffi](https://argon2-cffi.readthedocs.io/)
+
+## License
+
+MIT — see [LICENSE](LICENSE). The bundled Source Sans 3 and Source Serif 4 fonts keep
+their own SIL Open Font License terms (`app/static/fonts/`).

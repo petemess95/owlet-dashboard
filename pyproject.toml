@@ -3,6 +3,7 @@ name = "owlet-dashboard"
 version = "0.2.1"
 description = "Local Owlet Dream Sock and Smart Sock history dashboard"
 requires-python = ">=3.11"
+license = "MIT"
 dependencies = [
   "fastapi>=0.115.0",
   "uvicorn[standard]>=0.30.0",
