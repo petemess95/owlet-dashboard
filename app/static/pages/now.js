@@ -1279,7 +1279,7 @@
         ${action}
         ${history ? '<h3 class="section-title" style="margin-top:18px">Recent sessions</h3>' + history : ''}
         <p class="note">Every on/off is a logged event — the charts shade on-O₂ time, and Rhythms
-          compares how she does on oxygen vs off. ✕ removes a mislogged session.</p>`);
+          compares how ${esc(deviceName)} does on oxygen vs off. ✕ removes a mislogged session.</p>`);
       el('flowPresets').addEventListener('click', async event => {
         const flow = event.target.dataset && event.target.dataset.flow;
         if (!flow) return;
@@ -1522,7 +1522,7 @@
     // ---- live vitals + narrative --------------------------------------------
     const bandText = (band, unit) => band
       ? `typical ${baselineState} range ${Math.round(band.low)}–${Math.round(band.high)}${unit}`
-      : 'building her baseline — needs a couple of days';
+      : `building ${esc(deviceName)}’s baseline — needs a couple of days`;
 
     // Icons are drawn for this project (plan D6): a warning triangle and a clock.
     const ICON_WARN = '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4 2.500 20h19z"/><path d="M12 10v4.500M12 17.200v.300"/></svg>';

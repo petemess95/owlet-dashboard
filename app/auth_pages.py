@@ -302,7 +302,7 @@ _LANDING = """<!doctype html>
       history you can explore — live vitals, a plain-language report each night, and the
       rhythms that emerge as your baby grows.</p>
     <div class="pills">
-      <span>Live vitals every 30s</span><span>Nightly reports</span>
+      <span>Live vitals every 5s</span><span>Nightly reports</span>
       <span>Long-term rhythms</span><span>O₂ and feed logging</span><span>Self-hostable</span>
     </div>
     <div class="shot">{preview}</div>
