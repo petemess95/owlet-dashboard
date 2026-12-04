@@ -6,6 +6,21 @@
   // red below critical; critical is clamped under warn so the tiers can't
   // invert. Defaults match what the app shipped with (90 / 86).
   window.OWLET_O2_DEFAULTS = { warn: 90, critical: 86, min: 70, max: 99 };
+  window.owletActiveAccount = function (accounts) {
+    var list = Array.isArray(accounts) ? accounts : [];
+    var stored = localStorage.getItem('owletSelectedAccountId');
+    if (stored) {
+      var found = list.find(function (a) { return String(a.id) === String(stored); });
+      if (found) return found;
+    }
+    return list[0] || null;
+  };
+  window.owletScopeParams = function (accountId, deviceSerial) {
+    var parts = [];
+    if (accountId != null && accountId !== '') parts.push('account=' + encodeURIComponent(String(accountId)));
+    if (deviceSerial) parts.push('device=' + encodeURIComponent(String(deviceSerial)));
+    return parts.length ? '&' + parts.join('&') : '';
+  };
   window.owletO2 = function (prefs) {
     var d = window.OWLET_O2_DEFAULTS;
     prefs = prefs || {};
@@ -311,7 +326,7 @@
         return '<div class="dev-row"><span>' + row[0] + '</span><b>' + escapeHtml(String(row[1])) + '</b></div>';
       }).join('');
     }).catch(function () {});
-    fetch('/api/rollups?bucket=5m&hours=192&limit=100000').then(function (r) { return r.json(); })
+    fetch('/api/rollups?bucket=5m&hours=192&limit=100000' + shellScopeQuery()).then(function (r) { return r.json(); })
       .then(function (data) {
         sigRollups = (data.rollups || []).filter(function (row) { return row.avg_signal_strength != null; });
         renderSignalDay();
@@ -363,10 +378,31 @@
   });
 
   var shellAccounts = [];
+  var shellDevices = [];
   function shellSelectedAccount() {
     var select = byId('accountSelect');
     var id = select && select.value;
-    return shellAccounts.find(function (a) { return String(a.id) === String(id); }) || shellAccounts[0] || null;
+    if (id) {
+      var bySelect = shellAccounts.find(function (a) { return String(a.id) === String(id); });
+      if (bySelect) return bySelect;
+    }
+    return window.owletActiveAccount(shellAccounts);
+  }
+  function shellSelectedDevice(account) {
+    if (!account) return null;
+    var matching = shellDevices.filter(function (d) { return String(d.account_id) === String(account.id); });
+    if (!matching.length) return null;
+    var stored = localStorage.getItem('owletSelectedDeviceSerial');
+    if (stored) {
+      var found = matching.find(function (d) { return d.serial === stored; });
+      if (found) return found;
+    }
+    return matching[0];
+  }
+  function shellScopeQuery() {
+    var account = shellSelectedAccount();
+    var dev = shellSelectedDevice(account);
+    return window.owletScopeParams(account && account.id, dev && dev.serial);
   }
   // Preferences of the account currently in view — feeds the shared oxygen
   // tier resolver so the focus modal matches the page behind it.
@@ -386,7 +422,7 @@
   }
   function renderShellMenu(devices) {
     var account = shellSelectedAccount();
-    var device = (devices || [])[0];
+    var device = shellSelectedDevice(account) || (devices || [])[0];
     var name = account ? (account.display_name || account.email || 'Owlet profile') : 'Owlet profile';
     var babyName = account && account.dashboard_preferences && account.dashboard_preferences.baby_name;
     var deviceName = babyName || (device ? (device.baby_name || device.name || 'Owlet sock') : 'Owlet sock');
@@ -441,7 +477,8 @@
       fetch('/api/devices').then(function (r) { return r.json(); })
     ]).then(function (results) {
       shellAccounts = results[0].accounts || [];
-      var account = shellAccounts[0];
+      shellDevices = results[1].devices || [];
+      var account = window.owletActiveAccount(shellAccounts);
       if (account && account.poll_interval_seconds) pollInterval = account.poll_interval_seconds;
       // DST shifts and travel would silently skew the server-side prep report,
       // so keep the stored offset current whenever a report time is set.
@@ -456,13 +493,21 @@
       // the select's contents; everywhere else the shell fills it.
       var select = byId('accountSelect');
       if (select && !window.__pageOwnsAccountSelect) {
-        var current = select.value;
         select.innerHTML = shellAccounts.map(function (a) {
           return '<option value="' + a.id + '">' + (a.display_name || a.email) + '</option>';
         }).join('');
-        if (current && shellAccounts.some(function (a) { return String(a.id) === current; })) select.value = current;
+        if (account) select.value = String(account.id);
+        if (!select.dataset.owletScopedBound) {
+          select.dataset.owletScopedBound = '1';
+          select.addEventListener('change', function () {
+            if (window.__pageOwnsAccountSelect) return;
+            localStorage.setItem('owletSelectedAccountId', select.value);
+            localStorage.removeItem('owletSelectedDeviceSerial');
+            window.location.reload();
+          });
+        }
       }
-      renderShellMenu(results[1].devices || []);
+      renderShellMenu(shellDevices);
     }).catch(function () {});
   }
   function patchSelectedAccount(body) {
@@ -873,7 +918,7 @@
     battButton.setAttribute('aria-expanded', 'true');
     loadBattWear(battWearGroup);
     byId('battBody').innerHTML = '<div class="bell-empty">Reading the last few hours…</div>';
-    fetch('/api/rollups?bucket=5m&hours=6&limit=200')
+    fetch('/api/rollups?bucket=5m&hours=6&limit=200' + shellScopeQuery())
       .then(function (r) { return r.json(); })
       .then(function (data) {
         var series = (data.rollups || [])
@@ -970,7 +1015,7 @@
     var hours = group === 'day' ? 336 : group === 'week' ? 2016 : 4380;
     if (battWearCache[group]) { renderBattWear(battWearCache[group], group); return; }
     byId('battWear').innerHTML = '<div class="bell-empty">Reading history…</div>';
-    fetch('/api/rollups?bucket=30m&hours=' + hours + '&limit=100000')
+    fetch('/api/rollups?bucket=30m&hours=' + hours + '&limit=100000' + shellScopeQuery())
       .then(function (r) { return r.json(); })
       .then(function (data) {
         battWearCache[group] = data.rollups || [];
@@ -1114,7 +1159,7 @@
     byId('focusDataLink').href = '/data?focus=' + encodeURIComponent(iso) + '&span=' + focusState.span;
     byId('focusCharts').innerHTML = '<div class="focus-empty">Loading…</div>';
     var requested = focusState;
-    fetch('/api/readings/window?around=' + encodeURIComponent(iso) + '&span=' + focusState.span)
+    fetch('/api/readings/window?around=' + encodeURIComponent(iso) + '&span=' + focusState.span + shellScopeQuery())
       .then(function (r) { return r.json(); })
       .then(function (rows) {
         if (focusState !== requested) return;   // closed or changed meanwhile
@@ -1271,11 +1316,12 @@
       : (fresh
         ? (sockReporting ? 'Collecting live' : 'Collector live — sock not reporting')
         : 'No new data for ' + Math.round((Date.now() - lastReadingAt) / 1000) + 's');
+    if (fresh && pollInterval > 30) label += ' · slow poll (' + pollInterval + 's)';
     if (desktopMode && fresh) label += ' — only while this PC is awake';
     status.innerHTML = '<span class="status-dot ' + dotClass + '"></span>' + label;
   }
   function pollFreshness() {
-    fetch('/api/widget?hours=1').then(function (r) { return r.json(); }).then(function (widget) {
+    fetch('/api/widget?hours=1' + shellScopeQuery()).then(function (r) { return r.json(); }).then(function (widget) {
       if (widget.updated_at) lastReadingAt = Date.parse(widget.updated_at);
       sockReporting = widget.sock_reporting !== false;
       if (typeof widget.battery === 'number') { battLevel = widget.battery; paintBattery(); }
@@ -1370,7 +1416,7 @@
   // alert path is working: server reachable, data fresh, audio audible, PC
   // kept awake. It never says anything about the baby. Contract:
   //   { armed: bool, problems: [{ code, text }] }
-  //   codes: server, not_collecting, stale, no_audio, muted, sleep, watchdog
+  //   codes: server, collector, watchdog, no_audio, muted, sleep, stale, recording, slow_poll, not_collecting
   // A hosted page has no Tauri bridge and gets no chip and no placeholder.
   // If the command is missing or fails (an older shell), the chip stays
   // hidden. Once it HAS answered, a shell that goes quiet shows "unknown"

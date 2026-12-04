@@ -4,7 +4,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from app.models import OwletReading
+from app.models import OwletReading, _to_bool
 
 
 class NotificationEvent(BaseModel):
@@ -133,7 +133,7 @@ def _event(
 def _any_active(raw: dict[str, Any], keys: tuple[str, ...]) -> tuple[bool, str | None]:
     for key in keys:
         value = _raw_value(raw, key)
-        if _truthy(value):
+        if _to_bool(value):
             return True, key
     return False, None
 
@@ -145,14 +145,6 @@ def _raw_value(raw: dict[str, Any], key: str) -> Any | None:
     if isinstance(value, dict) and "value" in value:
         return value.get("value")
     return value
-
-
-def _truthy(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    if value in (None, "", "0", 0, 0.0, "false", "False", "FALSE"):
-        return False
-    return True
 
 
 def _numeric(value: Any) -> float | None:

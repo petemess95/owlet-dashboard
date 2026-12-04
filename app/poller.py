@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -10,10 +9,24 @@ from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from app.alerts import ALERTS, monotonic_now, resolve_alert_timing
-from app.analytics import resolve_o2_thresholds
-from app.models import OwletReading
-from app.owlet_client import OwletClient, is_auth_error, is_credential_error
+from app.alerts import (
+    ALERTS,
+    CRIT_FLAGS,
+    FUTURE_TIMESTAMP_SLACK_SECONDS,
+    LOW_FLAGS,
+    _to_utc,
+    monotonic_now,
+    resolve_alert_timing,
+)
+from app.analytics import MAX_DURATION_GAP_SECONDS, resolve_o2_thresholds
+from app.models import OwletReading, raw_flag_active, vitals_timestamp
+from app.owlet_client import (
+    OwletClient,
+    PollResult,
+    is_auth_error,
+    is_credential_error,
+    is_rate_limited,
+)
 from app.quality import FrozenVitalsDetector, is_offline_reading
 from app.store import ReadingStore
 
@@ -22,10 +35,14 @@ logger = logging.getLogger(__name__)
 CONNECT_RETRY_MAX_SECONDS = 60    # network-type failures: come back fast
 SIGNIN_RETRY_MAX_SECONDS = 1800   # Owlet rejected the login: don't hammer it (lockout risk)
 RETRYING_AFTER_FAILURES = 3       # one blip shouldn't flip the status
+REDISCOVER_AFTER_FAILURES = 5     # persistent read failures -> re-run connect() to re-find socks
 SIGNIN_AFTER_FAILURES = 3         # login failures in a row before "sign-in needed"
+# Owlet's sign-in said "too many attempts": retrying a password sign-in now
+# only extends the lockout, so hold off re-authenticating for this long.
+RATE_LIMIT_BACKOFF_SECONDS = SIGNIN_RETRY_MAX_SECONDS
 CUSTOM_ALERT_MIN_INTERVAL_SECONDS = 600
 
-ReadOnce = Callable[[], Awaitable[OwletReading | list[OwletReading]]]
+ReadOnce = Callable[[], Awaitable[PollResult | OwletReading | list[OwletReading]]]
 ConnectOnce = Callable[[], Awaitable[None]]
 ReauthOnce = Callable[[], Awaitable[bool]]
 TokenSnapshot = Callable[[], dict[str, Any]]
@@ -107,6 +124,12 @@ class Poller:
         self.needs_signin = False
         self._auth_failures = 0
         self._signin_reported = False
+        self._reauth_blocked_until = float("-inf")  # self._clock() domain
+        # Per-sock health: consecutive read failures, every sock discovery
+        # found, and database write faults keyed by serial.
+        self._sock_failures: dict[str, int] = {}
+        self.expected_serials: set[str] = set()
+        self._recording_faults: dict[str, str] = {}
         self.client = None  # set by whoever creates the poller; may stay None
         self.read_once = read_once
         self.interval_seconds = interval_seconds
@@ -116,7 +139,9 @@ class Poller:
         self._stop = asyncio.Event()
         self._low_o2: dict[str, _LowO2Watch] = {}
         self._clock = time.monotonic
+        self._wall_clock: Callable[[], float] = time.time
         self._last_readiness_key: str | None = None
+        self._last_stored_key: dict[str, tuple[Any, ...]] = {}
         self._frozen = FrozenVitalsDetector()
         # Last alert settings read from the account row (see _feed_alerts).
         self._alert_prefs: dict[str, Any] = {}
@@ -138,13 +163,24 @@ class Poller:
             self._task.cancel()
             try:
                 await asyncio.wait_for(asyncio.shield(self._task), timeout=drain_timeout)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
             except asyncio.CancelledError:
                 if not self._task.cancelled():
                     raise
         if self.account_id is not None:
             ALERTS.forget_account(self.account_id)
+
+    @property
+    def recording_fault(self) -> bool:
+        return bool(self._recording_faults)
+
+    @property
+    def recording_error(self) -> str | None:
+        return next(iter(self._recording_faults.values()), None)
+
+    def _rate_limited(self) -> bool:
+        return self._clock() < self._reauth_blocked_until
 
     @property
     def status(self) -> str:
@@ -159,12 +195,21 @@ class Poller:
 
     def _retry_delay(self) -> float:
         base = max(self.interval_seconds, 5)
+        if self._rate_limited():
+            return SIGNIN_RETRY_MAX_SECONDS
         cap = SIGNIN_RETRY_MAX_SECONDS if self.needs_signin else CONNECT_RETRY_MAX_SECONDS
         return min(cap, base * 2 ** min(max(self.consecutive_failures - 1, 0), 6))
 
     async def _poll_once(self) -> None:
         result = await self.read_once()
-        readings = result if isinstance(result, list) else [result]
+        if isinstance(result, PollResult):
+            readings, failures, expected = result.readings, result.failures, result.expected
+        elif isinstance(result, list):
+            readings, failures, expected = result, {}, []
+        else:
+            readings, failures, expected = [result], {}, []
+        if expected:
+            self._sync_expected(expected)
         for reading in readings:
             try:
                 await self._process_reading(reading)
@@ -173,13 +218,114 @@ class Poller:
             except Exception:
                 logger.exception("Could not process reading serial=%s", reading.device_serial)
         await self._on_success()
+        await self._track_sock_failures(readings, failures)
+
+    def _sync_expected(self, serials: list[str]) -> None:
+        """Record every sock discovery found and give never-seen socks a
+        placeholder in the alert engine (it reports stale until it reads)."""
+        new = {str(s) for s in serials}
+        for serial in sorted(self.expected_serials - new):
+            logger.info(
+                "Owlet sock serial=%s is no longer on account_id=%s; dropping it",
+                serial, self.account_id,
+            )
+            self._sock_failures.pop(serial, None)
+            self._recording_faults.pop(serial, None)
+            if self.account_id is not None:
+                ALERTS.forget_device(self.account_id, serial)
+        self.expected_serials = new
+        if self.account_id is not None and not self._stop.is_set():
+            ALERTS.expect_devices(self.account_id, self._alert_name, sorted(new))
+
+    def _sync_expected_from_client(self) -> None:
+        serials = getattr(self.client, "serials", None)
+        if isinstance(serials, list) and serials:
+            self._sync_expected(serials)
+
+    async def _track_sock_failures(
+        self, readings: list[OwletReading], failures: dict[str, Exception]
+    ) -> None:
+        """One healthy sock must not hide another's failure: count failures per
+        serial and re-run discovery every REDISCOVER_AFTER_FAILURES in a row.
+        Rediscovery runs inline and a failure there is only logged, so the
+        healthy socks keep being read and alerted on."""
+        for reading in readings:
+            serial = str(reading.device_serial)
+            self._sock_failures[serial] = 0
+            if self.account_id is not None:
+                ALERTS.set_read_failures(self.account_id, serial, 0)
+        rediscover = False
+        for serial in failures:
+            count = self._sock_failures.get(serial, 0) + 1
+            self._sock_failures[serial] = count
+            if self.account_id is not None:
+                ALERTS.set_read_failures(self.account_id, serial, count)
+            if count % REDISCOVER_AFTER_FAILURES == 0:
+                rediscover = True
+        if not rediscover or self.connect is None or self._stop.is_set():
+            return
+        logger.warning(
+            "Owlet sock(s) %s failed %d+ reads in a row for account_id=%s; rediscovering devices",
+            ", ".join(sorted(failures)), REDISCOVER_AFTER_FAILURES, self.account_id,
+        )
+        try:
+            await self.connect()
+            self._sync_expected_from_client()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "Device rediscovery failed for account_id=%s; healthy socks keep polling",
+                self.account_id, exc_info=True,
+            )
 
     async def _process_reading(self, reading: OwletReading) -> None:
         reading = self._frozen.mark(reading)
         # Alerts first: a failing database write (disk full, locked
         # file) must never keep a low reading from the alert engine.
         await self._feed_alerts(reading)
-        await self.store.insert_reading(reading, account_id=self.account_id)
+        now_wall = self._wall_clock()
+        vit_dt, vit_synth = vitals_timestamp(reading)
+        for stamp, synthesized in ((reading.recorded_at, reading.timestamp_synthesized), (vit_dt, vit_synth)):
+            stamp_utc = _to_utc(stamp)
+            if not synthesized and stamp_utc.timestamp() > now_wall + FUTURE_TIMESTAMP_SLACK_SECONDS:
+                logger.warning(
+                    "Skipping future-dated Owlet reading serial=%s recorded_at=%s",
+                    reading.device_serial,
+                    stamp_utc.isoformat(),
+                )
+                return
+        sig: tuple[Any, ...] | None = None
+        if reading.timestamp_synthesized:
+            raw = reading.raw or {}
+            sig = (
+                reading.oxygen_saturation,
+                reading.heart_rate,
+                reading.battery,
+                reading.movement,
+                reading.sleep_state,
+                reading.charging,
+                reading.sock_off,
+                reading.sock_disconnected,
+                reading.vitals_frozen,
+                raw_flag_active(raw, *CRIT_FLAGS),
+                raw_flag_active(raw, *LOW_FLAGS),
+            )
+            if self._last_stored_key.get(reading.device_serial) == sig:
+                return
+        try:
+            await self.store.insert_reading(reading, account_id=self.account_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._recording_faults[str(reading.device_serial)] = str(exc) or type(exc).__name__
+            raise
+        if sig is not None:
+            self._last_stored_key[reading.device_serial] = sig
+        else:
+            self._last_stored_key.pop(reading.device_serial, None)
+        # Only this sock's fault clears; another sock's failing writes stay flagged.
+        self._recording_faults.pop(str(reading.device_serial), None)
         await self._check_custom_alert(reading)
         logger.info(
             "stored owlet reading serial=%s hr=%s spo2=%s",
@@ -202,8 +348,21 @@ class Poller:
             logger.exception("Could not save Owlet tokens for account_id=%s", self.account_id)
 
     async def _on_failure(self, exc: Exception) -> None:
+        """Only a credential rejection (the read's own error, or the one a
+        re-auth attempt raised) counts toward "sign-in needed". A transient
+        sign-in failure (outage, rate limit, HTML error page) is an ordinary
+        failure: it retries and can trigger rediscovery."""
         self.consecutive_failures += 1
         if is_auth_error(exc):
+            if is_rate_limited(exc):
+                self._note_rate_limit()
+                logger.warning("Owlet sign-in is rate-limited for account_id=%s; backing off", self.account_id)
+                return
+            if self._rate_limited():
+                # Still inside an Owlet lockout: no re-auth, and nothing counts
+                # toward "sign-in needed" until it has passed.
+                return
+            credential = is_credential_error(exc)
             if self.reauth is not None:
                 try:
                     if await self.reauth():
@@ -222,20 +381,40 @@ class Poller:
                         self.account_id,
                         exc_info=True,
                     )
-                    if not is_credential_error(reauth_exc):
+                    if is_rate_limited(reauth_exc):
+                        self._note_rate_limit()
                         return
-            self._auth_failures += 1
-            logger.warning(
-                "Owlet rejected the sign-in for account_id=%s (%d in a row)",
-                self.account_id,
-                self._auth_failures,
-            )
-            if self._auth_failures >= SIGNIN_AFTER_FAILURES:
-                self.needs_signin = True
-                await self._report_signin_needed()
+                    # A fresh password sign-in has the final word on the credentials.
+                    credential = is_credential_error(reauth_exc)
+            if credential:
+                self._auth_failures += 1
+                logger.warning(
+                    "Owlet rejected the sign-in for account_id=%s (%d in a row)",
+                    self.account_id,
+                    self._auth_failures,
+                )
+                if self._auth_failures >= SIGNIN_AFTER_FAILURES:
+                    self.needs_signin = True
+                    await self._report_signin_needed()
+                return
+            logger.warning("Transient Owlet sign-in failure for account_id=%s; will retry", self.account_id)
         else:
             self._auth_failures = 0
-            logger.error("Owlet poll failed; will retry", exc_info=exc)
+        if (
+            self._connected
+            and self.connect is not None
+            and self.consecutive_failures >= REDISCOVER_AFTER_FAILURES
+        ):
+            logger.warning(
+                "Owlet poll failed %d times in a row for account_id=%s; will rediscover devices",
+                self.consecutive_failures,
+                self.account_id,
+            )
+            self._connected = False
+        logger.error("Owlet poll failed; will retry", exc_info=exc)
+
+    def _note_rate_limit(self) -> None:
+        self._reauth_blocked_until = self._clock() + RATE_LIMIT_BACKOFF_SECONDS
 
     async def _report_signin_needed(self) -> None:
         if self._signin_reported or self.account_id is None:
@@ -265,10 +444,12 @@ class Poller:
     async def _run(self) -> None:
         while not self._stop.is_set():
             delay: float = self.interval_seconds
+            was_connected = self._connected
             try:
                 if not self._connected:
                     await self.connect()  # type: ignore[misc]
                     self._connected = True
+                    self._sync_expected_from_client()
                 await self._poll_once()
             except asyncio.CancelledError:
                 raise
@@ -277,7 +458,7 @@ class Poller:
                 # A failed read while connected keeps the normal interval (a
                 # blip mustn't slow alert recovery); only connect and sign-in
                 # failures back off.
-                if not self._connected or self.needs_signin:
+                if not was_connected or self.needs_signin or self._rate_limited():
                     delay = self._retry_delay()
             try:
                 # The evening readiness report should still fire when the sock
@@ -317,10 +498,13 @@ class Poller:
             stale_after = max(stale_seconds, 2 * self.interval_seconds + 15)
             if self._stop.is_set():
                 return
+            # Freshness is monotonic; Owlet timestamps are compared only with
+            # the wall clock, so a wall-clock step can't silence alerts.
             ALERTS.observe(
                 self.account_id, name, reading, warn, critical, monotonic_now(),
                 stale_after=stale_after,
                 awake_chime=prefs.get("awake_chime") is True,
+                wall_now=self._wall_clock(),
             )
         except asyncio.CancelledError:
             raise
@@ -346,6 +530,12 @@ class Poller:
         except KeyError:
             return
         prefs = account.get("dashboard_preferences") or {}
+        stale_after = max(resolve_alert_timing(prefs)[1], 2 * self.interval_seconds + 15)
+        vit_dt, vit_synth = vitals_timestamp(reading)
+        if not vit_synth and (self._wall_clock() - _to_utc(vit_dt).timestamp()) > stale_after:
+            watch.last_o2 = None
+            watch.pending = False
+            return
         threshold = prefs.get("o2_alert_threshold")
         if not isinstance(threshold, (int, float)) or threshold <= 0:
             watch.pending = False
@@ -429,7 +619,11 @@ class Poller:
         nap_end: datetime | None = None
         device_serial = rows[-1].device_serial if rows else "readiness"
         for prev, cur in zip(rows, rows[1:], strict=False):
-            duration = min((cur.recorded_at - prev.recorded_at).total_seconds(), 300.0)
+            if is_offline_reading(prev):
+                continue
+            duration = (cur.recorded_at - prev.recorded_at).total_seconds()
+            if duration <= 0 or duration > MAX_DURATION_GAP_SECONDS:
+                continue
             state = None if prev.sleep_state is None else str(prev.sleep_state)
             if state == "1":
                 awake_s += duration
@@ -541,7 +735,19 @@ async def create_account_poller(
         api_token_expiry=account.get("api_token_expiry"),
         refresh_token=account.get("refresh_token"),
     )
-    account_id = int(account["id"])
+    return build_account_poller(store, client, int(account["id"]), interval_seconds), client
+
+
+def build_account_poller(
+    store: ReadingStore,
+    client: OwletClient,
+    account_id: int,
+    interval_seconds: int,
+    *,
+    connected: bool = False,
+) -> Poller:
+    """A poller for one account that can (re)discover its socks. Pass
+    connected=True when the client has already connected (account linking)."""
 
     # No network here: the poller connects inside its own loop and retries.
     async def connect() -> None:
@@ -570,7 +776,10 @@ async def create_account_poller(
         reauth=make_account_reauth(store, client, account_id),
     )
     poller.client = client
-    return poller, client
+    if connected:
+        poller._connected = True
+        poller._sync_expected_from_client()
+    return poller
 
 
 async def create_owlet_poller(

@@ -15,6 +15,11 @@
     const esc = text => String(text).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
     let pollSeconds = 5;
     let deviceName = 'your little one';
+    let activeAccountId = null;
+    let activeDeviceSerial = null;
+    const scopeQuery = (withDevice = true) => window.owletScopeParams
+      ? window.owletScopeParams(activeAccountId, withDevice ? activeDeviceSerial : null)
+      : '';
     const capitalized = s => s.charAt(0).toUpperCase() + s.slice(1);
     let rollups = [];
 
@@ -208,7 +213,7 @@
       if (!next || loadingHistory) return;
       loadingHistory = true;
       try {
-        const rows = await fetch(`/api/readings?hours=${next}&limit=40000`).then(r => r.json());
+        const rows = await fetch(`/api/readings?hours=${next}&limit=40000${scopeQuery()}`).then(r => r.json());
         histReadings = rows; loadedHours = next;
         rebuildPoints();
         // Re-render immediately, even mid-drag — pan position derives from
@@ -227,7 +232,7 @@
     }
     async function loadEvents() {
       try {
-        const data = await fetch('/api/events?hours=336&limit=2000').then(r => r.json());
+        const data = await fetch(`/api/events?hours=336&limit=2000${scopeQuery(false)}`).then(r => r.json());
         careEvents = (data.events || []).map(e => ({ ...e, x: Date.parse(e.at) }));
         computeO2();
         if (!gesture) renderCharts();
@@ -1936,9 +1941,10 @@
     let lastWidget = null;
     async function refresh() {
       try {
+        const q = scopeQuery();
         const [readings, widget] = await Promise.all([
-          fetch('/api/readings?hours=1&limit=2000').then(r => r.json()),
-          fetch('/api/widget?hours=24').then(r => r.json())
+          fetch(`/api/readings?hours=1&limit=2000${q}`).then(r => r.json()),
+          fetch(`/api/widget?hours=24${q}`).then(r => r.json())
         ]);
         liveReadings = readings;
         lastWidget = widget;
@@ -1957,20 +1963,27 @@
       }
     }
 
+    let bootRetryMs = 5000, bootTimer = null, booted = false;
+    async function fetchJson(url) {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res.json();
+    }
+
     async function boot() {
-      // Rollups (baselines/sessions) can take seconds to compute server-side;
-      // render live vitals immediately and fold history in when it arrives.
-      const rollupsReady = fetch('/api/rollups?bucket=5m&hours=192&limit=100000')
-        .then(r => r.json())
-        .then(data => { rollups = data.rollups || []; rollupsLoaded = true; })
-        .catch(() => {});
-      loadEvents();
       try {
-        const [devices, accounts] = await Promise.all([
-          fetch('/api/devices').then(r => r.json()),
-          fetch('/api/accounts').then(r => r.json())
-        ]);
-        const account = (accounts.accounts || [])[0];
+        const accounts = await fetchJson('/api/accounts');
+        const list = accounts.accounts || [];
+        const account = window.owletActiveAccount ? window.owletActiveAccount(list) : list[0];
+        activeAccountId = account ? account.id : null;
+        const devUrl = activeAccountId != null
+          ? `/api/devices?account=${encodeURIComponent(String(activeAccountId))}`
+          : '/api/devices';
+        const devices = await fetchJson(devUrl);
+        const devList = devices.devices || [];
+        const storedSerial = localStorage.getItem('owletSelectedDeviceSerial');
+        const chosenDev = (storedSerial && devList.find(d => d.serial === storedSerial)) || devList[0];
+        activeDeviceSerial = chosenDev ? chosenDev.serial : null;
         const prefs = (account && account.dashboard_preferences) || {};
         if (prefs.baby_name) deviceName = prefs.baby_name;
         O2 = window.owletO2(prefs);
@@ -1982,19 +1995,34 @@
         FEEDS_ON = prefs.feed_tracking !== false;
         if (account && account.poll_interval_seconds) pollSeconds = account.poll_interval_seconds;
       } catch (error) {
-        el('statusLine').textContent = 'Could not load readings — is the collector running?';
+        el('statusLine').textContent = 'Could not load readings — is the collector running? Retrying…';
         el('hello').className = 'hello is-stale';
         el('liveNote').innerHTML = ICON_WARN + 'Could not load readings';
         el('liveNote').className = 'note warn';
         el('sockSub').textContent = 'Unknown';
+        if (bootTimer) clearTimeout(bootTimer);
+        const wait = bootRetryMs;
+        bootRetryMs = Math.min(30000, bootRetryMs * 2);
+        bootTimer = setTimeout(boot, wait);
         return;
       }
+      bootRetryMs = 5000;
+      bootTimer = null;
+      if (booted) return;
+      booted = true;
+      // Rollups (baselines/sessions) can take seconds to compute server-side;
+      // render live vitals immediately and fold history in when it arrives.
+      const rollupsReady = fetch(`/api/rollups?bucket=5m&hours=192&limit=100000${scopeQuery()}`)
+        .then(r => r.json())
+        .then(data => { rollups = data.rollups || []; rollupsLoaded = true; })
+        .catch(() => {});
+      loadEvents();
       await refresh();
       ensureHistoryHours(Math.max(3, Math.ceil(windowMs / 3600000)));
       rollupsReady.then(refresh);
       setInterval(refresh, Math.max(5, pollSeconds) * 1000);
       setInterval(async () => {  // refresh baselines occasionally
-        const data = await fetch('/api/rollups?bucket=5m&hours=192&limit=100000').then(r => r.json()).catch(() => null);
+        const data = await fetch(`/api/rollups?bucket=5m&hours=192&limit=100000${scopeQuery()}`).then(r => r.json()).catch(() => null);
         if (data) rollups = data.rollups || rollups;
       }, 5 * 60 * 1000);
       setInterval(loadEvents, 5 * 60 * 1000);

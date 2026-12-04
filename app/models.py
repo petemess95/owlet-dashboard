@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import UTC, datetime
 from typing import Any
 
@@ -12,6 +13,14 @@ class OwletReading(BaseModel):
     recorded_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     # Alert deduplication cannot treat a local fallback time as an Owlet sample.
     timestamp_synthesized: bool = Field(default=False, exclude=True)
+    # Per-measurement source times for the alert engine. recorded_at is the
+    # general row time (the newest of several properties on Smart Sock 2), so a
+    # fresh MOVEMENT update must not make an old OXYGEN_LEVEL look current.
+    # None means "same as recorded_at" (flattened payloads, test fixtures).
+    vitals_recorded_at: datetime | None = Field(default=None, exclude=True)
+    vitals_timestamp_synthesized: bool = Field(default=False, exclude=True)
+    status_recorded_at: datetime | None = Field(default=None, exclude=True)
+    status_timestamp_synthesized: bool = Field(default=False, exclude=True)
     heart_rate: float | None = None
     oxygen_saturation: float | None = None
     battery: float | None = None
@@ -73,20 +82,32 @@ def raw_alert_mask_has(raw: dict[str, Any], bit: int) -> bool:
     return value is not None and bool(int(value) & bit)
 
 
-def _to_datetime(value: Any) -> datetime:
+def _parse_datetime(value: Any) -> tuple[datetime, bool]:
+    """Parse an Owlet timestamp into UTC and report whether it had to be synthesized."""
     if value in (None, ""):
-        return datetime.now(UTC)
+        return datetime.now(UTC), True
 
     if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=UTC)
+        dt = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+        return dt, False
 
-    if isinstance(value, int | float):
-        return datetime.fromtimestamp(value, tz=UTC)
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        if not math.isfinite(value):
+            return datetime.now(UTC), True
+        ts = float(value)
+        if abs(ts) >= 1e11:
+            ts /= 1000.0
+        try:
+            return datetime.fromtimestamp(ts, tz=UTC), False
+        except (OverflowError, OSError, ValueError):
+            return datetime.now(UTC), True
 
     text = str(value).strip()
+    if not text:
+        return datetime.now(UTC), True
     for fmt in ("%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
         try:
-            return datetime.strptime(text, fmt).replace(tzinfo=UTC)
+            return datetime.strptime(text, fmt).replace(tzinfo=UTC), False
         except ValueError:
             pass
 
@@ -95,8 +116,95 @@ def _to_datetime(value: Any) -> datetime:
     try:
         dt = datetime.fromisoformat(text)
     except ValueError:
-        return datetime.now(UTC)
-    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+        return datetime.now(UTC), True
+    return (dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)), False
+
+
+def _to_datetime(value: Any) -> datetime:
+    return _parse_datetime(value)[0]
+
+
+_V2_VITALS_TIMESTAMP_KEYS = ("OXYGEN_LEVEL", "HEART_RATE", "MOVEMENT", "SLEEP_STATE")
+_V2_STATUS_TIMESTAMP_KEYS = ("CHARGE_STATUS", "BATT_LEVEL", "SOCK_OFF", "SOCK_DISCON_ALRT")
+# Hardware question Q1 (consolidated remediation plan): if Ayla turns out to
+# refresh HEART_RATE but not an unchanged OXYGEN_LEVEL, add HEART_RATE here.
+_V2_OXYGEN_TIMESTAMP_KEYS = ("OXYGEN_LEVEL",)
+
+
+def _extract_raw_timestamp(raw: dict[str, Any]) -> Any | None:
+    """Extract the Owlet source timestamp from flattened or raw Ayla payloads."""
+    top = _first_present(raw, ("last_updated", "lastUpdated", "timestamp", "data_updated_at"))
+    if top is not None:
+        return top
+
+    rtv = raw.get("REAL_TIME_VITALS")
+    if isinstance(rtv, dict) and rtv.get("data_updated_at") not in (None, ""):
+        return rtv["data_updated_at"]
+
+    for group in (_V2_VITALS_TIMESTAMP_KEYS, _V2_STATUS_TIMESTAMP_KEYS):
+        candidates: list[Any] = []
+        for key in group:
+            prop = raw.get(key)
+            if isinstance(prop, dict) and prop.get("data_updated_at") not in (None, ""):
+                candidates.append(prop["data_updated_at"])
+        if candidates:
+            parsed: list[datetime] = []
+            for cand in candidates:
+                dt, synth = _parse_datetime(cand)
+                if not synth:
+                    parsed.append(dt)
+            if parsed:
+                return max(parsed)
+            return candidates[0]
+    return None
+
+
+def _prop_timestamp(raw: dict[str, Any], keys: tuple[str, ...]) -> tuple[datetime, bool] | None:
+    """Newest parseable data_updated_at over the given Ayla properties, or None."""
+    parsed: list[datetime] = []
+    for key in keys:
+        prop = raw.get(key)
+        if isinstance(prop, dict) and prop.get("data_updated_at") not in (None, ""):
+            dt, synth = _parse_datetime(prop["data_updated_at"])
+            if not synth:
+                parsed.append(dt)
+    return (max(parsed), False) if parsed else None
+
+
+def _measurement_timestamps(
+    raw: dict[str, Any], recorded_at: datetime, synthesized: bool
+) -> tuple[tuple[datetime, bool], tuple[datetime, bool]]:
+    """((vitals_at, synthesized), (status_at, synthesized)) for one payload.
+
+    A top-level timestamp or REAL_TIME_VITALS (oxygen, heart rate, movement and
+    charge state ship in one JSON) dates everything. Smart Sock 2 dates each
+    property separately: the oxygen sample is OXYGEN_LEVEL only (never MOVEMENT
+    or SLEEP_STATE), and the charge/sock status is the newest status property.
+    Anything else falls back to the row's recorded_at.
+    """
+    fallback = (recorded_at, synthesized)
+    if _first_present(raw, ("last_updated", "lastUpdated", "timestamp", "data_updated_at")) is not None:
+        return fallback, fallback
+    rtv = raw.get("REAL_TIME_VITALS")
+    if isinstance(rtv, dict) and rtv.get("data_updated_at") not in (None, ""):
+        return fallback, fallback
+    vitals = _prop_timestamp(raw, _V2_OXYGEN_TIMESTAMP_KEYS) or fallback
+    status = _prop_timestamp(raw, _V2_STATUS_TIMESTAMP_KEYS) or fallback
+    return vitals, status
+
+
+def vitals_timestamp(reading: OwletReading) -> tuple[datetime, bool]:
+    """(source time of the oxygen sample, synthesized?) for alert freshness."""
+    if reading.vitals_recorded_at is not None:
+        return reading.vitals_recorded_at, reading.vitals_timestamp_synthesized
+    return reading.recorded_at, reading.timestamp_synthesized
+
+
+def status_timestamp(reading: OwletReading) -> tuple[datetime, bool]:
+    """(source time of the charge/sock status, synthesized?)."""
+    if reading.status_recorded_at is not None:
+        return reading.status_recorded_at, reading.status_timestamp_synthesized
+    return reading.recorded_at, reading.timestamp_synthesized
 
 
 def real_time_vitals(raw: dict[str, Any]) -> dict[str, Any]:
@@ -128,8 +236,11 @@ def normalize_reading(raw: dict[str, Any], device_serial: str) -> OwletReading:
                 return rtv[name]
         return None
 
-    timestamp = _first_present(raw, ("last_updated", "lastUpdated", "timestamp", "data_updated_at"))
-    recorded_at = _to_datetime(timestamp)
+    timestamp = _extract_raw_timestamp(raw)
+    recorded_at, timestamp_synthesized = _parse_datetime(timestamp)
+    (vitals_at, vitals_synth), (status_at, status_synth) = _measurement_timestamps(
+        raw, recorded_at, timestamp_synthesized
+    )
     sleep_state = field("sleep_state", "SLEEP_STATE", "ss")
     sock_disconnected = raw_flag_active(raw, "sock_disconnected", "SOCK_DISCON_ALRT") or raw_alert_mask_has(raw, 16)
     sock_off = raw_flag_active(raw, "sock_off", "SOCK_OFF") or raw_alert_mask_has(raw, 64)
@@ -140,7 +251,11 @@ def normalize_reading(raw: dict[str, Any], device_serial: str) -> OwletReading:
     return OwletReading(
         device_serial=device_serial,
         recorded_at=recorded_at,
-        timestamp_synthesized=timestamp is None,
+        timestamp_synthesized=timestamp_synthesized,
+        vitals_recorded_at=vitals_at,
+        vitals_timestamp_synthesized=vitals_synth,
+        status_recorded_at=status_at,
+        status_timestamp_synthesized=status_synth,
         heart_rate=_to_float(field("heart_rate", "HEART_RATE", "hr")),
         oxygen_saturation=_to_float(
             field("oxygen_saturation", "oxygen_level", "OXYGEN_LEVEL", "ox")

@@ -497,7 +497,7 @@ WIDGET_HTML = r"""<!doctype html>
     // view: {spo2, hr, t, reporting}
     var lead;
     if (!d) lead = word(!s.collecting && !s.test ? "Off" : "Waiting");
-    else if (d.signal_lost) lead = word("Signal lost", "amber");
+    else if (d.signal_lost) lead = word("Signal lost", d.level === "red" ? "red" : "amber");
     else if (view.spo2 == null) lead = word(d.stale ? "No data" : d.charging ? "Charging" : !d.sock_reporting ? "Sock off" : "--");
     else lead = word(view.spo2, view.t === "none" ? "word" : view.t);
     var elapsed = Math.floor((Date.now() - lastAt) / 1000);
@@ -505,7 +505,7 @@ WIDGET_HTML = r"""<!doctype html>
     // "Signal lost" fits alone; beside the Snooze button or a countdown, "Lost".
     // Returns [full, fallback]: the fallback drops the time left when the full
     // text doesn't fit the pill (long countdowns, or the Segoe UI fallback font).
-    var short = d && d.signal_lost ? word("Lost", "amber") : lead;
+    var short = d && d.signal_lost ? word("Lost", d.level === "red" ? "red" : "amber") : lead;
     if (active) return [short, short];             // + the Snooze button
     if (s.acknowledged) return [short + sep() + word("Ack " + left((s.ack_seconds_left || 0) - elapsed)),
       short + sep() + word("Ack")];
@@ -540,7 +540,7 @@ WIDGET_HTML = r"""<!doctype html>
         sinceLast < SIGNAL_LOST_SECONDS;
       var snoozed = last && last.snoozed && sinceLast < last.snooze_seconds_left;
       var acked = last && last.acknowledged && sinceLast < (last.ack_seconds_left || 0);
-      frame.className = wasAlerting && !snoozed && !acked ? "alert-amber" : "stale";
+      frame.className = wasAlerting && !snoozed && !acked ? "alert-" + last.level : "stale";
       $("spo2").className = wasAlerting ? "num signal-lost" : "num";
       $("spo2").textContent = wasAlerting ? "Signal lost" : "--";
       $("hr").innerHTML = "--<small>bpm</small>";

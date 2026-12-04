@@ -9,14 +9,16 @@ from app.models import OwletReading, real_time_vitals
 def is_offline_reading(reading: OwletReading) -> bool:
     """Return true when the sock/device is not producing physiological readings.
 
-    Owlet can emit zero-valued vitals when the sock is off-body or disconnected.
-    It can also keep returning stale nonzero vitals while explicit sock-off or
-    sock-disconnect flags are active. Those rows are useful for graphing coverage
-    gaps, but should not contribute to averages, sleep totals, or trend analysis.
+    Owlet can emit zero-valued vitals when the sock is off-body, charging, or
+    disconnected. It can also keep returning stale nonzero vitals while
+    explicit charging, sock-off, or sock-disconnect flags are active. Those rows
+    are useful for graphing coverage gaps, but should not contribute to
+    averages, sleep totals, or trend analysis.
     """
 
     return (
-        bool(reading.sock_disconnected)
+        bool(reading.charging)
+        or bool(reading.sock_disconnected)
         or bool(reading.sock_off)
         or bool(reading.vitals_frozen)
         or _zero_or_negative(reading.heart_rate)

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from app.models import OwletReading
@@ -17,7 +17,7 @@ SLEEP_STATE_LABELS = {
 }
 SLEEP_STATES = {"8", "15"}
 AWAKE_STATE = "1"
-MAX_DURATION_GAP_SECONDS = 30 * 60
+MAX_DURATION_GAP_SECONDS = 5 * 60
 LOW_OXYGEN_SAMPLE_THRESHOLD = 92
 BREATHING_TREND_THRESHOLD = 0.5
 MOVEMENT_AWAKE_THRESHOLD = 10
@@ -65,19 +65,32 @@ def build_rollups(
     *,
     o2_warn: int = DEFAULT_O2_WARN,
     o2_critical: int = DEFAULT_O2_CRITICAL,
+    max_gap_seconds: int = MAX_DURATION_GAP_SECONDS,
 ) -> list[dict[str, Any]]:
-    groups: dict[datetime, list[tuple[OwletReading, int]]] = defaultdict(list)
+    sample_groups: dict[datetime, list[OwletReading]] = defaultdict(list)
+    duration_groups: dict[datetime, list[tuple[OwletReading, int]]] = defaultdict(list)
     for index, reading in enumerate(readings):
-        groups[_bucket_start(reading.recorded_at, bucket)].append(
-            (reading, _duration_to_next(readings, index))
-        )
+        start_utc = _to_utc(reading.recorded_at)
+        sample_groups[_bucket_start(start_utc, bucket)].append(reading)
+        duration = _duration_to_next(readings, index, max_gap_seconds=max_gap_seconds)
+        if duration > 0:
+            cur = start_utc
+            end = start_utc + timedelta(seconds=duration)
+            while cur < end:
+                b_start = _bucket_start(cur, bucket)
+                b_end = _bucket_end(b_start, bucket)
+                seg_end = min(end, b_end)
+                seg_seconds = int((seg_end - cur).total_seconds())
+                if seg_seconds > 0:
+                    duration_groups[b_start].append((reading, seg_seconds))
+                cur = seg_end
 
     rollups = []
-    for bucket_start in sorted(groups):
-        pairs = groups[bucket_start]
-        rows = [pair[0] for pair in pairs]
+    for bucket_start in sorted(set(sample_groups) | set(duration_groups)):
+        rows = sample_groups.get(bucket_start, [])
+        valid_rows = [row for row in rows if not is_offline_reading(row)]
+        pairs = duration_groups.get(bucket_start, [])
         valid_pairs = [(reading, duration) for reading, duration in pairs if not is_offline_reading(reading)]
-        valid_rows = [pair[0] for pair in valid_pairs]
         durations = [pair[1] for pair in pairs]
         sleep_seconds = sum(
             duration
@@ -155,7 +168,11 @@ def build_rollups(
     return rollups
 
 
-def build_insights(readings: list[OwletReading]) -> dict[str, Any]:
+def build_insights(
+    readings: list[OwletReading],
+    *,
+    max_gap_seconds: int = MAX_DURATION_GAP_SECONDS,
+) -> dict[str, Any]:
     if not readings:
         return {
             "count": 0,
@@ -187,7 +204,7 @@ def build_insights(readings: list[OwletReading]) -> dict[str, Any]:
     delta = None if previous_avg is None or recent_avg is None else round(recent_avg - previous_avg, 2)
     direction = _breathing_direction(delta)
 
-    sleep = _sleep_summary(valid_readings)
+    sleep = _sleep_summary(readings, valid_readings, max_gap_seconds=max_gap_seconds)
     latest_dict = latest.model_dump(mode="json", exclude={"raw"})
     latest_dict["sleep_state_label"] = sleep_state_label(latest.sleep_state)
 
@@ -213,7 +230,12 @@ def build_insights(readings: list[OwletReading]) -> dict[str, Any]:
     }
 
 
-def _sleep_summary(readings: list[OwletReading]) -> dict[str, Any]:
+def _sleep_summary(
+    readings: list[OwletReading],
+    valid_readings: list[OwletReading],
+    *,
+    max_gap_seconds: int = MAX_DURATION_GAP_SECONDS,
+) -> dict[str, Any]:
     sleep_seconds = 0
     light_sleep_seconds = 0
     deep_sleep_seconds = 0
@@ -221,7 +243,9 @@ def _sleep_summary(readings: list[OwletReading]) -> dict[str, Any]:
     inactive_seconds = 0
 
     for index, reading in enumerate(readings):
-        duration = _duration_to_next(readings, index)
+        if is_offline_reading(reading):
+            continue
+        duration = _duration_to_next(readings, index, max_gap_seconds=max_gap_seconds)
         state = _normalized_sleep_state(reading)
         if state == "8":
             light_sleep_seconds += duration
@@ -234,7 +258,7 @@ def _sleep_summary(readings: list[OwletReading]) -> dict[str, Any]:
         elif state == "0":
             inactive_seconds += duration
 
-    latest = readings[-1]
+    latest = valid_readings[-1]
     return {
         "sleep_seconds": sleep_seconds,
         "light_sleep_seconds": light_sleep_seconds,
@@ -276,19 +300,27 @@ def _empty_sleep() -> dict[str, Any]:
     }
 
 
-def _duration_to_next(readings: list[OwletReading], index: int) -> int:
+def _to_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _duration_to_next(
+    readings: list[OwletReading],
+    index: int,
+    *,
+    max_gap_seconds: int = MAX_DURATION_GAP_SECONDS,
+) -> int:
     if index >= len(readings) - 1:
         return 0
-    delta = readings[index + 1].recorded_at - readings[index].recorded_at
+    delta = _to_utc(readings[index + 1].recorded_at) - _to_utc(readings[index].recorded_at)
     seconds = int(delta.total_seconds())
-    if seconds <= 0 or seconds > MAX_DURATION_GAP_SECONDS:
+    if seconds <= 0 or seconds > max_gap_seconds:
         return 0
     return seconds
 
 
 def _bucket_start(dt: datetime, bucket: Bucket) -> datetime:
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
+    dt = _to_utc(dt)
     if bucket in {"5m", "15m", "30m"}:
         minutes = int(bucket.removesuffix("m"))
         return dt.replace(
@@ -303,6 +335,18 @@ def _bucket_start(dt: datetime, bucket: Bucket) -> datetime:
         return dt.replace(hour=(dt.hour // hours) * hours, minute=0, second=0, microsecond=0)
     if bucket == "day":
         return dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    raise ValueError(f"Unsupported bucket: {bucket}")
+
+
+def _bucket_end(bucket_start: datetime, bucket: Bucket) -> datetime:
+    if bucket in {"5m", "15m", "30m"}:
+        return bucket_start + timedelta(minutes=int(bucket.removesuffix("m")))
+    if bucket == "hour":
+        return bucket_start + timedelta(hours=1)
+    if bucket in {"6h", "12h"}:
+        return bucket_start + timedelta(hours=int(bucket.removesuffix("h")))
+    if bucket == "day":
+        return bucket_start + timedelta(days=1)
     raise ValueError(f"Unsupported bucket: {bucket}")
 
 

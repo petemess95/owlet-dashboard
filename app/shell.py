@@ -129,6 +129,17 @@ DESKTOP_SETTINGS_TEMPLATE = """  <template id="desktopSettingsTpl">
           <small class="ds-msg" data-msg="alarm_volume" aria-live="polite"></small>
         </div>
       </div>
+      <div class="set-row">
+        <div class="set-lab"><b><label for="dsDisconnectNotice">Monitoring-loss notice</label></b><small
+          id="dsDisconnectNoticeHint">Shows a Windows notification and gentle chime once if readings
+          stop arriving or the sock disconnects (excluding charging) while no oxygen alert is
+          active.</small></div>
+        <div class="ds-ctl">
+          <select id="dsDisconnectNotice" data-key="disconnect_notice_minutes"
+            aria-describedby="dsDisconnectNoticeHint"></select>
+          <small class="ds-msg" data-msg="disconnect_notice_minutes" aria-live="polite"></small>
+        </div>
+      </div>
 
       <span class="pp-label ds-group">Hotkeys</span>
       <p class="set-lede">They work while a game or another app has focus. Click a field, then

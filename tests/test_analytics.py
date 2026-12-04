@@ -28,23 +28,24 @@ def test_sleep_state_labels_match_known_owlet_codes():
 def test_build_rollups_computes_hourly_averages_and_duration_estimates():
     readings = [
         _reading("2026-07-03T10:00:00Z", hr=100, spo2=93, sleep_state=8, skin_temp=31),
-        _reading("2026-07-03T10:30:00Z", hr=110, spo2=94, sleep_state=15, skin_temp=33),
+        _reading("2026-07-03T10:05:00Z", hr=110, spo2=94, sleep_state=15, skin_temp=33),
+        _reading("2026-07-03T10:10:00Z", hr=120, spo2=96, sleep_state=1, skin_temp=34),
         _reading("2026-07-03T11:00:00Z", hr=120, spo2=96, sleep_state=1, skin_temp=34),
-        _reading("2026-07-03T11:30:00Z", hr=130, spo2=98, sleep_state=1, skin_temp=36),
+        _reading("2026-07-03T11:05:00Z", hr=130, spo2=98, sleep_state=1, skin_temp=36),
     ]
 
     rollups = build_rollups(readings, bucket="hour")
 
     assert [row["bucket_label"] for row in rollups] == ["Jul 3, 10 AM", "Jul 3, 11 AM"]
-    assert rollups[0]["avg_heart_rate"] == 105
-    assert rollups[0]["avg_oxygen_saturation"] == 93.5
+    assert rollups[0]["avg_heart_rate"] == 110
+    assert rollups[0]["avg_oxygen_saturation"] == 94.33
     assert rollups[0]["min_oxygen_saturation"] == 93
-    assert rollups[0]["avg_skin_temperature"] == 32
+    assert rollups[0]["avg_skin_temperature"] == 32.67
     assert rollups[0]["min_skin_temperature"] == 31
-    assert rollups[0]["max_skin_temperature"] == 33
-    assert rollups[0]["sleep_seconds"] == 3600
+    assert rollups[0]["max_skin_temperature"] == 34
+    assert rollups[0]["sleep_seconds"] == 600
     assert rollups[0]["awake_seconds"] == 0
-    assert rollups[1]["awake_seconds"] == 1800
+    assert rollups[1]["awake_seconds"] == 300
     assert rollups[1]["max_movement"] == 0
     assert rollups[1]["movement_seconds"] == 0
     assert rollups[1]["movement_samples"] == 0
@@ -78,9 +79,9 @@ def test_build_rollups_supports_requested_average_windows():
 def test_build_insights_answers_breathing_trend_and_sleep_totals():
     readings = [
         _reading("2026-07-03T10:00:00Z", spo2=92, sleep_state=8),
-        _reading("2026-07-03T10:30:00Z", spo2=93, sleep_state=15),
-        _reading("2026-07-03T11:00:00Z", spo2=96, sleep_state=1),
-        _reading("2026-07-03T11:30:00Z", spo2=97, sleep_state=1),
+        _reading("2026-07-03T10:05:00Z", spo2=93, sleep_state=15),
+        _reading("2026-07-03T10:10:00Z", spo2=96, sleep_state=1),
+        _reading("2026-07-03T10:15:00Z", spo2=97, sleep_state=1),
     ]
 
     insights = build_insights(readings)
@@ -90,17 +91,17 @@ def test_build_insights_answers_breathing_trend_and_sleep_totals():
     assert insights["breathing"]["previous_avg_oxygen"] == 92.5
     assert insights["breathing"]["recent_avg_oxygen"] == 96.5
     assert insights["breathing"]["low_oxygen_samples"] == 0
-    assert insights["sleep"]["sleep_seconds"] == 3600
-    assert insights["sleep"]["awake_seconds"] == 1800
+    assert insights["sleep"]["sleep_seconds"] == 600
+    assert insights["sleep"]["awake_seconds"] == 300
     assert insights["sleep"]["sleep_state_label"] == "awake"
 
 
 def test_zero_vital_periods_are_excluded_from_rollups_and_insights():
     readings = [
         _reading("2026-07-03T10:00:00Z", hr=100, spo2=94, sleep_state=8),
+        _reading("2026-07-03T10:05:00Z", hr=0, spo2=0, sleep_state=0),
+        _reading("2026-07-03T10:10:00Z", hr=120, spo2=96, sleep_state=1),
         _reading("2026-07-03T10:15:00Z", hr=0, spo2=0, sleep_state=0),
-        _reading("2026-07-03T10:30:00Z", hr=120, spo2=96, sleep_state=1),
-        _reading("2026-07-03T10:45:00Z", hr=0, spo2=0, sleep_state=0),
     ]
 
     rollups = build_rollups(readings, bucket="hour")
@@ -112,8 +113,8 @@ def test_zero_vital_periods_are_excluded_from_rollups_and_insights():
     assert rollups[0]["avg_heart_rate"] == 110
     assert rollups[0]["avg_oxygen_saturation"] == 95
     assert rollups[0]["min_oxygen_saturation"] == 94
-    assert rollups[0]["sleep_seconds"] == 900
-    assert rollups[0]["awake_seconds"] == 900
+    assert rollups[0]["sleep_seconds"] == 300
+    assert rollups[0]["awake_seconds"] == 300
     assert insights["count"] == 2
     assert insights["total_count"] == 4
     assert insights["offline_count"] == 2
@@ -136,3 +137,55 @@ def test_build_rollups_counts_active_movement_as_awake_context():
     assert rollup["movement_seconds"] == 600
     assert rollup["movement_samples"] == 2
     assert rollup["max_movement"] == 35
+
+
+def test_long_outage_gap_is_not_counted_as_sleep_or_low_oxygen():
+    readings = [
+        _reading("2026-07-03T10:00:00Z", hr=120, spo2=84, sleep_state=8),
+        _reading("2026-07-03T10:20:00Z", hr=125, spo2=97, sleep_state=1),
+    ]
+
+    rollups = build_rollups(readings, bucket="5m")
+    insights = build_insights(readings)
+
+    assert rollups[0]["sleep_seconds"] == 0
+    assert rollups[0]["low_oxygen_seconds"] == 0
+    assert rollups[0]["critical_oxygen_seconds"] == 0
+    assert insights["sleep"]["sleep_seconds"] == 0
+
+
+def test_insights_stop_sleep_duration_at_offline_and_charging_rows():
+    charging = normalize_reading(
+        {
+            "heart_rate": 120,
+            "oxygen_saturation": 96,
+            "sleep_state": 8,
+            "charging": 1,
+            "last_updated": "2026-07-03T10:01:00Z",
+        },
+        device_serial="AC123",
+    )
+    readings = [
+        _reading("2026-07-03T10:00:00Z", hr=120, spo2=96, sleep_state=8),
+        charging,
+        _reading("2026-07-03T10:04:00Z", hr=120, spo2=96, sleep_state=8),
+    ]
+
+    insights = build_insights(readings)
+    assert insights["sleep"]["sleep_seconds"] == 60
+
+
+def test_rollups_clip_and_split_intervals_across_bucket_boundaries():
+    readings = [
+        _reading("2026-07-03T10:04:00Z", hr=120, spo2=85, sleep_state=8),
+        _reading("2026-07-03T10:06:00Z", hr=125, spo2=97, sleep_state=1),
+    ]
+
+    rollups = build_rollups(readings, bucket="5m")
+    assert [row["bucket_label"] for row in rollups] == ["Jul 3, 10:00 AM", "Jul 3, 10:05 AM"]
+    assert rollups[0]["samples"] == 1
+    assert rollups[0]["sleep_seconds"] == 60
+    assert rollups[0]["critical_oxygen_seconds"] == 60
+    assert rollups[1]["samples"] == 1
+    assert rollups[1]["sleep_seconds"] == 60
+    assert rollups[1]["critical_oxygen_seconds"] == 60

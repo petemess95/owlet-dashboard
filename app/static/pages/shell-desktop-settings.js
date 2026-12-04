@@ -9,7 +9,8 @@
     hotkey_snooze: null, hotkey_acknowledge: null, hotkey_widget: null, hotkey_click_through: null,
     controller_mode: 'off', controller_buttons: null,
     autostart: false, keep_awake: true, game_mode: 'auto', capture_exclusion: false,
-    first_run_test_done: false
+    first_run_test_done: false,
+    disconnect_notice_minutes: 0
   };
   var HOTKEY_KEYS = ['hotkey_snooze', 'hotkey_acknowledge', 'hotkey_widget', 'hotkey_click_through'];
   var SWITCH_KEYS = ['unmute_on_red', 'autostart', 'keep_awake', 'capture_exclusion'];
@@ -173,6 +174,10 @@
         })), String(get('alarm_device')), 'Saved device (not connected)');
       fillSelect(q('#dsGameMode'), [['auto', 'Automatic'], ['always', 'Always'], ['never', 'Never']],
         String(get('game_mode')), 'Saved (' + get('game_mode') + ')');
+      fillSelect(q('#dsDisconnectNotice'), [
+        ['0', 'Off'], ['2', 'After 2 min'], ['3', 'After 3 min'],
+        ['5', 'After 5 min'], ['10', 'After 10 min'], ['15', 'After 15 min']
+      ], String(get('disconnect_notice_minutes')), 'After ' + get('disconnect_notice_minutes') + ' min');
 
       SWITCH_KEYS.forEach(function (key) {
         var input = q('input[data-key="' + key + '"]');
@@ -295,6 +300,12 @@
     ['#dsFlashTarget', '#dsAlarmSound', '#dsAlarmDevice', '#dsGameMode'].forEach(function (sel) {
       var select = q(sel);
       select.addEventListener('change', function () { saveOne(select.getAttribute('data-key'), select.value); });
+    });
+    var disconnectSelect = q('#dsDisconnectNotice');
+    disconnectSelect.addEventListener('change', function () {
+      var n = Math.round(Number(disconnectSelect.value));
+      if (!isFinite(n)) { render(); return; }
+      saveOne('disconnect_notice_minutes', n);
     });
     SWITCH_KEYS.forEach(function (key) {
       var input = q('input[data-key="' + key + '"]');

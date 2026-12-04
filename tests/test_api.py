@@ -6,7 +6,7 @@ import pytest
 from app.auth_store import AuthStore
 from app.config import Settings
 from app.main import create_app
-from app.models import normalize_reading
+from app.models import OwletReading, normalize_reading
 from app.store import ReadingStore
 from tests.conftest import client_for, make_user, with_page_assets
 
@@ -638,9 +638,10 @@ async def test_api_exposes_insights_and_rollups(tmp_path):
     store = ReadingStore(db_path)
     await store.init()
     await _seed_reading(store, "2026-07-03T10:00:00Z", hr=100, spo2=92, sleep_state=8)
-    await _seed_reading(store, "2026-07-03T10:30:00Z", hr=110, spo2=93, sleep_state=15)
+    await _seed_reading(store, "2026-07-03T10:05:00Z", hr=110, spo2=93, sleep_state=15)
+    await _seed_reading(store, "2026-07-03T10:10:00Z", hr=120, spo2=96, sleep_state=1)
     await _seed_reading(store, "2026-07-03T11:00:00Z", hr=120, spo2=96, sleep_state=1)
-    await _seed_reading(store, "2026-07-03T11:30:00Z", hr=130, spo2=97, sleep_state=1)
+    await _seed_reading(store, "2026-07-03T11:05:00Z", hr=130, spo2=97, sleep_state=1)
 
     auth = AuthStore(store.db_path)
     user, session = await make_user(auth, "owner@example.test")
@@ -651,9 +652,9 @@ async def test_api_exposes_insights_and_rollups(tmp_path):
         rollups = client.get("/api/rollups?bucket=hour").json()
 
     assert insights["breathing"]["direction"] == "improving"
-    assert insights["sleep"]["sleep_seconds"] == 3600
+    assert insights["sleep"]["sleep_seconds"] == 600
     assert rollups["bucket"] == "hour"
-    assert [row["avg_oxygen_saturation"] for row in rollups["rollups"]] == [92.5, 96.5]
+    assert [row["avg_oxygen_saturation"] for row in rollups["rollups"]] == [93.67, 96.5]
 
 
 @pytest.mark.asyncio
@@ -1410,6 +1411,20 @@ async def test_relink_keeps_saved_poll_interval(tmp_path, fake_owlet_clients):
 
 
 @pytest.mark.asyncio
+async def test_linked_account_poller_can_rediscover(tmp_path, fake_owlet_clients):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    auth = AuthStore(store.db_path)
+    _, session = await make_user(auth, "rediscover@example.test")
+    app = create_app(store=store, settings=_test_settings(), start_poller=True, auth_store=auth)
+    with client_for(app, session) as client:
+        linked = client.post("/api/accounts", json={"email": "sock@owlet.test", "password": "pw"})
+        assert linked.status_code == 200
+        poller = app.state.owlet_state["pollers"][0]
+        assert poller.connect is not None
+        assert poller._connected is True  # already connected while linking
+
+
+@pytest.mark.asyncio
 async def test_desktop_relink_after_disconnect_restores_password_and_region(tmp_path, fake_owlet_clients):
     db_path = tmp_path / "owlet.sqlite3"
     store = ReadingStore(db_path)
@@ -1609,6 +1624,8 @@ async def test_custom_low_oxygen_alert_fires_once_per_crossing(tmp_path):
         account["id"], dashboard_preferences={"o2_alert_threshold": 90}
     )
     poller = Poller(store, read_once=None, account_id=account["id"])
+    start = datetime(2026, 7, 13, 1, 0, 0, tzinfo=UTC)
+    poller._wall_clock = lambda: start.timestamp() + 15
 
     def reading(o2, ts):
         return normalize_reading(
@@ -1663,6 +1680,7 @@ async def test_custom_alert_fires_for_a_dip_that_started_inside_the_rate_limit(t
     clock = [0.0]
     poller._clock = lambda: clock[0]
     start = datetime(2026, 7, 13, tzinfo=UTC)
+    poller._wall_clock = lambda: start.timestamp() + clock[0]
 
     steps = [
         (0, 95, 0), (0, 89, 1), (60, 95, 1), (120, 89, 1),
@@ -1697,6 +1715,7 @@ async def test_custom_alert_recovery_cancels_a_pending_dip(tmp_path):
     clock = [0.0]
     poller._clock = lambda: clock[0]
     start = datetime(2026, 7, 13, tzinfo=UTC)
+    poller._wall_clock = lambda: start.timestamp() + clock[0]
 
     steps = [
         (0, 95, 0), (0, 89, 1), (60, 95, 1), (120, 89, 1),
@@ -1731,6 +1750,7 @@ async def test_custom_alert_state_is_per_sock(tmp_path):
     clock = [0.0]
     poller._clock = lambda: clock[0]
     start = datetime(2026, 7, 13, tzinfo=UTC)
+    poller._wall_clock = lambda: start.timestamp() + clock[0]
 
     steps = [
         (0, "A", 95, 0), (0, "A", 89, 1), (10, "B", 89, 2),
@@ -2497,3 +2517,152 @@ async def test_widget_sleep_internal_error_is_null_with_the_rest_intact(tmp_path
         k: v for k, v in healthy.items() if k != "sleep"
     }
     assert [p["spo2"] for p in body["points"]] == [95, 96]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_token", ["change-me-to-a-long-random-token", "too-short-token"])
+async def test_placeholder_and_short_share_tokens_are_rejected(tmp_path, bad_token):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    auth = AuthStore(store.db_path)
+    await store.init()
+    await auth.init()
+    settings = _test_settings(owlet_share_token=bad_token)
+    assert settings.share_enabled is False
+    app = create_app(store=store, settings=settings, start_poller=False, auth_store=auth)
+    with client_for(app) as client:
+        assert client.get(f"/share/{bad_token}").status_code == 404
+        assert client.get(f"/share/{bad_token}/api/health").status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_custom_alert_ignores_stale_cloud_reading(tmp_path):
+    from app.poller import Poller
+
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    account = await store.create_account(email="stale-custom@example.test")
+    await store.update_account_preferences(
+        account["id"], dashboard_preferences={"o2_alert_threshold": 90}
+    )
+    poller = Poller(store, read_once=None, account_id=account["id"])
+    now = datetime(2026, 7, 13, 2, 0, 0, tzinfo=UTC)
+    poller._wall_clock = lambda: now.timestamp()
+    stale_reading = normalize_reading(
+        {
+            "heart_rate": 120,
+            "oxygen_saturation": 85,
+            "battery": 80,
+            "last_updated": (now - timedelta(hours=1)).isoformat(),
+        },
+        "AC123",
+    )
+    await poller._check_custom_alert(stale_reading)
+    notifications = await store.get_notifications(hours=None, account_ids=[account["id"]])
+    customs = [n for n in notifications["items"] if n["event_type"] == "custom_low_oxygen"]
+    assert customs == []
+
+
+@pytest.mark.asyncio
+async def test_readings_window_filters_by_account_and_device(tmp_path):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    auth = AuthStore(store.db_path)
+    await store.init()
+    await auth.init()
+    user, session = await make_user(auth, "multi@example.test")
+    a1 = await store.create_account(email="one@example.test", user_id=user["id"])
+    a2 = await store.create_account(email="two@example.test", user_id=user["id"])
+    center = datetime.now(UTC) - timedelta(minutes=10)
+    await store.insert_reading(
+        OwletReading(device_serial="SOCK1", recorded_at=center, oxygen_saturation=98, heart_rate=130),
+        account_id=a1["id"],
+    )
+    await store.insert_reading(
+        OwletReading(device_serial="SOCK2", recorded_at=center, oxygen_saturation=95, heart_rate=125),
+        account_id=a2["id"],
+    )
+    app = create_app(store=store, settings=_test_settings(), start_poller=False, auth_store=auth)
+    with client_for(app, session) as client:
+        rows = client.get(
+            f"/api/readings/window?around={center.strftime('%Y-%m-%dT%H:%M:%SZ')}&span=10&account={a2['id']}&device=SOCK2"
+        ).json()
+        assert len(rows) == 1
+        assert rows[0]["device_serial"] == "SOCK2"
+
+
+@pytest.mark.asyncio
+async def test_charging_reading_excluded_from_summary_insights_and_widget_series(tmp_path):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    auth = AuthStore(store.db_path)
+    await store.init()
+    await auth.init()
+    user, session = await make_user(auth, "charging@example.test")
+    account = await store.create_account(email="sock@example.test", user_id=user["id"])
+    now = datetime.now(UTC)
+
+    await store.insert_reading(
+        OwletReading(
+            device_serial="AC123",
+            recorded_at=now - timedelta(minutes=3),
+            heart_rate=120,
+            oxygen_saturation=98,
+            sleep_state="8",
+        ),
+        account_id=account["id"],
+    )
+    await store.insert_reading(
+        OwletReading(
+            device_serial="AC123",
+            recorded_at=now - timedelta(minutes=2),
+            heart_rate=110,
+            oxygen_saturation=80,
+            charging=True,
+            sleep_state="8",
+        ),
+        account_id=account["id"],
+    )
+    app = create_app(store=store, settings=_test_settings(), start_poller=False, auth_store=auth)
+    with client_for(app, session) as client:
+        summary = client.get("/api/summary?hours=24").json()
+        insights = client.get("/api/insights?hours=24").json()
+        readings = client.get("/api/readings?hours=24").json()
+        series = client.get("/api/widget-series?minutes=10").json()
+
+    assert summary["valid_count"] == 1
+    assert summary["offline_count"] == 1
+    assert summary["oxygen_saturation"]["avg"] == 98
+    assert insights["breathing"]["avg_oxygen_saturation"] == 98
+    assert readings[1]["charging"] is True
+    assert readings[1]["oxygen_saturation"] == 0
+    assert [p["spo2"] for p in series["points"]] == [98]
+
+
+def test_notifications_ignore_false_string_flags_consistently():
+    from app.notifications import extract_notifications
+
+    reading = normalize_reading(
+        {
+            "sock_off": "off",
+            "sock_disconnected": "none",
+            "low_oxygen_alert": "null",
+            "last_updated": "2026-07-03T10:00:00Z",
+        },
+        device_serial="AC123",
+    )
+    assert extract_notifications(reading) == []
+
+
+@pytest.mark.asyncio
+async def test_today_and_tonight_pages_schedule_boot_retry(tmp_path):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    auth = AuthStore(store.db_path)
+    await store.init()
+    await auth.init()
+    _, session = await make_user(auth, "retry@example.test")
+    app = create_app(store=store, settings=_test_settings(), start_poller=False, auth_store=auth)
+    with client_for(app, session) as client:
+        now_js = client.get("/static/pages/now.js").text
+        night_js = client.get("/static/pages/night.js").text
+        rhythms_js = client.get("/static/pages/rhythms.js").text
+    assert "setTimeout(boot, wait)" in now_js
+    assert "setTimeout(boot, wait)" in night_js
+    assert "setTimeout(boot, wait)" in rhythms_js

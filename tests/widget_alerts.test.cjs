@@ -138,7 +138,7 @@ test('widget keeps a disconnection visible after an alert and clears it on recov
   p.disconnect();
   await p.intervals.get(2000)();
   assert.equal(p.element('spo2').textContent, 'Signal lost');
-  assert.equal(p.element('frame').className, 'alert-amber');
+  assert.equal(p.element('frame').className, 'alert-red');
   assert.equal(p.element('status').textContent, 'Dashboard server not responding');
   p.respond(state({ level: 'none', active_level: 'none', devices: [device({ level: 'none', spo2: 97 })] }));
   await p.intervals.get(2000)();
@@ -209,7 +209,7 @@ test('widget disconnection warning respects the last snooze until it expires', a
   assert.equal(p.element('frame').className, 'stale');
   p.advance(15000);
   p.intervals.get(1000)();
-  assert.equal(p.element('frame').className, 'alert-amber');
+  assert.equal(p.element('frame').className, 'alert-red');
 });
 
 // ---- overlay (overlay.html) -------------------------------------------------
@@ -737,7 +737,7 @@ test('micro pill keeps a disconnection after an alert flashing as signal lost', 
   await flush();
   p.disconnect();
   await p.poll();
-  assert.equal(p.element('frame').className, 'alert-amber');
+  assert.equal(p.element('frame').className, 'alert-red');
   assert.equal(text(p.element('micro').innerHTML), 'Signal lost');
 });
 
@@ -1152,7 +1152,7 @@ test('widget disconnection warning respects acknowledged state until expiry', as
   assert.equal(p.element('frame').className, 'stale');
   p.advance(15000);
   p.intervals.get(1000)();
-  assert.equal(p.element('frame').className, 'alert-amber');
+  assert.equal(p.element('frame').className, 'alert-red');
 });
 
 test('widget discards stale out-of-order refresh responses', async () => {

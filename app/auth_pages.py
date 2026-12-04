@@ -173,15 +173,17 @@ _LAUNCHER = """<!doctype html>
       <span class="tag">Recommended</span>
       <h2>Connect to a live server</h2>
       <p>Best if you run the Docker/Unraid version somewhere always-on. This window becomes a
-        viewer for it — real 24/7 history, nothing lost when this PC sleeps, and a normal login.</p>
+        view-only viewer for it — real 24/7 history, nothing lost when this PC sleeps, and a
+        normal login (no native PC alerts, widget, or alarm).</p>
       <input id="serverUrl" type="url" inputmode="url" placeholder="https://owlet.yourdomain.com"
         value="{prefill}" autocomplete="off" />
       <button id="connectBtn" type="button">Connect</button>
     </div>
     <div class="opt">
       <h2>Collect on this PC</h2>
-      <p>No server needed. This app collects readings itself — but only while it's open and the PC
-        is awake, so expect gaps. Good for trying it out or travel.</p>
+      <p>No server needed. This app collects readings itself and enables native PC alerts, the
+        widget, and the alarm — but only while it's open and the PC is awake, so expect gaps.
+        Good for trying it out or travel.</p>
       <form method="post" action="/desktop/use-local"><button class="ghost" type="submit">Use this PC</button></form>
     </div>
     {change}

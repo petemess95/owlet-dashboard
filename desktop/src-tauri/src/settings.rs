@@ -35,6 +35,7 @@ pub(crate) struct Settings {
     pub(crate) widget_size: String,
     pub(crate) widget_opacity: u8,
     pub(crate) first_run_test_done: bool,
+    pub(crate) disconnect_notice_minutes: u8,
 }
 
 impl Default for Settings {
@@ -58,6 +59,7 @@ impl Default for Settings {
             widget_size: "compact".into(),
             widget_opacity: 100,
             first_run_test_done: false,
+            disconnect_notice_minutes: 0,
         }
     }
 }
@@ -79,7 +81,7 @@ impl SettingsError {
     }
 }
 
-const KEYS: [&str; 18] = [
+const KEYS: [&str; 19] = [
     "flash_target",
     "alarm_sound",
     "alarm_device",
@@ -98,6 +100,7 @@ const KEYS: [&str; 18] = [
     "widget_size",
     "widget_opacity",
     "first_run_test_done",
+    "disconnect_notice_minutes",
 ];
 
 fn want_bool(field: &str, v: &Value) -> Result<bool, SettingsError> {
@@ -196,6 +199,7 @@ impl Settings {
             "widget_size" => self.widget_size = want_choice(key, v, &["micro", "compact", "expanded"])?,
             "widget_opacity" => self.widget_opacity = want_int(key, v, 30, 100)? as u8,
             "first_run_test_done" => self.first_run_test_done = want_bool(key, v)?,
+            "disconnect_notice_minutes" => self.disconnect_notice_minutes = want_int(key, v, 0, 60)? as u8,
             _ => return Err(SettingsError::new(key, "unknown setting")),
         }
         Ok(())
@@ -231,6 +235,7 @@ impl Settings {
             "widget_size": self.widget_size,
             "widget_opacity": self.widget_opacity,
             "first_run_test_done": self.first_run_test_done,
+            "disconnect_notice_minutes": self.disconnect_notice_minutes,
         })
     }
 }
@@ -439,6 +444,7 @@ mod tests {
         assert_eq!(j["widget_size"], "compact");
         assert_eq!(j["widget_opacity"], 100);
         assert_eq!(j["first_run_test_done"], false);
+        assert_eq!(j["disconnect_notice_minutes"], 0);
         assert_eq!(j.as_object().unwrap().len(), KEYS.len());
     }
 
@@ -589,7 +595,7 @@ mod tests {
 
     #[test]
     fn integer_ranges() {
-        for (k, lo, hi) in [("alarm_volume", 20, 100), ("widget_opacity", 30, 100)] {
+        for (k, lo, hi) in [("alarm_volume", 20, 100), ("widget_opacity", 30, 100), ("disconnect_notice_minutes", 0, 60)] {
             assert_eq!(patch(json!({ k: lo })).unwrap().to_json()[k], lo);
             assert_eq!(patch(json!({ k: hi })).unwrap().to_json()[k], hi);
             assert_eq!(err_field(json!({ k: lo - 1 })), k);

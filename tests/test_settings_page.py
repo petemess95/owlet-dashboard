@@ -58,11 +58,13 @@ def test_desktop_pane_lives_only_in_an_inert_template():
     visible = _outside_template(page)
     # No tab, no pane, no desktop control outside the template.
     assert 'data-pane="desktop"' not in visible
-    for marker in ("dsFlashTarget", "dsAlarmVolume", "data-hotkey=", "dsControllerMode",
-                   'data-key="autostart"', 'data-key="capture_exclusion"', "dsFirstRun"):
+    for marker in ("dsFlashTarget", "dsAlarmVolume", "dsDisconnectNotice", "data-hotkey=",
+                   "dsControllerMode", 'data-key="autostart"', 'data-key="capture_exclusion"',
+                   "dsFirstRun"):
         assert marker not in visible, marker
     template = page[page.index('<template id="desktopSettingsTpl">'):]
     assert 'role="tab" data-pane="desktop"' in template
+    assert 'id="dsDisconnectNotice"' in template
     assert "This PC" in template
     assert "not a medical alarm" in template
     assert "primary alarm" in template
@@ -239,6 +241,7 @@ assert.equal(ds.DEFAULTS.unmute_on_red, true);
 assert.equal(ds.DEFAULTS.alarm_volume, 60);
 assert.equal(ds.DEFAULTS.controller_mode, 'off');
 assert.equal(ds.DEFAULTS.keep_awake, true);
+assert.equal(ds.DEFAULTS.disconnect_notice_minutes, 0);
 console.log('ok');
 """.replace("SOURCE", json.dumps(source))
     result = subprocess.run([NODE, "-e", harness], capture_output=True, text=True, timeout=60)
