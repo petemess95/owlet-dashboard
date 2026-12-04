@@ -49,7 +49,7 @@ from app.night_page import render_night_page
 from app.now_page import render_now_page
 from app.owlet_client import OwletClient
 from app.oxygen_challenges import parse_time
-from app.poller import Poller, create_account_poller, create_owlet_poller, make_account_reauth
+from app.poller import Poller, build_account_poller, create_account_poller, create_owlet_poller
 from app.pwa import MANIFEST, SERVICE_WORKER_JS
 from app.quality import is_offline_reading
 from app.ratelimit import RateLimiter
@@ -688,16 +688,15 @@ def create_app(
                     # this account (e.g. started on boot) before attaching the new client.
                     await _stop_account_pollers(account_id)
                     live = state.setdefault("pollers", [])  # type: ignore[union-attr]
-                    client_for_poller = client
-                    poller = Poller(
-                        store=store,
-                        read_once=client_for_poller.read_once,
-                        interval_seconds=int(account.get("poll_interval_seconds") or settings.poll_interval_seconds),
-                        account_id=account_id,
-                        token_snapshot=lambda client=client_for_poller: client.tokens,
-                        reauth=make_account_reauth(store, client_for_poller, account_id),
+                    # Already connected above; the connect callback lets the
+                    # poller rediscover socks later (a failing or new sock).
+                    poller = build_account_poller(
+                        store,
+                        client,
+                        account_id,
+                        int(account.get("poll_interval_seconds") or settings.poll_interval_seconds),
+                        connected=True,
                     )
-                    poller.client = client_for_poller
                     poller.start()
                     live.append(poller)
                     state.setdefault("clients", []).append(client)  # type: ignore[union-attr]

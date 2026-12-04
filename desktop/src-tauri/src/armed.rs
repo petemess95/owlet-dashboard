@@ -111,9 +111,16 @@ fn server_checks(state: &Value, problems: &mut Vec<Value>) {
         }
     }
     let multi = devices.len() > 1;
-    for d in devices {
+    let name_of = |d: &Value| d["account_name"].as_str().unwrap_or("Sock").to_string();
+    for d in &devices {
         let prefix = if multi {
-            format!("{}: ", d["account_name"].as_str().unwrap_or("Sock"))
+            let name = name_of(d);
+            // Two socks on one account share a name; tell them apart by serial.
+            let shared = devices.iter().filter(|o| name_of(o) == name).count() > 1;
+            match d["device_serial"].as_str() {
+                Some(serial) if shared => format!("{name} ({serial}): "),
+                _ => format!("{name}: "),
+            }
         } else {
             String::new()
         };
@@ -542,6 +549,20 @@ mod tests {
             { "device_serial": "TEST", "account_name": "Test", "sock_reporting": false },
         ]});
         assert_eq!(texts(&Case::new(state).run()), ["No data for 2m"]);
+    }
+
+    #[test]
+    fn never_seen_second_sock_is_not_armed_and_named_by_serial() {
+        // The server registers every discovered sock; one that has never read
+        // arrives as stale with no age.
+        let state = json!({ "collecting": true, "devices": [
+            { "device_serial": "A", "account_name": "Baby", "sock_reporting": true, "stale": false },
+            { "device_serial": "B", "account_name": "Baby", "sock_reporting": true, "stale": true, "age_seconds": null },
+        ]});
+        let v = Case::new(state).run();
+        assert_eq!(v["armed"], false);
+        assert_eq!(codes(&v), ["stale"]);
+        assert_eq!(texts(&v), ["Baby (B): No recent data"]);
     }
 
     #[test]

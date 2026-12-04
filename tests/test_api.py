@@ -1411,6 +1411,20 @@ async def test_relink_keeps_saved_poll_interval(tmp_path, fake_owlet_clients):
 
 
 @pytest.mark.asyncio
+async def test_linked_account_poller_can_rediscover(tmp_path, fake_owlet_clients):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    auth = AuthStore(store.db_path)
+    _, session = await make_user(auth, "rediscover@example.test")
+    app = create_app(store=store, settings=_test_settings(), start_poller=True, auth_store=auth)
+    with client_for(app, session) as client:
+        linked = client.post("/api/accounts", json={"email": "sock@owlet.test", "password": "pw"})
+        assert linked.status_code == 200
+        poller = app.state.owlet_state["pollers"][0]
+        assert poller.connect is not None
+        assert poller._connected is True  # already connected while linking
+
+
+@pytest.mark.asyncio
 async def test_desktop_relink_after_disconnect_restores_password_and_region(tmp_path, fake_owlet_clients):
     db_path = tmp_path / "owlet.sqlite3"
     store = ReadingStore(db_path)

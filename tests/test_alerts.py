@@ -73,7 +73,7 @@ def test_repeated_recorded_at_does_not_count_twice():
     t.observe(r, 90, 86, T0 + 5)
     assert t.level == "none"
     # The repeat also doesn't refresh freshness.
-    assert t.last_new_reading_wall == T0
+    assert t.last_new_reading_mono == T0
 
 
 @pytest.mark.parametrize(
@@ -90,7 +90,7 @@ def test_duplicate_timestamp_still_escalates_on_owlet_flags(initial, flag, expec
     t.observe(reading(1, initial, raw={flag: 1}), 90, 86, T0 + 15)
     assert t.level == expected and t.reason == "owlet_flag"
     assert (t._red_in, t._amber_in, t._red_out, t._amber_out) == streaks
-    assert t.last_new_reading_wall == T0 + 10
+    assert t.last_new_reading_mono == T0 + 10
 
 
 def test_duplicate_low_value_does_not_advance_any_streak():
@@ -124,7 +124,7 @@ def test_duplicate_offline_reading_enters_signal_lost_and_keeps_alert(offline):
     assert t.level == "red"
     assert t.sock_reporting is False
     assert t.is_signal_lost(T0 + 15) is True
-    assert t.last_new_reading_wall == T0 + 10
+    assert t.last_new_reading_mono == T0 + 10
 
 
 def test_amber_red_and_back_down_with_hysteresis():
@@ -219,15 +219,15 @@ def test_missing_timestamp_deduplicates_vitals_and_logs_once_per_device(caplog):
         assert r.timestamp_synthesized
         t.observe(r, 90, 86, T0 + i)
     assert t.level == "none" and t._red_in == 1
-    assert t.last_new_reading_wall == T0
+    assert t.last_new_reading_mono == T0
     assert t.is_stale(T0 + 61)
     assert len([r for r in caplog.records if "Missing Owlet timestamp" in r.message]) == 1
     # A new reading after > stale_after resets the pre-outage streak, so 1 sample isn't red;
     # a second fresh distinct sample triggers red.
     t.observe(normalize_reading(raw | {"heart_rate": 131}, "AC1"), 90, 86, T0 + 62)
-    assert t.level == "none" and t.last_new_reading_wall == T0 + 62
+    assert t.level == "none" and t.last_new_reading_mono == T0 + 62
     t.observe(normalize_reading(raw | {"heart_rate": 132}, "AC1"), 90, 86, T0 + 67)
-    assert t.level == "red" and t.last_new_reading_wall == T0 + 67
+    assert t.level == "red" and t.last_new_reading_mono == T0 + 67
 
 
 def test_missing_timestamp_still_processes_changed_alarm_and_offline_flags():
@@ -238,8 +238,10 @@ def test_missing_timestamp_still_processes_changed_alarm_and_offline_flags():
     assert t.level == "red" and t.reason == "owlet_flag"
     t.observe(normalize_reading(raw | {"sock_off": True}, "AC1"), 90, 86, T0 + 2)
     assert t.level == "red" and not t.sock_reporting and t.is_signal_lost(T0 + 2)
+    # Charging with no Owlet timestamp is not fresh evidence (plan item 2): the
+    # alert is held as a lost signal instead of being cleared.
     t.observe(normalize_reading(raw | {"charging": True}, "AC1"), 90, 86, T0 + 3)
-    assert t.level == "none" and t.charging is True
+    assert t.level == "red" and t.charging is True and t.is_signal_lost(T0 + 3)
 
 
 @pytest.mark.parametrize("timestamp_key", ["last_updated", "lastUpdated", "timestamp", "data_updated_at"])
@@ -250,7 +252,7 @@ def test_real_timestamps_count_identical_vitals_as_distinct_samples(timestamp_ke
                                "oxygen_saturation": 84, "heart_rate": 130}, "AC1")
         assert not r.timestamp_synthesized
         t.observe(r, 90, 86, T0 + i)
-    assert t.level == "red" and t.last_new_reading_wall == T0 + 1
+    assert t.level == "red" and t.last_new_reading_mono == T0 + 1
 
 
 def test_offline_reading_enters_signal_lost_from_red_and_never_triggers_from_none():
@@ -296,7 +298,7 @@ def test_first_charging_reading_clears_red_even_with_duplicate_timestamp(sample)
     assert t.level == "none" and t.reason is None
     assert t.sock_reporting is False and t.charging is True
     assert (t._red_in, t._amber_in, t._red_out, t._amber_out) == (0, 0, 0, 0)
-    assert t.last_new_reading_wall == T0 + (10 if sample == 1 else 20)
+    assert t.last_new_reading_mono == T0 + (10 if sample == 1 else 20)
 
 
 @pytest.mark.parametrize("spo2,level", [(80, "red"), (88, "amber")])
@@ -716,7 +718,7 @@ def test_alerts_keep_the_last_settings_when_the_account_row_cannot_be_read():
 DEVICE_KEYS = {
     "account_id", "account_name", "device_serial", "level", "reason", "spo2", "heart_rate",
     "recorded_at", "age_seconds", "stale", "sock_reporting", "charging", "warn_threshold",
-    "critical_threshold", "signal_lost",
+    "critical_threshold", "signal_lost", "read_failures",
 }
 STATE_KEYS = {
     "generated_at", "collecting", "level", "active_level", "snoozed", "snoozed_until",
@@ -1015,7 +1017,7 @@ def test_per_account_stale_timeout(interval, configured, not_stale_at, stale_at)
                     read_once=None, interval_seconds=interval, account_id=7)  # type: ignore[arg-type]
     asyncio.run(poller._feed_alerts(now_reading(0, 97)))
     tracker = ALERTS.trackers[(7, "AC1")]
-    start = tracker.last_new_reading_wall
+    start = tracker.last_new_reading_mono
     assert not tracker.is_stale(start + not_stale_at)
     assert tracker.is_stale(start + stale_at)
 
@@ -1417,25 +1419,26 @@ def test_out_of_order_older_timestamp_is_treated_as_duplicate():
     # Older packet arrives late with low SpO2: must not overwrite recorded_at or advance streaks.
     t.observe(reading(2, 80), 90, 86, T0 + 55)
     assert t.recorded_at == reading(5, 97).recorded_at
-    assert t.last_new_reading_wall == T0 + 50
+    assert t.last_new_reading_mono == T0 + 50
     assert t._red_in == 0
     assert t.level == "none"
 
 
-def test_charging_and_sock_off_do_not_go_stale_while_polling_continues():
+def test_docked_base_offline_goes_stale():
+    """A#7: a base that keeps serving one cached charging payload must go stale."""
     t = DeviceAlertTracker(1, "AC1")
     t.observe(reading(0, 97), 90, 86, T0)
-    # Base keeps emitting the same timestamp while charging for hours.
-    t.observe(reading(0, 0, hr=0, charging=True), 90, 86, T0 + 20)
-    assert t.last_new_reading_wall == T0  # unchanged on duplicate timestamp
-    assert not t.is_stale(T0 + 20)
-    t.observe(reading(0, 0, hr=0, charging=True), 90, 86, T0 + 500)
-    d = t.as_dict(T0 + 500)
-    assert d["stale"] is False
-    assert d["sock_reporting"] is False
-    assert d["charging"] is True
-    # Only goes stale if polling itself stops beyond stale_after.
-    assert t.is_stale(T0 + 500 + t.stale_after + 1) is True
+    # Fresh charging packet: the sock was docked.
+    t.observe(reading(1, 0, hr=0, charging=True), 90, 86, T0 + 10)
+    assert not t.is_stale(T0 + 10) and t.charging is True
+    # The same cached payload keeps arriving while the base is offline.
+    for dt in range(15, int(t.stale_after) + 12, 5):
+        t.observe(reading(1, 0, hr=0, charging=True), 90, 86, T0 + dt)
+    now = T0 + 10 + t.stale_after + 1
+    t.observe(reading(1, 0, hr=0, charging=True), 90, 86, now)
+    d = t.as_dict(now)
+    assert d["stale"] is True
+    assert d["charging"] is True and d["sock_reporting"] is False
 
 
 def test_clear_user_silence_resets_ack_and_snooze():
@@ -1555,3 +1558,162 @@ def test_malformed_timestamp_marks_synthesized_and_deduplicates_frozen_vitals():
         assert r.timestamp_synthesized is True
         t.observe(r, 90, 86, T0 + i)
     assert t.level == "none" and t._red_in == 1
+
+
+# ---- Phase 0 (consolidated remediation plan) regressions --------------------
+
+def _at(ts: float) -> datetime:
+    return datetime.fromtimestamp(ts, tz=UTC)
+
+
+def _sample(wall_ts: float, spo2: float, hr: float = 130, **kw) -> OwletReading:
+    return OwletReading(device_serial="AC1", recorded_at=_at(wall_ts), oxygen_saturation=spo2, heart_rate=hr, **kw)
+
+
+# Item 4: separate clock domains.
+
+def test_wall_clock_step_back_does_not_silence_alerts():
+    # monotonic_now() was anchored to a fast clock that time sync then stepped
+    # back 10 minutes. Owlet samples are fresh against the corrected wall clock.
+    t = DeviceAlertTracker(1, "AC1")
+    wall = T0 - 600
+    for i in range(2):
+        t.observe(_sample(wall + 10 * i - 2, 80), 90, 86, T0 + 10 * i, wall_now=wall + 10 * i)
+    assert t.level == "red"
+    assert not t.is_stale(T0 + 10)
+
+
+def test_wall_clock_step_forward_keeps_timestamp_dedup():
+    t = DeviceAlertTracker(1, "AC1")
+    wall = T0 + 600  # wall clock 10 minutes ahead of the monotonic clock
+    for i in range(2):
+        t.observe(_sample(wall + 10 * i - 2, 84), 90, 86, T0 + 10 * i, wall_now=wall + 10 * i)
+    assert t.level == "red"
+
+
+def test_age_seconds_uses_source_age_at_receipt():
+    t = DeviceAlertTracker(1, "AC1")
+    wall = T0 + 1000  # the two domains deliberately differ
+    t.observe(_sample(wall - 30, 97), 90, 86, T0, wall_now=wall)
+    assert t.as_dict(T0 + 5)["age_seconds"] == 35
+    assert t.last_new_reading_mono == T0 - 30
+
+
+# Item 1: per-measurement freshness.
+
+def _ss2(o2_at: datetime, move_at: datetime, o2: float = 80, hr: float = 130) -> OwletReading:
+    return normalize_reading(
+        {
+            "oxygen_saturation": o2,
+            "heart_rate": hr,
+            "OXYGEN_LEVEL": {"value": o2, "data_updated_at": o2_at},
+            "HEART_RATE": {"value": hr, "data_updated_at": o2_at},
+            "MOVEMENT": {"value": 3, "data_updated_at": move_at},
+        },
+        "AC1",
+    )
+
+
+def test_ss2_movement_update_does_not_refresh_stale_oxygen():
+    t = DeviceAlertTracker(1, "AC1")
+    old = BASE - timedelta(minutes=60)
+    for i in range(2):
+        r = _ss2(old, BASE + timedelta(seconds=10 * i))
+        assert r.recorded_at == BASE + timedelta(seconds=10 * i)  # row time unchanged
+        t.observe(r, 90, 86, T0 + 10 * i)
+    d = t.as_dict(T0 + 10)
+    assert t.level == "none" and d["level"] == "none"
+    assert d["stale"] is True
+    assert d["age_seconds"] >= 3600
+
+
+def test_ss2_oxygen_streak_counts_only_new_oxygen_samples():
+    t = DeviceAlertTracker(1, "AC1")
+    t.observe(_ss2(BASE, BASE + timedelta(seconds=5)), 90, 86, T0 + 5)
+    t.observe(_ss2(BASE, BASE + timedelta(seconds=10)), 90, 86, T0 + 10)
+    assert t.level == "none"  # one oxygen sample, however often MOVEMENT updates
+    t.observe(_ss2(BASE + timedelta(seconds=15), BASE + timedelta(seconds=15)), 90, 86, T0 + 15)
+    assert t.level == "red"
+
+
+def test_v3_real_time_vitals_timestamp_unchanged():
+    t = DeviceAlertTracker(1, "AC1")
+    for i in range(2):
+        r = normalize_reading(
+            {"REAL_TIME_VITALS": {"value": '{"ox": 80, "hr": 130}',
+                                  "data_updated_at": BASE + timedelta(seconds=10 * i)}},
+            "AC1",
+        )
+        assert r.vitals_recorded_at == r.recorded_at == BASE + timedelta(seconds=10 * i)
+        t.observe(r, 90, 86, T0 + 10 * i)
+    assert t.level == "red"
+
+
+# Item 2: charging clears only on fresh evidence.
+
+def test_stale_charging_packet_does_not_clear_red():
+    t = feed(DeviceAlertTracker(1, "AC1"), [80, 80])
+    assert t.level == "red"
+    t.observe(_sample(T0 - 3600, 0, hr=0, charging=True), 90, 86, T0 + 15)
+    d = t.as_dict(T0 + 15)
+    assert t.level == "red" and d["level"] == "red"
+    assert d["signal_lost"] is True
+
+
+def test_out_of_order_charging_packet_does_not_clear_red():
+    t = feed(DeviceAlertTracker(1, "AC1"), [80, 80])  # last vitals at T0 + 10
+    t.observe(_sample(T0, 0, hr=0, charging=True), 90, 86, T0 + 15)
+    d = t.as_dict(T0 + 15)
+    assert t.level == "red" and d["signal_lost"] is True
+
+
+def test_fresh_charging_still_clears_red():
+    t = feed(DeviceAlertTracker(1, "AC1"), [80, 80])
+    t.observe(_sample(T0 + 20, 0, hr=0, charging=True), 90, 86, T0 + 20)
+    d = t.as_dict(T0 + 20)
+    assert t.level == "none" and d["signal_lost"] is False and d["charging"] is True
+
+
+# Item 3: recovery needs a distinct, fresh vitals sample.
+
+def test_replayed_pre_disconnect_sample_keeps_signal_lost():
+    t = feed(DeviceAlertTracker(1, "AC1"), [80, 80])
+    t.observe(reading(2, 80, sock_disconnected=True), 90, 86, T0 + 20)
+    assert t.is_signal_lost(T0 + 20)
+    # Audit B: replay the pre-disconnect vitals timestamp with the flag cleared.
+    for value in (80, 97):
+        t.observe(reading(1, value), 90, 86, T0 + 25)
+        d = t.as_dict(T0 + 25)
+        assert d["sock_reporting"] is False and d["signal_lost"] is True
+        assert t.level == "red"
+
+
+def test_new_sample_after_disconnect_clears_signal_lost():
+    t = feed(DeviceAlertTracker(1, "AC1"), [80, 80])
+    t.observe(reading(2, 80, sock_disconnected=True), 90, 86, T0 + 20)
+    t.observe(reading(3, 80), 90, 86, T0 + 30)
+    d = t.as_dict(T0 + 30)
+    assert d["sock_reporting"] is True and d["signal_lost"] is False
+    assert d["level"] == "red"
+
+
+def test_signal_lost_expiry_unchanged():
+    t = feed(DeviceAlertTracker(1, "AC1"), [80, 80])
+    t.observe(reading(2, 80, sock_disconnected=True), 90, 86, T0 + 20)
+    assert t.is_signal_lost(T0 + 20 + SIGNAL_LOST_SECONDS)
+    assert not t.is_signal_lost(T0 + 21 + SIGNAL_LOST_SECONDS)
+    assert t.as_dict(T0 + 21 + SIGNAL_LOST_SECONDS)["level"] == "none"
+
+
+# Item 6: a sock that never reported is visible.
+
+def test_never_seen_sock_appears_stale_in_alert_state():
+    m = AlertMonitor()
+    m.expect_devices(1, "Baby", ["AC1", "AC2"])
+    m.observe(1, "Baby", reading(0, 97), 90, 86, T0)
+    devices = {d["device_serial"]: d for d in m.state(1, [1], True, T0)["devices"]}
+    assert devices["AC1"]["stale"] is False
+    assert devices["AC2"]["stale"] is True and devices["AC2"]["age_seconds"] is None
+    assert devices["AC2"]["level"] == "none" and devices["AC2"]["read_failures"] == 0
+    m.forget_device(1, "AC2")
+    assert [d["device_serial"] for d in m.state(1, [1], True, T0)["devices"]] == ["AC1"]

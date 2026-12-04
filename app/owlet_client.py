@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass, field
 from typing import Any
 
 from pyowletapi.api import OwletAPI
@@ -25,38 +26,67 @@ CREDENTIAL_ERROR_NAMES = frozenset({
     "OwletPasswordError",
     "OwletCredentialsError",
 })
-TRANSIENT_AUTH_MARKERS = (
-    "500", "502", "503", "504", "429",
-    "too_many_attempts", "temporarily", "timeout", "timed out", "connection",
+# An OwletAuthenticationError is a credential rejection only when its text says
+# so. This is an allow-list: pyowletapi also raises OwletAuthenticationError for
+# outages ("Generic ayla ... error, contact dev", "API failure 403, contact dev",
+# "Too many incorrect attempts", HTML error pages), which must stay transient so
+# a blip never marks an account as needing sign-in.
+CREDENTIAL_AUTH_MARKERS = (
+    "invalid login credentials",
+    "refresh token not valid",
+    "no refresh token supplied",
+    "username or password not supplied",
+    "invalid id token",
+    "invalid mini token",
+    "supplied region not valid",
 )
+RATE_LIMIT_AUTH_MARKERS = ("too many incorrect attempts", "too_many_attempts")
+
+
+def _exception_chain(exc: BaseException):
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__ or current.__context__
 
 
 def is_auth_error(exc: BaseException) -> bool:
     """True when exc (or anything in its cause/context chain) is an Owlet sign-in failure."""
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        if type(current).__name__ in AUTH_ERROR_NAMES:
-            return True
-        current = current.__cause__ or current.__context__
-    return False
+    return any(type(e).__name__ in AUTH_ERROR_NAMES for e in _exception_chain(exc))
 
 
 def is_credential_error(exc: BaseException) -> bool:
-    """True only when exc represents a likely credential rejection rather than a transient error."""
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
+    """True only when Owlet rejected the credentials themselves (allow-list)."""
+    for current in _exception_chain(exc):
         name = type(current).__name__
         if name in CREDENTIAL_ERROR_NAMES:
             return True
         if name == "OwletAuthenticationError":
             text = str(current).lower()
-            return not any(marker in text for marker in TRANSIENT_AUTH_MARKERS)
-        current = current.__cause__ or current.__context__
+            if any(marker in text for marker in CREDENTIAL_AUTH_MARKERS):
+                return True
     return False
+
+
+def is_rate_limited(exc: BaseException) -> bool:
+    """True when Owlet's sign-in is rate-limiting this account."""
+    return any(
+        type(e).__name__ in AUTH_ERROR_NAMES
+        and any(marker in str(e).lower() for marker in RATE_LIMIT_AUTH_MARKERS)
+        for e in _exception_chain(exc)
+    )
+
+
+@dataclass
+class PollResult:
+    """One poll across every sock on an account. ``failures`` maps a serial to
+    the error reading it; ``expected`` is every sock discovery found."""
+
+    readings: list[OwletReading] = field(default_factory=list)
+    failures: dict[str, Exception] = field(default_factory=dict)
+    expected: list[str] = field(default_factory=list)
 
 
 class OwletClient:
@@ -159,25 +189,34 @@ class OwletClient:
         merged = {**raw_properties, **properties}
         return normalize_reading(merged, device_serial=sock.serial)
 
-    async def read_once(self) -> OwletReading | list[OwletReading]:
+    @property
+    def serials(self) -> list[str]:
+        return [str(s.serial) for s in self.socks]
+
+    async def read_once(self) -> PollResult:
+        """Read every sock. Raises only when all of them fail, so the
+        whole-account failure path is unchanged; partial failures are reported
+        per serial in the result."""
         if not self.socks:
             await self.connect()
         assert self.socks
+        expected = self.serials
         if len(self.socks) == 1:
-            return await self._read_sock(self.socks[0])
-        readings: list[OwletReading] = []
+            return PollResult([await self._read_sock(self.socks[0])], {}, expected)
+        result = PollResult(expected=expected)
         last_exc: Exception | None = None
         for sock in self.socks:
             try:
-                readings.append(await self._read_sock(sock))
+                result.readings.append(await self._read_sock(sock))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 last_exc = exc
+                result.failures[str(sock.serial)] = exc
                 logger.warning("Failed reading Owlet sock serial=%s", sock.serial, exc_info=True)
-        if not readings and last_exc is not None:
+        if not result.readings and last_exc is not None:
             raise last_exc
-        return readings
+        return result
 
     async def close(self) -> None:
         await self.api.close()

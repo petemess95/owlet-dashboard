@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from app.models import OwletReading, raw_flag_active
+from app.models import OwletReading, raw_flag_active, status_timestamp, vitals_timestamp
 from app.quality import is_offline_reading
 
 ENTER_READINGS = 2     # consecutive distinct readings needed to enter a level
@@ -56,7 +56,11 @@ _MONO_ORIGIN = time.monotonic()
 
 
 def monotonic_now() -> float:
-    """Epoch-anchored monotonic seconds; immune to NTP/DST wall-clock jumps."""
+    """Monotonic seconds, offset to look like epoch seconds at process start.
+
+    Only differences between two values are meaningful: after a wall-clock step
+    (time sync, manual change, VM pause) this drifts from ``time.time()``. Never
+    compare it with an Owlet timestamp; use the wall clock for that."""
     return _WALL_ORIGIN + (time.monotonic() - _MONO_ORIGIN)
 
 
@@ -109,6 +113,15 @@ def _real_worst(devices: list[dict[str, Any]]) -> str:
 
 @dataclass
 class DeviceAlertTracker:
+    """Alert state for one sock.
+
+    Two clock domains are kept apart. ``now`` is monotonic (``monotonic_now()``)
+    and every freshness comparison (stale, signal lost, age) uses it alone.
+    ``wall_now`` is the wall clock, and is the only thing an Owlet source
+    timestamp is ever compared against. A sample's freshness is stored as the
+    monotonic receipt time minus its source age at receipt.
+    """
+
     account_id: int
     device_serial: str
     account_name: str = ""
@@ -116,14 +129,17 @@ class DeviceAlertTracker:
     reason: str | None = None
     spo2: float | None = None
     heart_rate: float | None = None
+    # Owlet wall timestamp of the newest oxygen sample seen (display only).
     recorded_at: datetime | None = None
-    last_new_reading_wall: float | None = None
-    last_observed_wall: float | None = None
+    last_new_reading_mono: float | None = None
+    last_observed_mono: float | None = None
     sock_reporting: bool = True
     charging: bool = False
     warn_threshold: int = 90
     critical_threshold: int = 86
     stale_after: float = STALE_SECONDS
+    # Consecutive per-sock read failures reported by the poller.
+    read_failures: int = 0
     # consecutive-reading streaks
     _amber_in: int = 0
     _red_in: int = 0
@@ -133,6 +149,12 @@ class DeviceAlertTracker:
     _last_rejected_ts: datetime | None = field(default=None, repr=False)
     _warned_missing_timestamp: bool = field(default=False, repr=False)
     _signal_lost_since: float | None = field(default=None, repr=False)
+    # The newest vitals sample (timestamp, or key for untrusted timestamps) at
+    # the moment signal loss began; only a later sample ends the signal loss.
+    _signal_lost_after_ts: datetime | None = field(default=None, repr=False)
+    _signal_lost_after_key: tuple[Any, ...] | None = field(default=None, repr=False)
+    # Status timestamp of the newest charging packet seen.
+    _last_status_utc: datetime | None = field(default=None, repr=False)
     # Soft awake event (separate from the oxygen alert state above).
     _last_observe_new: bool = field(default=False, repr=False)
     _prev_sleep_state: str | None = field(default=None, repr=False)
@@ -142,71 +164,31 @@ class DeviceAlertTracker:
     def _reset_streaks(self) -> None:
         self._amber_in = self._red_in = self._amber_out = self._red_out = 0
 
-    def observe(
-        self,
-        reading: OwletReading,
-        warn: int,
-        critical: int,
-        now: float,
-        *,
-        stale_after: float = STALE_SECONDS,
-    ) -> None:
-        # Capture staleness before updating wall clocks for this poll.
-        prev_rec_utc = _to_utc(self.recorded_at) if self.recorded_at is not None else None
-        was_stale = (
-            self.last_new_reading_wall is not None
-            and (now - self.last_new_reading_wall) > self.stale_after
-        )
-        was_expired = (
-            self.last_new_reading_wall is not None
-            and (now - self.last_new_reading_wall) > (self.stale_after + SIGNAL_LOST_SECONDS)
-        ) or (
-            self._signal_lost_since is not None
-            and (now - self._signal_lost_since) > SIGNAL_LOST_SECONDS
-        )
+    def _start_signal_loss(self, now: float) -> None:
+        if self._signal_lost_since is None:
+            self._signal_lost_since = now
+            self._signal_lost_after_ts = self.recorded_at
+            self._signal_lost_after_key = self._last_sample_key
 
-        # 1. Count distinct samples once, but always process status/alarm flags:
-        # those properties can change without a new vitals timestamp.
-        raw = reading.raw or {}
-        crit_flag = raw_flag_active(raw, *CRIT_FLAGS)
-        low_flag = raw_flag_active(raw, *LOW_FLAGS)
-        vitals_key = ("vitals", reading.oxygen_saturation, reading.heart_rate,
-                      crit_flag, low_flag, reading.charging,
-                      reading.sock_off, reading.sock_disconnected)
-        rec_utc = _to_utc(reading.recorded_at)
-        future_untrusted = (
-            not reading.timestamp_synthesized
-            and rec_utc.timestamp() > now + FUTURE_TIMESTAMP_SLACK_SECONDS
-        )
-        source_stale = (
-            not reading.timestamp_synthesized
-            and not future_untrusted
-            and (now - rec_utc.timestamp()) > stale_after
-        )
-        if source_stale:
-            self._last_observe_new = False
-            self.last_observed_wall = now
-            self.warn_threshold = warn
-            self.critical_threshold = critical
-            self.stale_after = stale_after
-            if prev_rec_utc is None or rec_utc > prev_rec_utc:
-                self.recorded_at = rec_utc
-            if self.last_new_reading_wall is None or rec_utc.timestamp() > self.last_new_reading_wall:
-                self.last_new_reading_wall = rec_utc.timestamp()
-            if reading.charging:
-                self.sock_reporting = False
-                self.charging = True
-                self.level = "none"
-                self.reason = None
-                self._signal_lost_since = None
-                self._reset_streaks()
-            elif self.level == "none":
-                self._red_in = self._amber_in = 0
-            return
+    def _end_signal_loss(self) -> None:
+        self._signal_lost_since = None
+        self._signal_lost_after_ts = None
+        self._signal_lost_after_key = None
 
-        if reading.timestamp_synthesized or future_untrusted:
+    def _escalate_on_flags(self, crit_flag: bool, low_flag: bool) -> None:
+        """Owlet's own alarm flags escalate immediately, even on a repeat packet."""
+        target = "red" if crit_flag else "amber" if low_flag else "none"
+        if _RANK[target] > _RANK[self.level]:
+            self.level, self.reason = target, "owlet_flag"
+
+    def _classify_sample(
+        self, vitals_key: tuple[Any, ...], rec_utc: datetime, untrusted_ts: bool,
+        prev_rec_utc: datetime | None, synthesized: bool,
+    ) -> tuple[tuple[Any, ...], bool]:
+        """(sample_key, duplicate) for one vitals sample."""
+        if untrusted_ts:
             sample_key = vitals_key
-            if reading.timestamp_synthesized and not self._warned_missing_timestamp:
+            if synthesized and not self._warned_missing_timestamp:
                 logger.warning(
                     "Missing Owlet timestamp for account_id=%s device=%s; deduplicating alert samples by vitals and flags",
                     self.account_id, self.device_serial,
@@ -215,77 +197,151 @@ class DeviceAlertTracker:
             duplicate = sample_key == self._last_sample_key
             if not duplicate:
                 self._last_rejected_ts = None
-        else:
-            sample_key = ("timestamp", reading.recorded_at)
-            cur_utc = prev_rec_utc
-            if cur_utc is not None and rec_utc < cur_utc:
-                if self._last_rejected_ts is not None and rec_utc > self._last_rejected_ts:
-                    # Consecutive advancing timestamps below a prior clock jump: re-baseline.
-                    duplicate = False
-                    self._last_rejected_ts = None
-                else:
-                    duplicate = True
-                    self._last_rejected_ts = rec_utc
+            return sample_key, duplicate
+        sample_key = ("timestamp", rec_utc)
+        cur_utc = prev_rec_utc
+        if cur_utc is not None and rec_utc < cur_utc:
+            if self._last_rejected_ts is not None and rec_utc > self._last_rejected_ts:
+                # Consecutive advancing timestamps below a prior clock jump: re-baseline.
+                duplicate = False
+                self._last_rejected_ts = None
             else:
-                duplicate = (sample_key == self._last_sample_key) or (
-                    cur_utc is not None and rec_utc == cur_utc
-                )
-                if not duplicate:
-                    self._last_rejected_ts = None
-        self._last_observe_new = not duplicate
-        self.last_observed_wall = now
+                duplicate = True
+                self._last_rejected_ts = rec_utc
+        else:
+            duplicate = (sample_key == self._last_sample_key) or (
+                cur_utc is not None and rec_utc == cur_utc
+            )
+            if not duplicate:
+                self._last_rejected_ts = None
+        return sample_key, duplicate
+
+    def _accept_sample(
+        self, sample_key: tuple[Any, ...], rec_utc: datetime, future_untrusted: bool,
+        fresh_mono: float,
+    ) -> None:
+        self._last_sample_key = sample_key
+        if not future_untrusted:
+            self.recorded_at = rec_utc
+        self.last_new_reading_mono = fresh_mono
+
+    def observe(
+        self,
+        reading: OwletReading,
+        warn: int,
+        critical: int,
+        now: float,
+        *,
+        stale_after: float = STALE_SECONDS,
+        wall_now: float | None = None,
+    ) -> None:
+        """Feed one polled packet. ``now`` is monotonic; ``wall_now`` is the wall
+        clock used only against Owlet timestamps. Omitting ``wall_now`` asserts
+        the two clocks agree (tests); the poller always passes it."""
+        wall = now if wall_now is None else wall_now
+        # Capture staleness before updating clocks for this poll.
+        prev_rec_utc = _to_utc(self.recorded_at) if self.recorded_at is not None else None
+        was_stale = (
+            self.last_new_reading_mono is not None
+            and (now - self.last_new_reading_mono) > self.stale_after
+        )
+        was_expired = (
+            self.last_new_reading_mono is not None
+            and (now - self.last_new_reading_mono) > (self.stale_after + SIGNAL_LOST_SECONDS)
+        ) or (
+            self._signal_lost_since is not None
+            and (now - self._signal_lost_since) > SIGNAL_LOST_SECONDS
+        )
         self.warn_threshold = warn
         self.critical_threshold = critical
         self.stale_after = stale_after
-        self.heart_rate = reading.heart_rate if reading.heart_rate and reading.heart_rate > 0 else None
 
-        # 2. Charging clears an alert silently; unexpected offline/disconnect during an
-        # active alert enters signal_lost and preserves the alert level.
+        # 1. Count distinct samples once, but always process status/alarm flags:
+        # those properties can change without a new vitals timestamp. Freshness
+        # is judged on the oxygen sample's own timestamp, never on a newer
+        # MOVEMENT or SLEEP_STATE update.
+        raw = reading.raw or {}
+        crit_flag = raw_flag_active(raw, *CRIT_FLAGS)
+        low_flag = raw_flag_active(raw, *LOW_FLAGS)
+        vitals_key = ("vitals", reading.oxygen_saturation, reading.heart_rate,
+                      crit_flag, low_flag, reading.charging,
+                      reading.sock_off, reading.sock_disconnected)
+        vit_dt, vit_synth = vitals_timestamp(reading)
+        rec_utc = _to_utc(vit_dt)
+        rec_ts = rec_utc.timestamp()
+        future_untrusted = not vit_synth and rec_ts > wall + FUTURE_TIMESTAMP_SLACK_SECONDS
+        untrusted_ts = vit_synth or future_untrusted
+        source_stale = not untrusted_ts and (wall - rec_ts) > stale_after
+        # Monotonic time at which this sample was taken (receipt minus source age).
+        fresh_mono = now if untrusted_ts else now - max(0.0, wall - rec_ts)
+
+        # 2. Charging clears an alert silently, but only on fresh status evidence.
         if reading.charging:
-            if not duplicate:
-                self._last_sample_key = sample_key
-                if not future_untrusted:
-                    self.recorded_at = reading.recorded_at
-                self.last_new_reading_wall = (
-                    now if (reading.timestamp_synthesized or future_untrusted) else min(now, rec_utc.timestamp())
-                )
-            self.sock_reporting = False
-            self.charging = True
-            self.level = "none"
-            self.reason = None
-            self._signal_lost_since = None
-            self._reset_streaks()
+            self._observe_charging(
+                reading, now, wall, stale_after, vitals_key, rec_utc, untrusted_ts,
+                future_untrusted, vit_synth, source_stale, fresh_mono, prev_rec_utc,
+            )
             return
 
+        if source_stale:
+            # An old packet is not an observation: it changes no level, charging
+            # or reporting state, and does not refresh last_observed_mono, so a
+            # cached payload goes stale. It may still date the display.
+            self._last_observe_new = False
+            if prev_rec_utc is None or rec_utc > prev_rec_utc:
+                self.recorded_at = rec_utc
+            if self.last_new_reading_mono is None or fresh_mono > self.last_new_reading_mono:
+                self.last_new_reading_mono = fresh_mono
+            if self.level in ("amber", "red"):
+                self._start_signal_loss(now)
+            else:
+                self._red_in = self._amber_in = 0
+            return
+
+        sample_key, duplicate = self._classify_sample(
+            vitals_key, rec_utc, untrusted_ts, prev_rec_utc, vit_synth
+        )
+        self._last_observe_new = not duplicate
+        self.last_observed_mono = now
+        self.heart_rate = reading.heart_rate if reading.heart_rate and reading.heart_rate > 0 else None
+
+        # 3. Unexpected offline/disconnect during an active alert enters
+        # signal_lost and preserves the alert level.
         if is_offline_reading(reading) or reading.oxygen_saturation is None:
             self.sock_reporting = False
             self.charging = False
             if self.level in ("amber", "red"):
-                if self._signal_lost_since is None:
-                    self._signal_lost_since = now
+                self._start_signal_loss(now)
                 return
-            self._signal_lost_since = None
+            self._end_signal_loss()
             self._reset_streaks()
             return
 
+        # 4. Signal loss ends only on a distinct vitals sample newer than the
+        # newest one seen when it began. A replayed pre-disconnect sample keeps
+        # the signal lost; Owlet's own alarm flags still escalate.
+        if self._signal_lost_since is not None:
+            if untrusted_ts:
+                beyond = sample_key != self._signal_lost_after_key
+            else:
+                beyond = self._signal_lost_after_ts is None or rec_utc > _to_utc(self._signal_lost_after_ts)
+            if duplicate or not (beyond or was_expired):
+                self._last_observe_new = False
+                self._escalate_on_flags(crit_flag, low_flag)
+                return
+
         if not duplicate:
-            self._last_sample_key = sample_key
-            if not future_untrusted:
-                self.recorded_at = reading.recorded_at
-            self.last_new_reading_wall = (
-                now if (reading.timestamp_synthesized or future_untrusted) else min(now, rec_utc.timestamp())
-            )
+            self._accept_sample(sample_key, rec_utc, future_untrusted, fresh_mono)
         self.sock_reporting = True
         self.charging = False
-        self._signal_lost_since = None
+        self._end_signal_loss()
 
         spo2 = float(reading.oxygen_saturation)
         self.spo2 = spo2
 
         gap_stale = was_stale or (
             prev_rec_utc is not None
-            and not reading.timestamp_synthesized
-            and not future_untrusted
+            and not untrusted_ts
             and (rec_utc - prev_rec_utc).total_seconds() > stale_after
         )
         if not duplicate:
@@ -305,7 +361,7 @@ class DeviceAlertTracker:
                     self.reason = "owlet_flag" if low_flag else "below_threshold"
                     self._red_in = self._red_out = 0
 
-        # 3. Streaks only advance on distinct readings. Red also counts as amber.
+        # 5. Streaks only advance on distinct readings. Red also counts as amber.
         if not duplicate:
             # Flags qualify immediately and must not count as threshold evidence.
             red_tier = spo2 < critical
@@ -315,7 +371,7 @@ class DeviceAlertTracker:
             self._red_out = self._red_out + 1 if (spo2 >= critical + HYSTERESIS and not crit_flag) else 0
             self._amber_out = self._amber_out + 1 if (spo2 >= warn + HYSTERESIS and not low_flag and not crit_flag) else 0
 
-        # 4. Choose the highest qualifying target; a low flag must never delay red.
+        # 6. Choose the highest qualifying target; a low flag must never delay red.
         # Duplicate samples may escalate through flags, never through thresholds.
         red_threshold = not duplicate and spo2 < critical and self._red_in >= ENTER_READINGS
         amber_threshold = not duplicate and spo2 < warn and self._amber_in >= ENTER_READINGS
@@ -334,7 +390,7 @@ class DeviceAlertTracker:
         if duplicate:
             return
 
-        # 5. De-escalate. A reading exactly at the threshold holds the level.
+        # 7. De-escalate. A reading exactly at the threshold holds the level.
         if self.level == "red" and self._red_out >= EXIT_READINGS:
             if self._amber_out >= EXIT_READINGS:
                 self.level, self.reason = "none", None
@@ -358,6 +414,62 @@ class DeviceAlertTracker:
                 self.reason = "below_threshold"
             else:
                 self.reason = "recovering"
+
+    def _observe_charging(
+        self, reading: OwletReading, now: float, wall: float, stale_after: float,
+        vitals_key: tuple[Any, ...], rec_utc: datetime, untrusted_ts: bool,
+        future_untrusted: bool, vit_synth: bool, source_stale: bool, fresh_mono: float,
+        prev_rec_utc: datetime | None,
+    ) -> None:
+        """A docked sock clears an alert only on fresh, in-order status evidence:
+        a trusted status timestamp that is not stale, newer than any status seen
+        before, and not older than the newest oxygen sample. Anything else is
+        held like an offline reading (level kept, signal lost)."""
+        self._last_observe_new = False
+        st_dt, st_synth = status_timestamp(reading)
+        st_utc = _to_utc(st_dt)
+        st_ts = st_utc.timestamp()
+        st_trusted = not st_synth and st_ts <= wall + FUTURE_TIMESTAMP_SLACK_SECONDS
+        st_stale = st_trusted and (wall - st_ts) > stale_after
+        st_new = st_trusted and (self._last_status_utc is None or st_utc > self._last_status_utc)
+        in_order = prev_rec_utc is None or st_utc >= prev_rec_utc
+        fresh = st_trusted and not st_stale and st_new and in_order
+
+        if st_stale:
+            # Stale charging packet: not an observation (see the stale branch).
+            if self.level in ("amber", "red"):
+                self._start_signal_loss(now)
+            return
+
+        # Charging ends any asleep -> awake pairing (see awake_transition).
+        self._last_observe_new = True
+        if st_trusted:
+            self._last_status_utc = st_utc if st_new else self._last_status_utc
+            # Evidence time, not receipt: a repeated cached payload must not keep
+            # a docked sock looking current.
+            evidence = now - max(0.0, wall - st_ts)
+        else:
+            evidence = now
+        if self.last_observed_mono is None or evidence > self.last_observed_mono:
+            self.last_observed_mono = evidence
+        self.heart_rate = reading.heart_rate if reading.heart_rate and reading.heart_rate > 0 else None
+        self.sock_reporting = False
+        self.charging = True
+
+        if self.level in ("amber", "red") and not fresh:
+            self._start_signal_loss(now)
+            return
+
+        if not source_stale:
+            sample_key, duplicate = self._classify_sample(
+                vitals_key, rec_utc, untrusted_ts, prev_rec_utc, vit_synth
+            )
+            if not duplicate:
+                self._accept_sample(sample_key, rec_utc, future_untrusted, fresh_mono)
+        self.level = "none"
+        self.reason = None
+        self._end_signal_loss()
+        self._reset_streaks()
 
     def awake_transition(self, reading: OwletReading) -> bool:
         """Update the remembered sleep state for the sample just observed and
@@ -384,17 +496,17 @@ class DeviceAlertTracker:
 
     def is_stale(self, now: float) -> bool:
         if not self.sock_reporting:
-            return self.last_observed_wall is None or now - self.last_observed_wall > self.stale_after
-        return self.last_new_reading_wall is None or now - self.last_new_reading_wall > self.stale_after
+            return self.last_observed_mono is None or now - self.last_observed_mono > self.stale_after
+        return self.last_new_reading_mono is None or now - self.last_new_reading_mono > self.stale_after
 
     def is_signal_lost(self, now: float) -> bool:
         if self.level not in ("amber", "red"):
             return False
         if self._signal_lost_since is not None:
             return 0 <= (now - self._signal_lost_since) <= SIGNAL_LOST_SECONDS
-        if self.last_new_reading_wall is None:
+        if self.last_new_reading_mono is None:
             return False
-        silent = now - self.last_new_reading_wall
+        silent = now - self.last_new_reading_mono
         return self.stale_after < silent <= self.stale_after + SIGNAL_LOST_SECONDS
 
     def _disconnect_expired(self, now: float) -> bool:
@@ -404,10 +516,10 @@ class DeviceAlertTracker:
         stale = self.is_stale(now)
         signal_lost = self.is_signal_lost(now)
         expired = self._disconnect_expired(now)
-        ref_wall = self.last_new_reading_wall
-        if ref_wall is None and not self.sock_reporting:
-            ref_wall = self.last_observed_wall
-        age = None if ref_wall is None else max(0, int(now - ref_wall))
+        ref = self.last_new_reading_mono
+        if ref is None and not self.sock_reporting:
+            ref = self.last_observed_mono
+        age = None if ref is None else max(0, int(now - ref))
         return {
             "account_id": self.account_id,
             "account_name": self.account_name,
@@ -424,6 +536,7 @@ class DeviceAlertTracker:
             "charging": self.charging,
             "warn_threshold": self.warn_threshold,
             "critical_threshold": self.critical_threshold,
+            "read_failures": self.read_failures,
         }
 
 
@@ -504,13 +617,14 @@ class AlertMonitor:
         *,
         stale_after: float = STALE_SECONDS,
         awake_chime: bool = False,
+        wall_now: float | None = None,
     ) -> None:
         key = (int(account_id), str(reading.device_serial))
         tracker = self.trackers.get(key)
         if tracker is None:
             tracker = self.trackers[key] = DeviceAlertTracker(int(account_id), str(reading.device_serial))
         tracker.account_name = account_name
-        tracker.observe(reading, warn, critical, now, stale_after=stale_after)
+        tracker.observe(reading, warn, critical, now, stale_after=stale_after, wall_now=wall_now)
         # The oxygen alert state for this sample is final; the awake chime runs
         # afterwards and its failure can never undo or skip it.
         try:
@@ -526,6 +640,24 @@ class AlertMonitor:
         self._awake_counter += 1
         tracker.awake_event_id = self._awake_counter
         tracker.awake_event_at = now
+
+    def expect_devices(self, account_id: int, account_name: str, serials: list[str]) -> None:
+        """Register every sock discovered on an account. A sock that has never
+        produced a reading gets a placeholder tracker, which reports stale with
+        no age, so one healthy sock can't hide a second that never reported."""
+        for serial in serials:
+            key = (int(account_id), str(serial))
+            if key not in self.trackers:
+                self.trackers[key] = DeviceAlertTracker(int(account_id), str(serial), account_name=account_name)
+
+    def forget_device(self, account_id: int, serial: str) -> None:
+        """Drop one sock that discovery no longer finds on the account."""
+        self.trackers.pop((int(account_id), str(serial)), None)
+
+    def set_read_failures(self, account_id: int, serial: str, failures: int) -> None:
+        tracker = self.trackers.get((int(account_id), str(serial)))
+        if tracker is not None:
+            tracker.read_failures = max(0, int(failures))
 
     def forget_account(self, account_id: int) -> None:
         """Drop an account's devices once its collector stops, so an alert that
@@ -696,6 +828,9 @@ class AlertMonitor:
             if expired or escalated or real_broke_test or device_broke or level == "none":
                 user.clear_snooze()
         snoozed = user.snoozed_until is not None
+        # generated_at / snoozed_until / acknowledged_until are monotonic-derived
+        # (epoch-like, see monotonic_now) and can drift after a wall-clock step.
+        # Clients must time silences with the *_seconds_left fields.
         return {
             "generated_at": _iso(now),
             "collecting": bool(collecting),
