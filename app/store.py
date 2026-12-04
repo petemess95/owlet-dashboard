@@ -9,6 +9,7 @@ from typing import Any
 
 import aiosqlite
 
+from app.analytics import duration_cap
 from app.models import OwletReading, raw_alert_mask_has, raw_flag_active
 from app.notifications import NotificationEvent, extract_notifications
 from app.oxygen_challenges import challenge_analysis, parse_time, reading_in_any_period
@@ -289,6 +290,7 @@ class ReadingStore:
         await self._ensure_care_event_columns(db)
         await self._ensure_notifications_account_schema(db, default_account_id)
         await self._ensure_challenges_account_schema(db, default_account_id)
+        await self._ensure_challenge_times_utc(db)
         await db.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_readings_account_device_time_unique "
             "ON readings(account_id, device_serial, recorded_at)"
@@ -471,6 +473,31 @@ class ReadingStore:
             return
         await db.execute("ALTER TABLE oxygen_challenges ADD COLUMN account_id INTEGER")
         await db.execute("UPDATE oxygen_challenges SET account_id = ? WHERE account_id IS NULL", (default_account_id,))
+
+    async def _ensure_challenge_times_utc(self, db: aiosqlite.Connection) -> None:
+        """Rewrite challenge times stored with another offset (or none) to UTC.
+
+        Times are compared as strings against UTC reading times, so an offset
+        value selects the wrong readings and a naive one used to raise.
+        Idempotent: only rows failing the '+00:00' check are touched."""
+        cursor = await db.execute(
+            """
+            SELECT id, start_time, end_time FROM oxygen_challenges
+            WHERE start_time NOT LIKE '%+00:00'
+               OR (end_time IS NOT NULL AND end_time NOT LIKE '%+00:00')
+            """
+        )
+        for challenge_id, start, end in await cursor.fetchall():
+            try:
+                new_start = _utc_iso(start)
+                new_end = _utc_iso(end) if end else end
+            except (TypeError, ValueError):
+                logger.warning("Leaving unparseable oxygen challenge time id=%s", challenge_id)
+                continue
+            await db.execute(
+                "UPDATE oxygen_challenges SET start_time = ?, end_time = ? WHERE id = ?",
+                (new_start, new_end, challenge_id),
+            )
 
     async def list_accounts(self, user_id: int | None = None) -> list[dict[str, Any]]:
         await self.init()
@@ -1003,15 +1030,7 @@ class ReadingStore:
             rows = await cursor.fetchall()
         result: list[tuple[str, float]] = []
         for r in reversed(rows):
-            if (
-                _sqlite_bool(r[2])
-                or _sqlite_bool(r[3])
-                or _sqlite_bool(r[4])
-                or _sqlite_bool(r[5])
-                or _mask_has(_sqlite_float(r[6]), 16)
-                or _mask_has(_sqlite_float(r[6]), 64)
-                or _sqlite_bool(r[7])
-            ):
+            if _flag_columns_offline(r[2:8]):
                 continue
             result.append((str(r[0]), float(r[1])))
         return result
@@ -1044,24 +1063,37 @@ class ReadingStore:
         device_serial: str,
         since: datetime,
         limit: int = 20000,
-    ) -> list[tuple[str, str | None, bool, float | None, float | None]]:
-        """(recorded_at, sleep_state, charging, heart_rate, spo2) for one device
-        since `since`, NEWEST first. Read-only; never touches raw_json."""
+    ) -> list[tuple[str, str | None, bool, float | None, float | None, bool]]:
+        """(recorded_at, sleep_state, charging, heart_rate, spo2, offline) for
+        one device since `since`, NEWEST first. Read-only. ``offline`` is the
+        sock-off/disconnected/frozen flags get_spo2_series filters on: those
+        rows can carry the last non-zero vitals, so the values alone can't
+        show that the sock stopped measuring."""
         await self.init()
+        since_utc = _utc_iso(since)
         async with self._connect() as db:
             cursor = await db.execute(
                 """
-                SELECT recorded_at, sleep_state, charging, heart_rate, oxygen_saturation
+                SELECT recorded_at, sleep_state, charging, heart_rate, oxygen_saturation,
+                       json_extract(raw_json, '$.sock_disconnected'),
+                       json_extract(raw_json, '$.SOCK_DISCON_ALRT.value'),
+                       json_extract(raw_json, '$.sock_off'),
+                       json_extract(raw_json, '$.SOCK_OFF.value'),
+                       json_extract(raw_json, '$.alerts_mask'),
+                       json_extract(raw_json, '$.vitals_frozen')
                 FROM readings
                 WHERE account_id = ? AND device_serial = ? AND recorded_at >= ?
                 ORDER BY recorded_at DESC
                 LIMIT ?
                 """,
-                (int(account_id), device_serial, since.isoformat(), int(limit)),
+                (int(account_id), device_serial, since_utc, int(limit)),
             )
             rows = await cursor.fetchall()
         return [
-            (str(r[0]), None if r[1] is None else str(r[1]), bool(r[2]), r[3], r[4])
+            (
+                str(r[0]), None if r[1] is None else str(r[1]), bool(r[2]), r[3], r[4],
+                _flag_columns_offline(r[5:11]),
+            )
             for r in rows
         ]
 
@@ -1079,7 +1111,7 @@ class ReadingStore:
         if account_ids is not None and not account_ids:
             return []
         where_parts = ["recorded_at >= ?", "recorded_at < ?"]
-        params: list[Any] = [start.isoformat(), end.isoformat()]
+        params: list[Any] = [_utc_iso(start), _utc_iso(end)]
         if account_ids is not None:
             placeholders = ",".join("?" for _ in account_ids)
             where_parts.append(f"account_id IN ({placeholders})")
@@ -1271,8 +1303,8 @@ class ReadingStore:
         await self.init()
         if not account_id:
             raise ValueError("account_id is required")
-        start = parse_time(start_time).isoformat()
-        end = parse_time(end_time).isoformat() if end_time else None
+        start = _utc_iso(start_time)
+        end = _utc_iso(end_time) if end_time else None
         async with self._connect() as db:
             cursor = await db.execute(
                 """
@@ -1299,8 +1331,8 @@ class ReadingStore:
         current = await self._get_oxygen_challenge_row(challenge_id)
         if not current:
             raise KeyError(challenge_id)
-        start = parse_time(start_time).isoformat() if start_time else current[2]
-        end = None if clear_end_time else (parse_time(end_time).isoformat() if end_time else current[3])
+        start = _utc_iso(start_time) if start_time else current[2]
+        end = None if clear_end_time else (_utc_iso(end_time) if end_time else current[3])
         async with self._connect() as db:
             await db.execute(
                 """
@@ -1352,7 +1384,7 @@ class ReadingStore:
         oxygen_saturation: float | None = None,
     ) -> None:
         await self.init()
-        moment = recorded_at.isoformat() if hasattr(recorded_at, "isoformat") else str(recorded_at)
+        moment = _utc_iso(recorded_at) if isinstance(recorded_at, datetime) else str(recorded_at)
         async with self._connect() as db:
             await db.execute(
                 """
@@ -1487,7 +1519,13 @@ class ReadingStore:
             account_ids=account_ids,
         )
         latest = readings[-1].recorded_at if readings else None
-        items = [challenge_analysis(self._row_to_challenge(row), readings, latest) for row in rows]
+        caps = await self._duration_caps({int(row[1]) for row in rows})
+        items = [
+            challenge_analysis(
+                self._row_to_challenge(row), readings, latest, max_gap_seconds=caps[int(row[1])]
+            )
+            for row in rows
+        ]
         return {"items": items, "total": total, "limit": limit, "offset": offset}
 
     async def get_oxygen_challenge(
@@ -1505,7 +1543,11 @@ class ReadingStore:
         challenge_account_id = int(row[1])
         readings = await self.get_readings(hours=None, limit=100_000, account_id=challenge_account_id)
         latest = readings[-1].recorded_at if readings else None
-        payload = challenge_analysis(self._row_to_challenge(row), readings, latest)
+        caps = await self._duration_caps({challenge_account_id})
+        payload = challenge_analysis(
+            self._row_to_challenge(row), readings, latest,
+            max_gap_seconds=caps[challenge_account_id],
+        )
         start = parse_time(payload["start_time"])
         end = parse_time(payload["effective_end_time"])
         duration = end - start
@@ -1546,7 +1588,7 @@ class ReadingStore:
         if account_ids is not None and not account_ids:
             return []
         latest = await self._latest_timestamp(account_id=account_id, account_ids=account_ids)
-        fallback_end = parse_time(latest) if latest else datetime.now()
+        fallback_end = parse_time(latest) if latest else datetime.now(UTC)
         where = ""
         params: list[Any] = []
         if account_id is not None:
@@ -1862,7 +1904,7 @@ class ReadingStore:
             ORDER BY recorded_at DESC
             LIMIT 1
             """,
-            (account_id, reading.device_serial, reading.recorded_at.isoformat()),
+            (account_id, reading.device_serial, _utc_iso(reading.recorded_at)),
         )
         row = await cursor.fetchone()
         return self._row_to_reading(row) if row else None
@@ -1987,6 +2029,21 @@ class ReadingStore:
             details=json.loads(row[10]) if row[10] else {},
         )
 
+    async def _duration_caps(self, account_ids: set[int]) -> dict[int, int]:
+        """Per-account duration cap from each account's poll interval; an
+        account with no stored interval gets the 5 s-default fallback."""
+        intervals: dict[int, int | None] = {}
+        if account_ids:
+            marks = ",".join("?" for _ in account_ids)
+            async with self._connect() as db:
+                cursor = await db.execute(
+                    f"SELECT id, poll_interval_seconds FROM accounts WHERE id IN ({marks})",
+                    list(account_ids),
+                )
+                for row in await cursor.fetchall():
+                    intervals[int(row[0])] = None if row[1] is None else int(row[1])
+        return {aid: duration_cap(intervals.get(aid)) for aid in account_ids}
+
     def _row_to_challenge(self, row: tuple[Any, ...]) -> dict[str, Any]:
         return {
             "id": row[0],
@@ -2022,6 +2079,29 @@ def _sqlite_json_object(value: Any) -> dict[str, Any]:
     except (TypeError, ValueError, json.JSONDecodeError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _utc_iso(value: datetime | str) -> str:
+    """ISO text in UTC for anything stored or compared against recorded_at.
+    Stored times compare as strings, so every boundary value must be UTC."""
+    return parse_time(value).isoformat()
+
+
+def _flag_columns_offline(cols: tuple[Any, ...]) -> bool:
+    """True when the six json_extract flag columns (sock_disconnected,
+    SOCK_DISCON_ALRT, sock_off, SOCK_OFF, alerts_mask, vitals_frozen) mark the
+    row as not measuring."""
+    disc, disc_alrt, off, off_v2, mask, frozen = cols
+    mask_value = _sqlite_float(mask)
+    return (
+        _sqlite_bool(disc)
+        or _sqlite_bool(disc_alrt)
+        or _sqlite_bool(off)
+        or _sqlite_bool(off_v2)
+        or _mask_has(mask_value, 16)
+        or _mask_has(mask_value, 64)
+        or _sqlite_bool(frozen)
+    )
 
 
 def _sqlite_bool(value: Any) -> bool:

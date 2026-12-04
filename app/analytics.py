@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -17,7 +18,10 @@ SLEEP_STATE_LABELS = {
 }
 SLEEP_STATES = {"8", "15"}
 AWAKE_STATE = "1"
-MAX_DURATION_GAP_SECONDS = 5 * 60
+# Fallback cap on how long one reading may stand in for, used only when the
+# account's poll interval is unknown. Matches duration_cap() at the 5 s default.
+MAX_DURATION_GAP_SECONDS = 90
+MIN_DURATION_CAP_SECONDS = 90
 LOW_OXYGEN_SAMPLE_THRESHOLD = 92
 BREATHING_TREND_THRESHOLD = 0.5
 MOVEMENT_AWAKE_THRESHOLD = 10
@@ -52,6 +56,60 @@ def resolve_o2_thresholds(preferences: dict[str, Any] | None) -> tuple[int, int]
     return warn, critical
 
 
+def duration_cap(poll_seconds: float | int | None) -> int:
+    """Longest interval one reading may be credited for at a poll cadence.
+
+    Three missed polls plus slack, never under MIN_DURATION_CAP_SECONDS: 90 s at
+    the 5 s default (rows are deduplicated on Owlet's own timestamp, so their
+    spacing follows the sock's update rate, not the poll), 915 s at 300 s.
+    """
+    if poll_seconds is None or poll_seconds <= 0:
+        return MAX_DURATION_GAP_SECONDS
+    return max(int(3 * poll_seconds + 15), MIN_DURATION_CAP_SECONDS)
+
+
+def iter_device_intervals(
+    readings: Iterable[OwletReading],
+    max_gap_seconds: int = MAX_DURATION_GAP_SECONDS,
+) -> Iterator[tuple[OwletReading, int, int]]:
+    """Yield (reading, credited_seconds, unmeasured_seconds) per reading.
+
+    The interval runs to the next reading from the **same device**, so two
+    socks polled side by side never borrow each other's time. An interval
+    longer than max_gap_seconds credits max_gap_seconds to the reading's state
+    and reports the remainder as unmeasured (a gap), rather than crediting all
+    of it (too generous) or none of it (too strict). A device's last reading,
+    and non-positive intervals, yield (reading, 0, 0).
+    """
+    ordered = sorted(readings, key=lambda r: (str(r.device_serial), _to_utc(r.recorded_at)))
+    for index, reading in enumerate(ordered):
+        nxt = ordered[index + 1] if index + 1 < len(ordered) else None
+        if nxt is None or str(nxt.device_serial) != str(reading.device_serial):
+            yield reading, 0, 0
+            continue
+        seconds = int((_to_utc(nxt.recorded_at) - _to_utc(reading.recorded_at)).total_seconds())
+        if seconds <= 0:
+            yield reading, 0, 0
+        elif seconds > max_gap_seconds:
+            yield reading, max_gap_seconds, seconds - max_gap_seconds
+        else:
+            yield reading, seconds, 0
+
+
+def _split_by_bucket(
+    start: datetime, seconds: int, bucket: Bucket
+) -> Iterator[tuple[datetime, int]]:
+    cur = start
+    end = start + timedelta(seconds=seconds)
+    while cur < end:
+        b_start = _bucket_start(cur, bucket)
+        seg_end = min(end, _bucket_end(b_start, bucket))
+        seg_seconds = int((seg_end - cur).total_seconds())
+        if seg_seconds > 0:
+            yield b_start, seg_seconds
+        cur = seg_end
+
+
 def sleep_state_label(value: str | int | float | None) -> str:
     if value is None:
         return "unknown"
@@ -69,29 +127,27 @@ def build_rollups(
 ) -> list[dict[str, Any]]:
     sample_groups: dict[datetime, list[OwletReading]] = defaultdict(list)
     duration_groups: dict[datetime, list[tuple[OwletReading, int]]] = defaultdict(list)
-    for index, reading in enumerate(readings):
+    gap_seconds: dict[datetime, int] = defaultdict(int)
+    for reading, credited, unmeasured in iter_device_intervals(readings, max_gap_seconds):
         start_utc = _to_utc(reading.recorded_at)
         sample_groups[_bucket_start(start_utc, bucket)].append(reading)
-        duration = _duration_to_next(readings, index, max_gap_seconds=max_gap_seconds)
-        if duration > 0:
-            cur = start_utc
-            end = start_utc + timedelta(seconds=duration)
-            while cur < end:
-                b_start = _bucket_start(cur, bucket)
-                b_end = _bucket_end(b_start, bucket)
-                seg_end = min(end, b_end)
-                seg_seconds = int((seg_end - cur).total_seconds())
-                if seg_seconds > 0:
-                    duration_groups[b_start].append((reading, seg_seconds))
-                cur = seg_end
+        for b_start, seg_seconds in _split_by_bucket(start_utc, credited, bucket):
+            duration_groups[b_start].append((reading, seg_seconds))
+        if unmeasured > 0:
+            gap_start = start_utc + timedelta(seconds=credited)
+            for b_start, seg_seconds in _split_by_bucket(gap_start, unmeasured, bucket):
+                gap_seconds[b_start] += seg_seconds
 
     rollups = []
+    # A bucket that lies wholly inside a gap stays absent, as before; gap time
+    # is only reported in buckets that also hold readings or credited time.
     for bucket_start in sorted(set(sample_groups) | set(duration_groups)):
         rows = sample_groups.get(bucket_start, [])
         valid_rows = [row for row in rows if not is_offline_reading(row)]
         pairs = duration_groups.get(bucket_start, [])
         valid_pairs = [(reading, duration) for reading, duration in pairs if not is_offline_reading(reading)]
         durations = [pair[1] for pair in pairs]
+        unmeasured_seconds = gap_seconds.get(bucket_start, 0)
         sleep_seconds = sum(
             duration
             for reading, duration in valid_pairs
@@ -108,7 +164,10 @@ def build_rollups(
         deep_seconds = sum(
             duration for reading, duration in valid_pairs if _normalized_sleep_state(reading) == "15"
         )
-        offline_seconds = sum(duration for reading, duration in pairs if is_offline_reading(reading))
+        # Unmeasured gap time counts as offline: no vitals were measured then.
+        offline_seconds = unmeasured_seconds + sum(
+            duration for reading, duration in pairs if is_offline_reading(reading)
+        )
         movement_values = [row.movement for row in valid_rows]
         skin_temperature_values: list[float | int | None] = [
             row.skin_temperature
@@ -162,6 +221,10 @@ def build_rollups(
                 "deep_sleep_seconds": deep_seconds,
                 "awake_seconds": awake_seconds,
                 "duration_seconds": sum(duration for _, duration in valid_pairs),
+                # Seconds actually covered by on-body readings (capped, not
+                # offline). Night coverage sums this, not bucket counts.
+                "measured_seconds": sum(duration for _, duration in valid_pairs),
+                "unmeasured_seconds": unmeasured_seconds,
                 "total_duration_seconds": sum(durations),
             }
         )
@@ -242,10 +305,9 @@ def _sleep_summary(
     awake_seconds = 0
     inactive_seconds = 0
 
-    for index, reading in enumerate(readings):
+    for reading, duration, _ in iter_device_intervals(readings, max_gap_seconds):
         if is_offline_reading(reading):
             continue
-        duration = _duration_to_next(readings, index, max_gap_seconds=max_gap_seconds)
         state = _normalized_sleep_state(reading)
         if state == "8":
             light_sleep_seconds += duration
@@ -302,21 +364,6 @@ def _empty_sleep() -> dict[str, Any]:
 
 def _to_utc(dt: datetime) -> datetime:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
-
-
-def _duration_to_next(
-    readings: list[OwletReading],
-    index: int,
-    *,
-    max_gap_seconds: int = MAX_DURATION_GAP_SECONDS,
-) -> int:
-    if index >= len(readings) - 1:
-        return 0
-    delta = _to_utc(readings[index + 1].recorded_at) - _to_utc(readings[index].recorded_at)
-    seconds = int(delta.total_seconds())
-    if seconds <= 0 or seconds > max_gap_seconds:
-        return 0
-    return seconds
 
 
 def _bucket_start(dt: datetime, bucket: Bucket) -> datetime:

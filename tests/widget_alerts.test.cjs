@@ -803,6 +803,22 @@ test('expanded trace draws the series and the live reading from the same device'
   assert.match(spark, /class="end"/);
 });
 
+test('expanded trace at a 300 s poll keeps 300 s spacing as one segment', async () => {
+  const p = page('app/widget_page.py', {
+    initial: { ...normal({ recorded_at: new Date(1800000000000).toISOString(), spo2: 95 }),
+               poll_interval_seconds: 300 },
+    viewport: [300, 200],
+    series: { ...SERIES, points: [
+      { t: new Date(1800000000000 - 600000).toISOString(), spo2: 97 },
+      { t: new Date(1800000000000 - 300000).toISOString(), spo2: 96 },
+    ] },
+  });
+  await flush();
+  await flush();
+  const spark = p.element('spark').innerHTML;
+  assert.equal((spark.match(/<polyline/g) || []).length, 1, spark);
+});
+
 test('expanded trace with no points shows the empty text on its own backing, still with thresholds', async () => {
   const p = page('app/widget_page.py', {
     initial: state({ level: 'none', active_level: 'none', collecting: false, devices: [] }),
