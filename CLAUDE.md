@@ -50,7 +50,8 @@ Python sidecar entry: `desktop/server_entry.py`; build: `desktop/build-sidecar.p
 
 `tests/test_api.py` (routes; biggest) · `test_alerts.py` · `test_store.py` · `test_analytics.py` ·
 `test_auth*.py` · `test_tenancy.py` · `test_settings_page.py` · `test_widget_js.py` runs
-`tests/widget_alerts.test.cjs` (node; extracts the `<script>` from `widget_page.py`/overlay).
+`tests/widget_alerts.test.cjs` (node; extracts the `<script>` from `widget_page.py`/overlay)
+and `tests/night_narrative.test.cjs` (node; loads `night.js` for `nightStats`/`narrative`).
 Rust tests: `cargo test` in `desktop/src-tauri`.
 
 ## Commands
@@ -60,7 +61,7 @@ Rust tests: `cargo test` in `desktop/src-tauri`.
 .venv/Scripts/python -m pytest -q tests/test_alerts.py   # target one file first
 .venv/Scripts/python -m pytest -q                        # full (315 tests)
 .venv/Scripts/python -m ruff check app tests
-node --test tests/widget_alerts.test.cjs
+node --test tests/widget_alerts.test.cjs tests/night_narrative.test.cjs
 .venv/Scripts/python -m uvicorn app.main:app --host 127.0.0.1 --port 8888
 ```
 

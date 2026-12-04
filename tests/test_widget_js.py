@@ -25,6 +25,15 @@ def test_widget_and_overlay_javascript():
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_night_narrative_javascript():
+    test_file = Path(__file__).with_name("night_narrative.test.cjs")
+    result = subprocess.run(
+        [NODE, "--test", str(test_file)], capture_output=True, text=True, timeout=120
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def _tokens(block: str) -> dict[str, str]:
     return {
         name: " ".join(value.split())

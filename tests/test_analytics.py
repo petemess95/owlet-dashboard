@@ -1,4 +1,4 @@
-from app.analytics import build_insights, build_rollups, sleep_state_label
+from app.analytics import build_insights, build_rollups, duration_cap, sleep_state_label
 from app.models import normalize_reading
 
 
@@ -15,6 +15,11 @@ def _reading(timestamp: str, *, hr=120, spo2=96, movement=0, sleep_state=1, skin
         },
         device_serial="AC123",
     )
+
+
+# Most fixtures here are spaced minutes apart, which only reads as continuous
+# at the 5-minute poll setting; the default 5 s cadence caps intervals at 90 s.
+SLOW = duration_cap(300)
 
 
 def test_sleep_state_labels_match_known_owlet_codes():
@@ -34,7 +39,7 @@ def test_build_rollups_computes_hourly_averages_and_duration_estimates():
         _reading("2026-07-03T11:05:00Z", hr=130, spo2=98, sleep_state=1, skin_temp=36),
     ]
 
-    rollups = build_rollups(readings, bucket="hour")
+    rollups = build_rollups(readings, bucket="hour", max_gap_seconds=SLOW)
 
     assert [row["bucket_label"] for row in rollups] == ["Jul 3, 10 AM", "Jul 3, 11 AM"]
     assert rollups[0]["avg_heart_rate"] == 110
@@ -44,7 +49,9 @@ def test_build_rollups_computes_hourly_averages_and_duration_estimates():
     assert rollups[0]["min_skin_temperature"] == 31
     assert rollups[0]["max_skin_temperature"] == 34
     assert rollups[0]["sleep_seconds"] == 600
-    assert rollups[0]["awake_seconds"] == 0
+    # 10:10 -> 11:00 exceeds the cap: the cap is credited, the rest is a gap.
+    assert rollups[0]["awake_seconds"] == SLOW
+    assert rollups[0]["unmeasured_seconds"] == 3000 - SLOW
     assert rollups[1]["awake_seconds"] == 300
     assert rollups[1]["max_movement"] == 0
     assert rollups[1]["movement_seconds"] == 0
@@ -84,7 +91,7 @@ def test_build_insights_answers_breathing_trend_and_sleep_totals():
         _reading("2026-07-03T10:15:00Z", spo2=97, sleep_state=1),
     ]
 
-    insights = build_insights(readings)
+    insights = build_insights(readings, max_gap_seconds=SLOW)
 
     assert insights["latest"]["oxygen_saturation"] == 97
     assert insights["breathing"]["direction"] == "improving"
@@ -104,8 +111,8 @@ def test_zero_vital_periods_are_excluded_from_rollups_and_insights():
         _reading("2026-07-03T10:15:00Z", hr=0, spo2=0, sleep_state=0),
     ]
 
-    rollups = build_rollups(readings, bucket="hour")
-    insights = build_insights(readings)
+    rollups = build_rollups(readings, bucket="hour", max_gap_seconds=SLOW)
+    insights = build_insights(readings, max_gap_seconds=SLOW)
 
     assert rollups[0]["samples"] == 2
     assert rollups[0]["total_samples"] == 4
@@ -130,7 +137,7 @@ def test_build_rollups_counts_active_movement_as_awake_context():
         _reading("2026-07-03T10:15:00Z", movement=2, sleep_state=8),
     ]
 
-    rollup = build_rollups(readings, bucket="hour")[0]
+    rollup = build_rollups(readings, bucket="hour", max_gap_seconds=SLOW)[0]
 
     assert rollup["sleep_seconds"] == 900
     assert rollup["awake_seconds"] == 0
@@ -139,7 +146,7 @@ def test_build_rollups_counts_active_movement_as_awake_context():
     assert rollup["max_movement"] == 35
 
 
-def test_long_outage_gap_is_not_counted_as_sleep_or_low_oxygen():
+def test_long_outage_gap_credits_only_the_cap():
     readings = [
         _reading("2026-07-03T10:00:00Z", hr=120, spo2=84, sleep_state=8),
         _reading("2026-07-03T10:20:00Z", hr=125, spo2=97, sleep_state=1),
@@ -148,10 +155,15 @@ def test_long_outage_gap_is_not_counted_as_sleep_or_low_oxygen():
     rollups = build_rollups(readings, bucket="5m")
     insights = build_insights(readings)
 
-    assert rollups[0]["sleep_seconds"] == 0
-    assert rollups[0]["low_oxygen_seconds"] == 0
-    assert rollups[0]["critical_oxygen_seconds"] == 0
-    assert insights["sleep"]["sleep_seconds"] == 0
+    # 90 s (the 5 s-cadence cap) is credited; the rest of the gap is offline.
+    assert rollups[0]["sleep_seconds"] == 90
+    assert rollups[0]["low_oxygen_seconds"] == 90
+    assert rollups[0]["offline_seconds"] == 210
+    assert rollups[0]["unmeasured_seconds"] == 210
+    assert rollups[0]["measured_seconds"] == 90
+    assert insights["sleep"]["sleep_seconds"] == 90
+    # Buckets wholly inside the gap stay absent.
+    assert len(rollups) == 2
 
 
 def test_insights_stop_sleep_duration_at_offline_and_charging_rows():
@@ -181,7 +193,7 @@ def test_rollups_clip_and_split_intervals_across_bucket_boundaries():
         _reading("2026-07-03T10:06:00Z", hr=125, spo2=97, sleep_state=1),
     ]
 
-    rollups = build_rollups(readings, bucket="5m")
+    rollups = build_rollups(readings, bucket="5m", max_gap_seconds=SLOW)
     assert [row["bucket_label"] for row in rollups] == ["Jul 3, 10:00 AM", "Jul 3, 10:05 AM"]
     assert rollups[0]["samples"] == 1
     assert rollups[0]["sleep_seconds"] == 60
@@ -189,3 +201,100 @@ def test_rollups_clip_and_split_intervals_across_bucket_boundaries():
     assert rollups[1]["samples"] == 1
     assert rollups[1]["sleep_seconds"] == 60
     assert rollups[1]["critical_oxygen_seconds"] == 60
+
+
+# --- Phase 1, items 8 and 7: per-device intervals and the cadence cap -------
+
+def _sock(serial: str, ts, *, sleep_state=8, charging=0, spo2=96):
+    return normalize_reading(
+        {
+            "heart_rate": 0 if charging else 120,
+            "oxygen_saturation": 0 if charging else spo2,
+            "sleep_state": sleep_state,
+            "charging": charging,
+            "last_updated": ts.isoformat(),
+        },
+        device_serial=serial,
+    )
+
+
+def _two_socks_interleaved():
+    from datetime import UTC, datetime, timedelta
+
+    start = datetime(2026, 7, 3, 22, 0, tzinfo=UTC)
+    rows = []
+    for i in range(120):  # 10 minutes of 5 s polling, both socks interleaved
+        t = start + timedelta(seconds=5 * i)
+        rows.append(_sock("A", t, sleep_state=0, charging=1))
+        rows.append(_sock("B", t + timedelta(seconds=2), sleep_state=8))
+    return rows
+
+
+def test_duration_cap_scales_with_poll_interval():
+    assert duration_cap(5) == 90
+    assert duration_cap(300) == 915
+    assert duration_cap(None) == 90
+
+
+def test_two_socks_sleep_equals_each_socks_own_span():
+    rows = _two_socks_interleaved()
+    insights = build_insights(rows)
+    # B's real span: 119 intervals of 5 s. A is charging and adds nothing.
+    assert insights["sleep"]["sleep_seconds"] == 119 * 5
+    rollups = build_rollups(rows, bucket="hour")
+    assert sum(r["sleep_seconds"] for r in rollups) == 119 * 5
+    assert sum(r["measured_seconds"] for r in rollups) == 119 * 5
+
+
+def test_two_socks_challenge_durations_are_per_device():
+    from app.oxygen_challenges import _state_durations
+
+    rows = _two_socks_interleaved()
+    assert _state_durations(rows)["sleep_seconds"] == 119 * 5
+
+
+def test_outage_at_5s_poll_credits_only_cap():
+    from datetime import UTC, datetime, timedelta
+
+    t0 = datetime(2026, 7, 3, 10, 0, tzinfo=UTC)
+    rows = [
+        _sock("A", t0, sleep_state=8, spo2=84),
+        _sock("A", t0 + timedelta(seconds=240), sleep_state=1, spo2=97),
+    ]
+    cap = duration_cap(5)
+    rollup = build_rollups(rows, bucket="hour", max_gap_seconds=cap)[0]
+    assert rollup["sleep_seconds"] == cap
+    assert rollup["low_oxygen_seconds"] == cap
+    assert rollup["offline_seconds"] == 240 - cap
+    assert build_insights(rows, max_gap_seconds=cap)["sleep"]["sleep_seconds"] == cap
+
+
+def test_300s_poll_with_jitter_still_credits():
+    from datetime import UTC, datetime, timedelta
+
+    t0 = datetime(2026, 7, 3, 10, 0, tzinfo=UTC)
+    rows = [_sock("A", t0 + timedelta(seconds=301 * i), sleep_state=8) for i in range(4)]
+    cap = duration_cap(300)
+    rollup = build_rollups(rows, bucket="hour", max_gap_seconds=cap)[0]
+    assert rollup["sleep_seconds"] == 3 * 301
+    assert rollup["unmeasured_seconds"] == 0
+
+
+def test_readiness_summary_is_per_sock():
+    from datetime import UTC, datetime, timedelta
+
+    from app.poller import _readiness_by_device
+
+    start = datetime(2026, 7, 3, 9, 0, tzinfo=UTC)
+    rows = []
+    for i in range(240):  # 20 minutes at 5 s
+        t = start + timedelta(seconds=5 * i)
+        rows.append(_sock("A", t, sleep_state=1))
+        rows.append(_sock("B", t + timedelta(seconds=2), sleep_state=8))
+    rows.sort(key=lambda r: r.recorded_at)
+    summary = _readiness_by_device(rows, duration_cap(5))
+    assert set(summary) == {"A", "B"}
+    awake_a, naps_a = summary["A"]
+    awake_b, naps_b = summary["B"]
+    assert awake_a == 239 * 5 and naps_a == []
+    assert awake_b == 0 and len(naps_b) == 1

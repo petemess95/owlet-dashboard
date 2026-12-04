@@ -57,7 +57,9 @@
       const saved = Number(localStorage.getItem('owletTodayWindow'));
       return WINDOW_CHOICES.includes(saved) ? saved * 60 * 1000 : 60 * 60 * 1000;
     })();
-    const GAP_MS = 90 * 1000;
+    // Spacing beyond which the chart breaks a line: scales with the account's
+    // poll interval (pollSeconds loads after boot), never under 90 s.
+    const gapMs = () => Math.max(90e3, 3 * pollSeconds * 1e3);
     const HISTORY_STEPS = [3, 6, 12, 24];
     let liveReadings = [], histReadings = [], loadedHours = 1, loadingHistory = false;
     let points = { o2: [], hr: [], temp: [], move: [] };
@@ -103,7 +105,7 @@
         if (isOffline(r)) { run = null; continue; }
         const t = Date.parse(r.recorded_at);
         const lv = level(r.sleep_state);
-        if (run && run.level === lv && t - run.end <= GAP_MS) run.end = t;
+        if (run && run.level === lv && t - run.end <= gapMs()) run.end = t;
         else { run = { start: t, end: t, level: lv }; out.push(run); }
       }
       // drop sub-45s flickers — Owlet's state flaps sample to sample
@@ -117,13 +119,13 @@
     function currentStateSince(rollupRun) {
       if (!sleepRuns.length) return null;
       const last = sleepRuns[sleepRuns.length - 1];
-      if (Date.now() - last.end > GAP_MS * 2) return null;   // no live state
+      if (Date.now() - last.end > gapMs() * 2) return null;   // no live state
       const asleep = last.level !== 'awake';
       let start = last.start;
       for (let i = sleepRuns.length - 2; i >= 0; i--) {
         const run = sleepRuns[i];
         if ((run.level !== 'awake') !== asleep) break;
-        if (start - run.end > GAP_MS * 4) break;
+        if (start - run.end > gapMs() * 4) break;
         start = run.start;
       }
       if (rollupRun && rollupRun.state !== 'nodata'
@@ -134,7 +136,7 @@
       return { asleep, start };
     }
     function sleepLevelAt(t) {
-      const run = sleepRuns.find(r => t >= r.start - GAP_MS && t <= r.end + GAP_MS);
+      const run = sleepRuns.find(r => t >= r.start - gapMs() && t <= r.end + gapMs());
       return run ? run.level : null;
     }
     function computeGaps(rows) {
@@ -389,7 +391,7 @@
       // grey line, so the gap reads as "signal lost here" rather than nothing.
       const ghostYs = {};
       const ghosts = gaps
-        .filter(g => g.end >= dataStart && g.start <= dataEnd && g.end - g.start > GAP_MS)
+        .filter(g => g.end >= dataStart && g.start <= dataEnd && g.end - g.start > gapMs())
         .map(g => {
           // Anchor on the reading before the gap, or the one after it when the
           // earlier history simply isn't loaded yet — the line always draws.
@@ -408,7 +410,7 @@
       const segs = [];
       let run = { color: zone(pts[0].y), coords: [`${xOf(pts[0].x).toFixed(2)},${yOf(pts[0].y).toFixed(2)}`] };
       for (let i = 1; i < pts.length; i++) {
-        const gap = pts[i].x - pts[i - 1].x > GAP_MS;
+        const gap = pts[i].x - pts[i - 1].x > gapMs();
         const color = zone(pts[i].y);
         const coord = `${xOf(pts[i].x).toFixed(2)},${yOf(pts[i].y).toFixed(2)}`;
         if (gap) { segs.push(run); run = { color, coords: [coord] }; continue; }
@@ -431,7 +433,7 @@
         const runs = [];
         let cur = [pts[0]];
         for (let i = 1; i < pts.length; i++) {
-          if (pts[i].x - pts[i - 1].x > GAP_MS) { runs.push(cur); cur = []; }
+          if (pts[i].x - pts[i - 1].x > gapMs()) { runs.push(cur); cur = []; }
           cur.push(pts[i]);
         }
         runs.push(cur);
@@ -477,14 +479,14 @@
         const visible = sleepRuns.filter(r => r.end >= dataStart && r.start <= dataEnd);
         const fills = visible.map((r, i) => {
           const next = visible[i + 1];
-          const endT = next && next.start - r.end <= GAP_MS * 3 ? next.start : r.end;
+          const endT = next && next.start - r.end <= gapMs() * 3 ? next.start : r.end;
           const x0 = xOf(r.start), x1 = xOf(endT);
           if (x1 - x0 < 0.05) return '';
           return `<rect class="sleepfill sleep-${r.level}" x="${x0.toFixed(2)}" width="${(x1 - x0).toFixed(2)}" y="0" height="${h}"/>`;
         }).join('');
         const bandGhostYs = {};
         const bandGhosts = gaps
-          .filter(g => g.end >= dataStart && g.start <= dataEnd && g.end - g.start > GAP_MS)
+          .filter(g => g.end >= dataStart && g.start <= dataEnd && g.end - g.start > gapMs())
           .map(g => {
             bandGhostYs[g.start] = 0.86;
             return `<line class="ghostline${gapWarn(g) ? ' warn' : ''}" x1="${xOf(g.start).toFixed(2)}" x2="${xOf(g.end).toFixed(2)}" y1="${(h * 0.86).toFixed(2)}" y2="${(h * 0.86).toFixed(2)}"/>`;
@@ -511,7 +513,7 @@
       const connectors = [];
       for (let i = 1; i < sleepRuns.length; i++) {
         const a = sleepRuns[i - 1], b = sleepRuns[i];
-        if (a.level === b.level || b.start - a.end > GAP_MS * 3) continue;
+        if (a.level === b.level || b.start - a.end > gapMs() * 3) continue;
         const xm = (a.end + b.start) / 2;
         if (xm < dataStart || xm > dataEnd) continue;
         const x = (opts.clip ? clampX(xOf(xm)) : xOf(xm)).toFixed(2);
@@ -528,7 +530,7 @@
         }).join('');
       const ghostYs = {};
       const ghosts = gaps
-        .filter(g => g.end >= dataStart && g.start <= dataEnd && g.end - g.start > GAP_MS)
+        .filter(g => g.end >= dataStart && g.start <= dataEnd && g.end - g.start > gapMs())
         .map(g => {
           const anchor = sleepRuns.filter(r => r.end <= g.start + 1000).pop()
             || sleepRuns.find(r => r.start >= g.end - 1000);
@@ -658,7 +660,7 @@
       let lo = 0, hi = pts.length - 1;
       while (hi - lo > 1) { const mid = (lo + hi) >> 1; (pts[mid].x < t ? lo = mid : hi = mid); }
       const best = Math.abs(pts[lo].x - t) <= Math.abs(pts[hi].x - t) ? pts[lo] : pts[hi];
-      return Math.abs(best.x - t) <= GAP_MS ? best : null;
+      return Math.abs(best.x - t) <= gapMs() ? best : null;
     }
     function inspectAt(clientX, card) {
       const rect = card.getBoundingClientRect();
@@ -1530,9 +1532,9 @@
     function setHtml(node, html) {
       if (node && node.__html !== html) { node.__html = html; node.innerHTML = html; }
     }
-    // A reading older than this is "last known", not live (same 2 minutes the
-    // charts use to call a gap "collector off").
-    const STALE_MS = 2 * 60 * 1000;
+    // A reading older than this is "last known", not live: 2 minutes at the
+    // default cadence, two missed polls plus slack at slower ones.
+    const staleMs = () => Math.max(120e3, (2 * pollSeconds + 15) * 1e3);
     const VITAL_STATES = ['critical', 'low', 'out', 'stale'];
     function setVitalState(key, state) {
       const classes = el('card-' + key).classList;
@@ -1586,7 +1588,7 @@
         && Math.round(latest.o2) < Math.round(bands.o2.low);
       const hrLow = bands.hr && latest.hr != null && Math.round(latest.hr) < Math.round(bands.hr.low);
       const hrHigh = bands.hr && latest.hr != null && Math.round(latest.hr) > Math.round(bands.hr.high);
-      const stale = latest.ageMs != null && latest.ageMs > STALE_MS;
+      const stale = latest.ageMs != null && latest.ageMs > staleMs();
       const o2Tier = latest.o2 == null ? ''
         : latest.o2 < O2.critical ? 'critical'
         : latest.o2 < O2.warn ? 'low'

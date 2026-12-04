@@ -692,6 +692,20 @@
       return res.json();
     }
 
+    // The device list decides which sock's rollups to fetch. Never fall back
+    // to an unscoped request: on a two-sock account that mixes both socks.
+    async function fetchDevices(url) {
+      let wait = 500;
+      for (let attempt = 1; ; attempt++) {
+        try { return await fetchJson(url); }
+        catch (error) {
+          if (attempt >= 3) { const e = new Error('devices'); e.devices = true; throw e; }
+          await new Promise(resolve => setTimeout(resolve, wait));
+          wait *= 2;
+        }
+      }
+    }
+
     async function boot() {
       let rollups = [], rollups5 = [], careEvents = [], challenges = [], deviceName = null;
       try {
@@ -702,7 +716,7 @@
         const devUrl = accountId != null
           ? `/api/devices?account=${encodeURIComponent(String(accountId))}`
           : '/api/devices';
-        const devices = await fetch(devUrl).then(r => r.json()).catch(() => ({}));
+        const devices = await fetchDevices(devUrl);
         const devList = devices.devices || [];
         const storedSerial = localStorage.getItem('owletSelectedDeviceSerial');
         const chosenDev = (storedSerial && devList.find(d => d.serial === storedSerial)) || devList[0];
@@ -726,7 +740,9 @@
         BIRTH = prefs.birth_date || null;
         FEEDS = prefs.feed_tracking !== false;
       } catch (error) {
-        el('content').innerHTML = '<div class="empty">Could not load readings — is the collector running? Retrying…</div>';
+        el('content').innerHTML = error && error.devices
+          ? '<div class="empty">Couldn’t load devices. Retrying…</div>'
+          : '<div class="empty">Could not load readings — is the collector running? Retrying…</div>';
         if (bootTimer) clearTimeout(bootTimer);
         const wait = bootRetryMs;
         bootRetryMs = Math.min(30000, bootRetryMs * 2);

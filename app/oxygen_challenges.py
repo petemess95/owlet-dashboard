@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from app.analytics import (
@@ -9,6 +9,7 @@ from app.analytics import (
     LOW_OXYGEN_SAMPLE_THRESHOLD,
     MAX_DURATION_GAP_SECONDS,
     SLEEP_STATES,
+    iter_device_intervals,
 )
 from app.models import OwletReading
 from app.quality import is_offline_reading
@@ -17,9 +18,10 @@ CRITICAL_OXYGEN_SAMPLE_THRESHOLD = 88
 
 
 def parse_time(value: str | datetime) -> datetime:
-    if isinstance(value, datetime):
-        return value
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    """Parse a challenge time into an aware UTC datetime. A naive value is
+    taken as UTC, so stored legacy values can't raise naive/aware TypeErrors."""
+    moment = value if isinstance(value, datetime) else datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
 
 
 def serialize_time(value: str | datetime | None) -> str | None:
@@ -50,12 +52,13 @@ def period_summary(
     end: datetime,
     *,
     include_end: bool = True,
+    max_gap_seconds: int = MAX_DURATION_GAP_SECONDS,
 ) -> dict[str, Any]:
     period = [reading for reading in readings if reading_in_period(reading, start, end, include_end=include_end)]
     valid = [reading for reading in period if not is_offline_reading(reading)]
     oxygen_values = [reading.oxygen_saturation for reading in valid if reading.oxygen_saturation is not None]
     heart_values = [reading.heart_rate for reading in valid if reading.heart_rate is not None]
-    durations = _state_durations(period)
+    durations = _state_durations(period, max_gap_seconds)
     return {
         "start_time": start.isoformat(),
         "end_time": end.isoformat(),
@@ -90,6 +93,8 @@ def challenge_analysis(
     challenge: dict[str, Any],
     readings: list[OwletReading],
     fallback_end: datetime | None = None,
+    *,
+    max_gap_seconds: int = MAX_DURATION_GAP_SECONDS,
 ) -> dict[str, Any]:
     start = parse_time(challenge["start_time"])
     end = parse_time(challenge["end_time"]) if challenge.get("end_time") else fallback_end or _latest_time(readings) or datetime.now(start.tzinfo)
@@ -97,8 +102,10 @@ def challenge_analysis(
         end = start
     duration = end - start
     prior_start = start - duration
-    current = period_summary(readings, start, end)
-    prior = period_summary(readings, prior_start, start, include_end=False)
+    current = period_summary(readings, start, end, max_gap_seconds=max_gap_seconds)
+    prior = period_summary(
+        readings, prior_start, start, include_end=False, max_gap_seconds=max_gap_seconds
+    )
     payload = {
         **challenge,
         "start_time": start.isoformat(),
@@ -112,14 +119,15 @@ def challenge_analysis(
     return payload
 
 
-def _state_durations(readings: list[OwletReading]) -> dict[str, int]:
+def _state_durations(
+    readings: list[OwletReading], max_gap_seconds: int = MAX_DURATION_GAP_SECONDS
+) -> dict[str, int]:
     sleep_seconds = 0
     awake_seconds = 0
     inactive_seconds = 0
-    for index, reading in enumerate(readings):
+    for reading, duration, _ in iter_device_intervals(readings, max_gap_seconds):
         if is_offline_reading(reading):
             continue
-        duration = _duration_to_next(readings, index)
         state = None if reading.sleep_state is None else str(reading.sleep_state)
         if state in SLEEP_STATES:
             sleep_seconds += duration
@@ -132,16 +140,6 @@ def _state_durations(readings: list[OwletReading]) -> dict[str, int]:
         "awake_seconds": awake_seconds,
         "inactive_seconds": inactive_seconds,
     }
-
-
-def _duration_to_next(readings: list[OwletReading], index: int) -> int:
-    if index >= len(readings) - 1:
-        return 0
-    delta = readings[index + 1].recorded_at - readings[index].recorded_at
-    seconds = int(delta.total_seconds())
-    if seconds <= 0 or seconds > MAX_DURATION_GAP_SECONDS:
-        return 0
-    return seconds
 
 
 def _latest_time(readings: list[OwletReading]) -> datetime | None:
