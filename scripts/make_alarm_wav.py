@@ -137,7 +137,7 @@ def write_wav(path, samples):
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(SAMPLE_RATE)
-        w.writeframes(struct.pack("<%dh" % len(samples), *samples))
+        w.writeframes(struct.pack(f"<{len(samples)}h", *samples))
 
 
 def main():

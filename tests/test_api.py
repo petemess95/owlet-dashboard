@@ -2163,8 +2163,8 @@ async def test_poller_stop_is_bounded_when_read_hangs():
 # ---- /api/widget-series ----------------------------------------------------------
 
 
-def _ago(**delta) -> str:
-    return (datetime.now(UTC) - timedelta(**delta)).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _ago(now: datetime | None = None, **delta) -> str:
+    return ((now or datetime.now(UTC)) - timedelta(**delta)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 async def _series_setup(tmp_path, email="owner@example.test"):
@@ -2362,13 +2362,14 @@ def _sleep_of(app, session):
 @pytest.mark.asyncio
 async def test_widget_sleep_asleep_run_starts_at_earliest_reading_of_the_run(tmp_path):
     store, session, app, aid = await _sleep_setup(tmp_path)
-    await _seed_raw(store, _ago(minutes=50), aid, sleep_state=8)   # an earlier, separate run
-    await _seed_raw(store, _ago(minutes=45), aid, sleep_state=1)   # awake ends it
-    start = _ago(minutes=40)
+    now = datetime.now(UTC)  # one clock for every sample
+    await _seed_raw(store, _ago(now, minutes=50), aid, sleep_state=8)   # an earlier, separate run
+    await _seed_raw(store, _ago(now, minutes=45), aid, sleep_state=1)   # awake ends it
+    start = _ago(now, minutes=40)
     await _seed_raw(store, start, aid, sleep_state=8)
-    for m, st in ((30, 15), (20, 15), (10, 8), (5, 8)):            # light and deep both count
-        await _seed_raw(store, _ago(minutes=m), aid, sleep_state=st)
-    await _seed_raw(store, _ago(seconds=10), aid, sleep_state="8")
+    for m, st in ((30, 15), (20, 15), (11, 8), (5, 8)):            # light and deep both count
+        await _seed_raw(store, _ago(now, minutes=m), aid, sleep_state=st)
+    await _seed_raw(store, _ago(now, seconds=10), aid, sleep_state="8")
     body = _sleep_of(app, session)
     assert body["sleep"] == {"state": "asleep", "since": start}
     assert body["device_serial"] == "AC123"
@@ -2377,11 +2378,12 @@ async def test_widget_sleep_asleep_run_starts_at_earliest_reading_of_the_run(tmp
 @pytest.mark.asyncio
 async def test_widget_sleep_awake(tmp_path):
     store, session, app, aid = await _sleep_setup(tmp_path)
-    await _seed_raw(store, _ago(minutes=30), aid, sleep_state=15)
-    start = _ago(minutes=12)
+    now = datetime.now(UTC)  # one clock for every sample
+    await _seed_raw(store, _ago(now, minutes=30), aid, sleep_state=15)
+    start = _ago(now, minutes=12)
     await _seed_raw(store, start, aid, sleep_state=1)
-    await _seed_raw(store, _ago(minutes=6), aid, sleep_state=1)
-    await _seed_raw(store, _ago(seconds=5), aid, sleep_state=1)
+    await _seed_raw(store, _ago(now, minutes=6), aid, sleep_state=1)
+    await _seed_raw(store, _ago(now, seconds=5), aid, sleep_state=1)
     assert _sleep_of(app, session)["sleep"] == {"state": "awake", "since": start}
 
 
@@ -2389,8 +2391,9 @@ async def test_widget_sleep_awake(tmp_path):
 @pytest.mark.parametrize("state", [0, None, 3])
 async def test_widget_sleep_unknown_state_is_null(tmp_path, state):
     store, session, app, aid = await _sleep_setup(tmp_path)
-    await _seed_raw(store, _ago(minutes=5), aid, sleep_state=8)
-    await _seed_raw(store, _ago(seconds=5), aid, sleep_state=state)
+    now = datetime.now(UTC)  # one clock for every sample
+    await _seed_raw(store, _ago(now, minutes=5), aid, sleep_state=8)
+    await _seed_raw(store, _ago(now, seconds=5), aid, sleep_state=state)
     body = _sleep_of(app, session)
     assert body["sleep"] is None
     assert body["device_serial"] == "AC123"
@@ -2399,8 +2402,9 @@ async def test_widget_sleep_unknown_state_is_null(tmp_path, state):
 @pytest.mark.asyncio
 async def test_widget_sleep_stale_latest_reading_is_null_using_account_timeout(tmp_path):
     store, session, app, aid = await _sleep_setup(tmp_path)
-    await _seed_raw(store, _ago(minutes=20), aid, sleep_state=8)
-    await _seed_raw(store, _ago(seconds=90), aid, sleep_state=8)
+    now = datetime.now(UTC)  # one clock for every sample
+    await _seed_raw(store, _ago(now, minutes=20), aid, sleep_state=8)
+    await _seed_raw(store, _ago(now, seconds=90), aid, sleep_state=8)
     body = _sleep_of(app, session)
     assert body["sleep"] is None                        # default 60 s
     assert [p["spo2"] for p in body["points"]] == [97]  # the rest is unchanged
@@ -2422,24 +2426,26 @@ async def test_widget_sleep_stale_latest_reading_is_null_using_account_timeout(t
 )
 async def test_widget_sleep_sock_off_or_charging_is_null(tmp_path, raw):
     store, session, app, aid = await _sleep_setup(tmp_path)
-    await _seed_raw(store, _ago(minutes=10), aid, sleep_state=8)
-    await _seed_raw(store, _ago(seconds=5), aid, sleep_state=8, **raw)
+    now = datetime.now(UTC)  # one clock for every sample
+    await _seed_raw(store, _ago(now, minutes=10), aid, sleep_state=8)
+    await _seed_raw(store, _ago(now, seconds=5), aid, sleep_state=8, **raw)
     assert _sleep_of(app, session)["sleep"] is None
 
 
 @pytest.mark.asyncio
 async def test_widget_sleep_run_ends_at_a_charging_row_or_a_long_gap(tmp_path):
     store, session, app, aid = await _sleep_setup(tmp_path)
-    await _seed_raw(store, _ago(minutes=60), aid, sleep_state=8)
-    await _seed_raw(store, _ago(minutes=55), aid, sleep_state=8, charging=1)
-    after_charge = _ago(minutes=50)
+    now = datetime.now(UTC)  # one clock for every sample
+    await _seed_raw(store, _ago(now, minutes=60), aid, sleep_state=8)
+    await _seed_raw(store, _ago(now, minutes=55), aid, sleep_state=8, charging=1)
+    after_charge = _ago(now, minutes=50)
     await _seed_raw(store, after_charge, aid, sleep_state=8)
-    await _seed_raw(store, _ago(minutes=42), aid, sleep_state=8)
-    newest = _ago(seconds=5)
+    await _seed_raw(store, _ago(now, minutes=42), aid, sleep_state=8)
+    newest = _ago(now, seconds=5)
     await _seed_raw(store, newest, aid, sleep_state=8)   # 42 min of silence before it
     assert _sleep_of(app, session)["sleep"] == {"state": "asleep", "since": newest}
     for m in (33, 24, 15, 6):                            # fill the gap: one run again
-        await _seed_raw(store, _ago(minutes=m), aid, sleep_state=8)
+        await _seed_raw(store, _ago(now, minutes=m), aid, sleep_state=8)
     assert _sleep_of(app, session)["sleep"] == {"state": "asleep", "since": after_charge}
 
 
@@ -2449,33 +2455,36 @@ async def test_widget_sleep_run_ends_at_disconnect_or_frozen_row(tmp_path, flag)
     """The flagged row still carries the last non-zero vitals (Audit B's
     replay), so only its flags show the sock stopped measuring."""
     store, session, app, aid = await _sleep_setup(tmp_path)
-    await _seed_raw(store, _ago(minutes=30), aid, sleep_state=8)
-    await _seed_raw(store, _ago(minutes=20), aid, sleep_state=8, **flag)
-    resumed = _ago(minutes=10)
+    now = datetime.now(UTC)  # one clock for every sample
+    await _seed_raw(store, _ago(now, minutes=30), aid, sleep_state=8)
+    await _seed_raw(store, _ago(now, minutes=20), aid, sleep_state=8, **flag)
+    resumed = _ago(now, minutes=10)
     await _seed_raw(store, resumed, aid, sleep_state=8)
-    await _seed_raw(store, _ago(minutes=5), aid, sleep_state=8)
-    await _seed_raw(store, _ago(seconds=5), aid, sleep_state=8)
+    await _seed_raw(store, _ago(now, minutes=5), aid, sleep_state=8)
+    await _seed_raw(store, _ago(now, seconds=5), aid, sleep_state=8)
     assert _sleep_of(app, session)["sleep"] == {"state": "asleep", "since": resumed}
 
 
 @pytest.mark.asyncio
 async def test_widget_sleep_survives_300s_poll(tmp_path):
     store, session, app, aid = await _sleep_setup(tmp_path)
+    now = datetime.now(UTC)  # one clock for every sample
     await store.update_account_preferences(aid, poll_interval_seconds=300)
-    start = _ago(minutes=24)
+    start = _ago(now, minutes=24)
     await _seed_raw(store, start, aid, sleep_state=8)
     for m in (19, 14, 9):
-        await _seed_raw(store, _ago(minutes=m), aid, sleep_state=8)
-    await _seed_raw(store, _ago(minutes=4), aid, sleep_state=8)   # older than the 60 s default
+        await _seed_raw(store, _ago(now, minutes=m), aid, sleep_state=8)
+    await _seed_raw(store, _ago(now, minutes=4), aid, sleep_state=8)   # older than the 60 s default
     assert _sleep_of(app, session)["sleep"] == {"state": "asleep", "since": start}
 
 
 @pytest.mark.asyncio
 async def test_widget_sleep_is_bounded_to_16_hours(tmp_path):
     store, session, app, aid = await _sleep_setup(tmp_path)
+    now = datetime.now(UTC)  # one clock for every sample
     for m in range(17 * 60, 0, -8):          # asleep every 8 min for 17 h
-        await _seed_raw(store, _ago(minutes=m), aid, sleep_state=15)
-    await _seed_raw(store, _ago(seconds=5), aid, sleep_state=15)
+        await _seed_raw(store, _ago(now, minutes=m), aid, sleep_state=15)
+    await _seed_raw(store, _ago(now, seconds=5), aid, sleep_state=15)
     before = datetime.now(UTC) - timedelta(hours=16)
     sleep = _sleep_of(app, session)["sleep"]
     after = datetime.now(UTC) - timedelta(hours=16)
@@ -2487,12 +2496,13 @@ async def test_widget_sleep_is_bounded_to_16_hours(tmp_path):
 @pytest.mark.asyncio
 async def test_widget_sleep_run_just_inside_16_hours_is_not_clipped(tmp_path):
     store, session, app, aid = await _sleep_setup(tmp_path)
-    await _seed_raw(store, _ago(hours=16, minutes=5), aid, sleep_state=1)
-    start = _ago(hours=15, minutes=58)
+    now = datetime.now(UTC)  # one clock for every sample
+    await _seed_raw(store, _ago(now, hours=16, minutes=5), aid, sleep_state=1)
+    start = _ago(now, hours=15, minutes=58)
     await _seed_raw(store, start, aid, sleep_state=8)
     for m in range(15 * 60 + 50, 0, -8):
-        await _seed_raw(store, _ago(minutes=m), aid, sleep_state=8)
-    await _seed_raw(store, _ago(seconds=5), aid, sleep_state=8)
+        await _seed_raw(store, _ago(now, minutes=m), aid, sleep_state=8)
+    await _seed_raw(store, _ago(now, seconds=5), aid, sleep_state=8)
     assert _sleep_of(app, session)["sleep"] == {"state": "asleep", "since": start}
 
 
@@ -2501,11 +2511,12 @@ async def test_widget_sleep_ignores_the_test_alert_device(tmp_path):
     from app.alerts import ALERTS
 
     store, session, app, aid = await _sleep_setup(tmp_path)
-    start = _ago(minutes=30)
+    now = datetime.now(UTC)  # one clock for every sample
+    start = _ago(now, minutes=30)
     await _seed_raw(store, start, aid, sleep_state=8)
     for m in (22, 14, 6):
-        await _seed_raw(store, _ago(minutes=m), aid, sleep_state=8)
-    await _seed_raw(store, _ago(seconds=5), aid, sleep_state=8)
+        await _seed_raw(store, _ago(now, minutes=m), aid, sleep_state=8)
+    await _seed_raw(store, _ago(now, seconds=5), aid, sleep_state=8)
     ALERTS.reset()
     try:
         with client_for(app, session) as client:
@@ -2527,8 +2538,9 @@ async def test_widget_sleep_is_read_only_for_alert_state(tmp_path):
     from app.models import OwletReading
 
     store, session, app, aid = await _sleep_setup(tmp_path)
-    await _seed_raw(store, _ago(minutes=5), aid, sleep_state=8, oxygen_saturation=80)
-    await _seed_raw(store, _ago(seconds=5), aid, sleep_state=8, oxygen_saturation=80)
+    now = datetime.now(UTC)  # one clock for every sample
+    await _seed_raw(store, _ago(now, minutes=5), aid, sleep_state=8, oxygen_saturation=80)
+    await _seed_raw(store, _ago(now, seconds=5), aid, sleep_state=8, oxygen_saturation=80)
     ALERTS.reset()
     try:
         now = datetime.now(UTC)
@@ -2554,8 +2566,9 @@ async def test_widget_sleep_is_read_only_for_alert_state(tmp_path):
 @pytest.mark.asyncio
 async def test_widget_sleep_internal_error_is_null_with_the_rest_intact(tmp_path):
     store, session, app, aid = await _sleep_setup(tmp_path)
-    await _seed_raw(store, _ago(minutes=3), aid, sleep_state=8, oxygen_saturation=95)
-    await _seed_raw(store, _ago(seconds=5), aid, sleep_state=8, oxygen_saturation=96)
+    now = datetime.now(UTC)  # one clock for every sample
+    await _seed_raw(store, _ago(now, minutes=3), aid, sleep_state=8, oxygen_saturation=95)
+    await _seed_raw(store, _ago(now, seconds=5), aid, sleep_state=8, oxygen_saturation=96)
     healthy = _sleep_of(app, session)
     assert healthy["sleep"]["state"] == "asleep"
 

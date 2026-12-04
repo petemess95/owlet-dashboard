@@ -446,7 +446,7 @@ def render_shell(
         <div class="set-panes">
           <section class="set-pane active" data-pane="baby">
             <h3>Baby</h3>
-            <p class="set-lede">Who the dashboard watches over, and when her night runs.</p>
+            <p class="set-lede">Who the dashboard watches over, and when their night runs.</p>
             <div class="set-row">
               <div class="set-lab"><b>Name</b><small>Replaces “the baby” across every page.</small></div>
               <input id="babyNameSetting" type="text" maxlength="40" placeholder="e.g. Hazel"

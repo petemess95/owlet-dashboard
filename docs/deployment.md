@@ -13,7 +13,9 @@ Example durable deployment target:
 - Repository: `ghcr.io/petemess95/owlet-dashboard:latest`
 - Volume: `/mnt/user/appdata/owlet-dashboard` -> `/data`
 - Port: `8888` -> host port of your choice
-- Env (all optional): `POLL_INTERVAL_SECONDS` (default 30); `PUID`/`PGID` to set
+- Env (all optional): `POLL_INTERVAL_SECONDS` (default 5); `FORWARDED_ALLOW_IPS`
+  (default loopback: set it to your reverse proxy's address, since `X-Forwarded-*`
+  headers are trusted only from there); `PUID`/`PGID` to set
   the user that owns the data files (default `1000:1000` — set `99`/`100` to match
   Unraid's `nobody:users`)
 

@@ -59,8 +59,8 @@ Rust tests: `cargo test` in `desktop/src-tauri`.
 ```bash
 # if pytest fails with WinError 5 on pytest-of-<user>, add: -p no:cacheprovider --basetemp=.pytest-tmp
 .venv/Scripts/python -m pytest -q tests/test_alerts.py   # target one file first
-.venv/Scripts/python -m pytest -q                        # full (315 tests)
-.venv/Scripts/python -m ruff check app tests
+.venv/Scripts/python -m pytest -q                        # full (445 tests)
+.venv/Scripts/python -m ruff check app tests desktop scripts
 node --test tests/widget_alerts.test.cjs tests/night_narrative.test.cjs
 .venv/Scripts/python -m uvicorn app.main:app --host 127.0.0.1 --port 8888
 ```

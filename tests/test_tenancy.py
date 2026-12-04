@@ -4,7 +4,8 @@ from app.auth_store import AuthStore
 from app.main import create_app
 from app.models import normalize_reading
 from app.store import ReadingStore
-from tests.conftest import client_for, make_user, test_settings
+from tests.conftest import client_for, make_user
+from tests.conftest import test_settings as _settings_for
 
 
 @pytest.fixture
@@ -28,7 +29,7 @@ async def two_tenants(tmp_path):
     challenge = await store.create_oxygen_challenge(
         "2026-07-02T00:00:00Z", end_time="2026-07-02T00:30:00Z", account_id=bob_acc["id"]
     )
-    app = create_app(store=store, settings=test_settings(), start_poller=False, auth_store=auth)
+    app = create_app(store=store, settings=_settings_for(), start_poller=False, auth_store=auth)
     return app, alice_session, alice_acc, bob_acc, challenge
 
 
@@ -190,7 +191,7 @@ async def test_legacy_share_link_scopes_itself_as_users_are_created(tmp_path):
     auth = AuthStore(store.db_path)
     token = "share-token-with-enough-length"
     app = create_app(
-        store=store, settings=test_settings(owlet_share_token=token),
+        store=store, settings=_settings_for(owlet_share_token=token),
         start_poller=False, auth_store=auth,
     )
     with client_for(app) as client:
