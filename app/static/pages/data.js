@@ -53,6 +53,7 @@
       bad: themeToken('--bad'),
       warn: themeToken('--warn'),
     };
+    const esc = text => String(text ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     const seriesAlpha = (color, alpha) => /^#[0-9a-fA-F]{6}$/.test(color) ? color + alpha : color;
     // API_BASE and SHARE_MODE are declared by the inline config <script> that
     // render_dashboard() fills in per request (share links get their own base).
@@ -964,7 +965,7 @@
         ? accounts.map(account => {
           const status = account.status && account.status !== 'active' ? ` (${account.status.replace('_', ' ')})` : '';
           const label = account.display_name || account.email || `Account ${account.id}`;
-          return `<option value="${account.id}" ${String(account.id) === String(selected) ? 'selected' : ''}>${label}${status}</option>`;
+          return `<option value="${esc(account.id)}" ${String(account.id) === String(selected) ? 'selected' : ''}>${esc(label)}${esc(status)}</option>`;
         }).join('')
         : '<option value="">Default</option>';
       renderProfileMenu();
@@ -1101,7 +1102,7 @@
       el('deviceSelect').innerHTML = devices.length
         ? devices.map(device => {
           const label = isMobileViewport() ? compactDeviceName(device) : (device.name || device.serial);
-          return `<option value="${device.serial}" ${device.serial === selected ? 'selected' : ''}>${label}</option>`;
+          return `<option value="${esc(device.serial)}" ${device.serial === selected ? 'selected' : ''}>${esc(label)}</option>`;
         }).join('')
         : '<option value="">All devices</option>';
     }
@@ -2300,7 +2301,7 @@
       const rows = indexedRows.map(({ row, index }, displayIndex) => `
         <tr data-index="${index}" class="${displayIndex === 0 ? 'latest-row' : ''} ${isOffline(row) ? 'offline-row' : ''} ${isInChallenge(row) ? 'challenge-row' : ''}">
           <td>${localTime(row.recorded_at)}</td>
-          <td>${fmt(row.device_serial)}</td>
+          <td>${esc(fmt(row.device_serial))}</td>
           <td>${num(row.heart_rate)}</td>
           <td>${num(row.oxygen_saturation)}%</td>
           <td>${num(row.movement)}</td>
@@ -2345,7 +2346,7 @@
         const summary = item.summary || {};
         const comparison = item.comparison || {};
         return `<article class="challenge-item ${item.active ? 'active' : ''}">
-          <div class="challenge-title"><span>${item.active ? '🟢 ' : ''}${item.label || 'Oxygen challenge'}</span><button type="button" data-challenge-id="${item.id}">Open</button></div>
+          <div class="challenge-title"><span>${item.active ? '🟢 ' : ''}${esc(item.label || 'Oxygen challenge')}</span><button type="button" data-challenge-id="${esc(item.id)}">Open</button></div>
           <div class="notification-meta">${localTime(item.start_time)} → ${item.active ? 'active' : localTime(item.effective_end_time)} · ${durationText(summary.duration_seconds)}</div>
           <div class="challenge-metrics">
             <span>Avg O₂ <b>${fmt(summary.avg_oxygen_saturation, '%')}</b></span>

@@ -597,7 +597,7 @@
       document.querySelectorAll('.ts-end').forEach(node => { node.textContent = endText; node.classList.toggle('live', live); });
       el('sleepPlot').classList.toggle('live', live);
       const chip = el('tsLive');
-      chip.textContent = viewEnd != null ? '⟳ back to now' : tierState.stale ? '○ not live' : '● live';
+      chip.textContent = viewEnd != null ? '⟳ back to now' : (tierState.stale || fetchFailing) ? '○ not live' : '● live';
       chip.classList.toggle('paused', viewEnd != null);
     }
     el('tsLive').addEventListener('click', () => {
@@ -1337,7 +1337,7 @@
         const minV = Math.min(...values), maxV = Math.max(...values);
         const avg = values.reduce((a, b) => a + b, 0) / values.length;
         const fourth = msState.key === 'o2'
-          ? `<div><b>${Math.round((values.filter(v => v < 90).length / values.length) * 100)}%</b><span>time &lt;90</span></div>`
+          ? `<div><b>${Math.round((values.filter(v => v < O2.warn).length / values.length) * 100)}%</b><span>time &lt;${O2.warn}</span></div>`
           : `<div><b>${values.length}</b><span>samples</span></div>`;
         stats = `<div class="ms-stats">
           <div><b>${metric.fmt(minV)}</b><span>min</span></div>
@@ -1352,7 +1352,7 @@
         const dipRuns = [];
         let run = null;
         for (const p of inWin) {
-          if (p.y < 90) {
+          if (p.y < O2.warn) {
             if (!run) run = { start: p.x, end: p.x, min: p.y, count: 1 };
             else { run.end = p.x; run.min = Math.min(run.min, p.y); run.count += 1; }
           } else if (run) { if (run.count >= 2) dipRuns.push(run); run = null; }
@@ -1556,6 +1556,7 @@
 
     let sleepSessionText = 'watching for the first session';
     let tierState = { o2: '', hr: '', stale: false };
+    let fetchFailing = false;   // the last live refresh failed
     function updateHeroLive() {
       if (el('card-o2').classList.contains('inspecting')) return;
       el('o2Value').textContent = latest.o2 != null ? Math.round(latest.o2) : '—';
@@ -1945,9 +1946,10 @@
       try {
         const q = scopeQuery();
         const [readings, widget] = await Promise.all([
-          fetch(`/api/readings?hours=1&limit=2000${q}`).then(r => r.json()),
-          fetch(`/api/widget?hours=24${q}`).then(r => r.json())
+          fetchJson(`/api/readings?hours=1&limit=2000${q}`),
+          fetchJson(`/api/widget?hours=24${q}`)
         ]);
+        fetchFailing = false;
         liveReadings = readings;
         lastWidget = widget;
         rebuildPoints();
@@ -1956,18 +1958,24 @@
         if (!gesture && !momentumRaf && viewEnd == null) renderCharts();
       } catch (error) {
         // The fetch failed. Keep the last readings, but re-judge them against
-        // the clock so old numbers turn into "last known" instead of looking live.
+        // the clock so old numbers turn into "last known" instead of looking live,
+        // and mark the header "not live" until a fetch succeeds again.
+        fetchFailing = true;
         try {
           rebuildPoints();
           render(lastWidget);
           if (!gesture && !momentumRaf && viewEnd == null) renderCharts();
+          updateTimescale();
         } catch (inner) { /* keep last render */ }
       }
     }
 
     let bootRetryMs = 5000, bootTimer = null, booted = false;
+    // Throws on any non-2xx so callers keep their last good data; a 401
+    // means the session ended, so go sign in again instead of showing stale numbers.
     async function fetchJson(url) {
       const res = await fetch(url);
+      if (res.status === 401) { window.location.assign('/login'); throw new Error('HTTP 401'); }
       if (!res.ok) throw new Error('HTTP ' + res.status);
       return res.json();
     }

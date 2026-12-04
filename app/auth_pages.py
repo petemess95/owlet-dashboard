@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import html
+import json
+from urllib.parse import urlsplit
 
 from app.shell import THEME_RESOLVER
 
@@ -100,23 +102,36 @@ def _error(error: str | None) -> str:
     return f'<div class="notice" role="alert">{html.escape(error)}</div>' if error else ""
 
 
+def is_http_url(url: str) -> bool:
+    """True for an absolute http(s) URL with a host, the only kind of backend
+    the desktop window may be bounced to."""
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.netloc)
+
+
 def desktop_redirect_page(url: str) -> str:
     """Bounce the desktop window to a remote instance. A plain meta/JS redirect
     so the webview lands on the always-on server and behaves as its web app."""
+    if not is_http_url(url):
+        raise ValueError("desktop backend must be an http(s) URL")
     safe = html.escape(url, quote=True)
     return (
         f'<!doctype html><meta charset="utf-8">'
         f'<meta http-equiv="refresh" content="0; url={safe}">'
         f'{THEME_RESOLVER}{_THEME_LINK}<style>{_BASE_STYLES}</style>'
-        f'<script>location.replace({html.escape(_json_str(url))})</script>'
+        f'<script>location.replace({_script_json(url)})</script>'
         f'<p style="font-size:15px;padding:24px;color:var(--dim)">Connecting to {safe}…</p>'
     )
 
 
-def _json_str(value: str) -> str:
-    import json as _json
-
-    return _json.dumps(value)
+def _script_json(value: str) -> str:
+    """A JSON string literal safe inside <script>: JSON-encoded (not
+    HTML-escaped, which the script element would not decode), ASCII-only, and
+    with "</" broken up so it can't close the tag."""
+    return json.dumps(value, ensure_ascii=True).replace("</", "<\\/")
 
 
 def desktop_launcher_page(current_backend: str | None = None, error: str | None = None) -> str:

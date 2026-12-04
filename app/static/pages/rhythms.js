@@ -3,6 +3,7 @@
     const BUCKET_SEC = BUCKET_MIN * 60;
     const COLS = 48;
     const el = id => document.getElementById(id);
+    const esc = text => String(text ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     const pad = n => String(n).padStart(2, '0');
     const fmtDur = seconds => {
       const totalMinutes = Math.round(seconds / 60);
@@ -215,7 +216,7 @@
       const half = Math.max(1, Math.floor(days.length / 3));
       const early = avg(days.slice(0, half).map(d => d.share));
       const late = avg(days.slice(-half).map(d => d.share));
-      const who = name ? name + '’s' : 'her';
+      const who = name ? esc(name) + '’s' : 'her';
       let note = `About ${Math.round(late * 100)}% of ${who} sleep now lands at night`;
       if (early != null && late != null && late - early > 0.04) note += `, up from ${Math.round(early * 100)}% at the start of this window — her body clock is organizing.`;
       else if (early != null && late != null && early - late > 0.04) note += `, down from ${Math.round(early * 100)}% here — single weeks bounce around, so watch the longer trend.`;
@@ -751,7 +752,7 @@
       }
       bootRetryMs = 5000;
       bootTimer = null;
-      el('title').innerHTML = deviceName ? `The shape of <em>${deviceName}’s</em> days` : 'The shape of the days';
+      el('title').innerHTML = deviceName ? `The shape of <em>${esc(deviceName)}’s</em> days` : 'The shape of the days';
       const days = dayGrid(rollups);
       if (!days.length) {
         el('content').innerHTML = `<div class="empty">Nothing to chart yet.<br/>

@@ -67,7 +67,7 @@
     button.addEventListener('click', function () {
       var next = button.dataset.themeSet;
       localStorage.setItem('owletTheme', next);
-      var account = shellAccounts[0];
+      var account = shellSelectedAccount();
       if (account) {
         persistThemePreference(next, account.id);
         applyTheme(next);
@@ -494,7 +494,7 @@
       var select = byId('accountSelect');
       if (select && !window.__pageOwnsAccountSelect) {
         select.innerHTML = shellAccounts.map(function (a) {
-          return '<option value="' + a.id + '">' + (a.display_name || a.email) + '</option>';
+          return '<option value="' + escapeHtml(a.id) + '">' + escapeHtml(a.display_name || a.email) + '</option>';
         }).join('');
         if (account) select.value = String(account.id);
         if (!select.dataset.owletScopedBound) {
@@ -852,8 +852,7 @@
     bellPop.hidden = false;
     bellButton.setAttribute('aria-expanded', 'true');
     byId('bellList').innerHTML = '<div class="bell-empty">Loading…</div>';
-    fetch('/api/notifications?hours=168&limit=25')
-      .then(function (r) { return r.json(); })
+    fetchOk('/api/notifications?hours=168&limit=25' + shellScopeQuery())
       .then(function (data) {
         var items = data.items || [];
         byId('bellList').innerHTML = items.length
@@ -1320,8 +1319,17 @@
     if (desktopMode && fresh) label += ' — only while this PC is awake';
     status.innerHTML = '<span class="status-dot ' + dotClass + '"></span>' + label;
   }
+  // JSON from url, or a rejection on any non-2xx so callers keep their last
+  // good data. A 401 means the session ended: go sign in again.
+  function fetchOk(url, init) {
+    return fetch(url, init).then(function (r) {
+      if (r.status === 401) { window.location.assign('/login'); throw new Error('HTTP 401'); }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    });
+  }
   function pollFreshness() {
-    fetch('/api/widget?hours=1' + shellScopeQuery()).then(function (r) { return r.json(); }).then(function (widget) {
+    fetchOk('/api/widget?hours=1' + shellScopeQuery()).then(function (widget) {
       if (widget.updated_at) lastReadingAt = Date.parse(widget.updated_at);
       sockReporting = widget.sock_reporting !== false;
       if (typeof widget.battery === 'number') { battLevel = widget.battery; paintBattery(); }
