@@ -13,7 +13,11 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e ".[dev]"
+      - run: ruff check app tests desktop scripts
       - run: pytest -q
+
+  desktop-tests:
+    uses: ./.github/workflows/desktop-tests.yml
 
   publish:
     needs: test

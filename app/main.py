@@ -29,6 +29,7 @@ from app.alerts import (
     STALE_MIN_SECONDS,
     STALE_SECONDS,
     clamp_setting_seconds,
+    effective_stale_after,
     monotonic_now,
     resolve_alert_timing,
 )
@@ -38,6 +39,7 @@ from app.analytics import (
     O2_THRESHOLD_MIN,
     build_insights,
     build_rollups,
+    duration_cap,
     resolve_o2_thresholds,
 )
 from app.auth_routes import current_user, require_user
@@ -328,7 +330,12 @@ def create_app(
         if settings.desktop_mode:
             cfg = _read_desktop_config(settings)
             if cfg.get("backend"):
-                return HTMLResponse(auth_pages.desktop_redirect_page(str(cfg["backend"])))
+                backend = str(cfg["backend"])
+                if auth_pages.is_http_url(backend):
+                    return HTMLResponse(auth_pages.desktop_redirect_page(backend))
+                return HTMLResponse(auth_pages.desktop_launcher_page(
+                    error="The saved server address isn't an http(s) URL. Choose again."
+                ))
             if cfg.get("mode") != "local":  # first run — offer the launcher
                 return HTMLResponse(auth_pages.desktop_launcher_page())
         user = await current_user(request)
@@ -377,7 +384,7 @@ def create_app(
         if not settings.desktop_mode:
             raise HTTPException(status_code=404, detail="Not found")
         url = str(payload.get("url") or "").strip().rstrip("/")
-        if not url.startswith(("http://", "https://")):
+        if not auth_pages.is_http_url(url):
             raise HTTPException(status_code=400, detail="Enter a full http:// or https:// address")
         if not await _probe_owlet_instance(url):
             raise HTTPException(
@@ -893,7 +900,8 @@ def create_app(
         ids = await _scope(user, account)
         rows = await store.get_analysis_readings(hours=hours, limit=100_000, device_serial=device, account_ids=ids)
         rows = await store.exclude_challenge_readings(rows, account_ids=ids)
-        return await asyncio.to_thread(build_insights, rows)
+        cap = await _duration_cap_for(ids)
+        return await asyncio.to_thread(build_insights, rows, max_gap_seconds=cap)
 
     @app.get("/share/{token}/api/insights")
     async def shared_insights(
@@ -907,7 +915,38 @@ def create_app(
             hours=hours, limit=100_000, device_serial=device, account_ids=ids
         )
         rows = await store.exclude_challenge_readings(rows, account_ids=ids)
-        return await asyncio.to_thread(build_insights, rows)
+        cap = await _duration_cap_for(ids)
+        return await asyncio.to_thread(build_insights, rows, max_gap_seconds=cap)
+
+    async def _duration_cap_for(ids: list[int] | None) -> int:
+        """Longest interval one reading may be credited for in this scope.
+
+        Uses each poller's live interval, else the stored account interval,
+        else the configured default. A multi-account scope takes the slowest
+        account's cap: a documented approximation, generous only to the
+        faster accounts and never zeroing the slow one's intervals."""
+        wanted = None if ids is None else set(ids)
+        intervals = [
+            int(interval)
+            for p in state.get("pollers", [])  # type: ignore[union-attr]
+            if (wanted is None or getattr(p, "account_id", None) in wanted)
+            and isinstance((interval := getattr(p, "interval_seconds", None)), int)
+            and interval > 0
+        ]
+        if not intervals:
+            try:
+                accounts = await store.list_accounts()
+            except Exception:
+                logger.exception("Could not read poll intervals; using the default cap")
+                accounts = []
+            intervals = [
+                int(interval)
+                for a in accounts
+                if (wanted is None or int(a["id"]) in wanted)
+                and isinstance((interval := a.get("poll_interval_seconds")), int)
+                and interval > 0
+            ]
+        return duration_cap(max(intervals, default=settings.poll_interval_seconds))
 
     async def _o2_thresholds_for(user: dict, ids: list[int]) -> tuple[int, int]:
         """The account's oxygen tiers, so rollup counters match what the pages
@@ -933,7 +972,8 @@ def create_app(
         # History is immutable; only the newest bucket moves. A short server-side
         # cache turns repeat loads (every page needs rollups) into instant hits.
         # Thresholds are part of the key so retuning them re-counts immediately.
-        key = (tuple(ids), bucket, hours, device, o2_warn, o2_critical)
+        cap = await _duration_cap_for(ids)
+        key = (tuple(ids), bucket, hours, device, o2_warn, o2_critical, cap)
         cached = rollup_cache.get(key)
         now_monotonic = time.monotonic()
         if cached and now_monotonic - cached[0] < 45:
@@ -953,6 +993,7 @@ def create_app(
                     bucket=bucket,
                     o2_warn=o2_warn,
                     o2_critical=o2_critical,
+                    max_gap_seconds=cap,
                 ),
             }
             rollup_cache[key] = (now_monotonic, payload)
@@ -975,7 +1016,9 @@ def create_app(
         rows = await store.exclude_challenge_readings(rows, account_ids=ids)
         return {
             "bucket": bucket,
-            "rollups": await asyncio.to_thread(build_rollups, rows, bucket=bucket),
+            "rollups": await asyncio.to_thread(
+                build_rollups, rows, bucket=bucket, max_gap_seconds=await _duration_cap_for(ids)
+            ),
         }
 
 
@@ -1049,6 +1092,7 @@ def create_app(
         start_time = payload.get("start_time")
         start = _challenge_time(start_time, "start_time")
         end_time = payload.get("end_time")
+        end: datetime | None = None
         if isinstance(end_time, str) and end_time:
             end = _challenge_time(end_time, "end_time")
             if end < start:
@@ -1064,8 +1108,8 @@ def create_app(
             raise HTTPException(status_code=400, detail="Link an Owlet account first")
         target_account_id = ids[0]
         return await store.create_oxygen_challenge(
-            start_time=start_time,
-            end_time=end_time if isinstance(end_time, str) else None,
+            start_time=start,
+            end_time=end,
             label=str(payload.get("label") or "Oxygen challenge")[:120],
             notes=str(payload.get("notes") or "")[:2000],
             account_id=target_account_id,
@@ -1120,8 +1164,8 @@ def create_app(
                 raise HTTPException(status_code=400, detail="end_time must not be before start_time")
             return await store.update_oxygen_challenge(
                 challenge_id,
-                start_time=start_time,
-                end_time=end_time,
+                start_time=eff_start if start_time else None,
+                end_time=eff_end if end_time else None,
                 label=str(payload["label"])[:120] if "label" in payload else None,
                 notes=str(payload["notes"])[:2000] if "notes" in payload else None,
                 clear_end_time=clear_end_time,
@@ -1248,8 +1292,10 @@ def create_app(
         account: int | None = Query(default=None, ge=1),
         user: dict = Depends(require_user),
     ):
+        ids = await _scope(user, account)
         return await _widget_payload(
-            store, hours=hours, device=device, account_ids=await _scope(user, account)
+            store, hours=hours, device=device, account_ids=ids,
+            max_gap_seconds=await _duration_cap_for(ids),
         )
 
     async def _snooze_seconds_for(user: dict, ids: list[int]) -> int:
@@ -1360,8 +1406,21 @@ def create_app(
         moment = datetime.fromisoformat(value) if isinstance(value, str) else value
         return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment
 
+    def _account_interval(account_id: int, account: dict | None = None) -> int:
+        """One account's poll interval: its live poller, else the stored
+        setting, else the configured default."""
+        for p in state.get("pollers", []):  # type: ignore[union-attr]
+            interval = getattr(p, "interval_seconds", None)
+            if getattr(p, "account_id", None) == account_id and isinstance(interval, int) and interval > 0:
+                return interval
+        stored = (account or {}).get("poll_interval_seconds")
+        if isinstance(stored, int) and stored > 0:
+            return stored
+        return int(settings.poll_interval_seconds)
+
     async def _widget_sleep(
-        account_id: int, serial: str, stale_seconds: int, now: datetime
+        account_id: int, serial: str, stale_seconds: int, now: datetime,
+        *, interval_seconds: int | None = None,
     ) -> dict | None:
         """{"state": "asleep"|"awake", "since": iso} for one device, or None.
 
@@ -1369,8 +1428,9 @@ def create_app(
         None when there is no reading, the newest one is older than the stale
         timeout, the sock is off or charging, or the state is unknown. "since"
         is the earliest reading of the current run of that state, where a
-        different state, a sock-off/charging row or a gap longer than
-        WIDGET_SLEEP_MAX_GAP ends the run, bounded to WIDGET_SLEEP_LOOKBACK."""
+        different state, a sock-off/disconnected/frozen/charging row or a gap
+        longer than WIDGET_SLEEP_MAX_GAP (or the cadence's duration cap, if
+        longer) ends the run, bounded to WIDGET_SLEEP_LOOKBACK."""
         latest = await store.get_latest_device_reading(account_id=account_id, device_serial=serial)
         if latest is None:
             return None
@@ -1383,19 +1443,25 @@ def create_app(
         if kind is None:
             return None
 
+        max_gap = max(WIDGET_SLEEP_MAX_GAP, timedelta(seconds=duration_cap(interval_seconds)))
         bound = now - WIDGET_SLEEP_LOOKBACK
         start = prev = newest
         # One gap's worth past the bound, so a run that reaches beyond it is
         # recognised and reported as starting at the bound.
         rows = await store.get_sleep_state_history(
-            account_id=account_id, device_serial=serial, since=bound - WIDGET_SLEEP_MAX_GAP
+            account_id=account_id, device_serial=serial, since=bound - max_gap
         )
-        for recorded_at, sleep_state, charging, hr, spo2 in rows:  # newest first
+        for recorded_at, sleep_state, charging, hr, spo2, flagged in rows:  # newest first
             moment = _as_utc(recorded_at)
             if moment > newest:
                 continue
-            offline = charging or (hr is not None and hr <= 0) or (spo2 is not None and spo2 <= 0)
-            if offline or _sleep_kind(sleep_state) != kind or prev - moment > WIDGET_SLEEP_MAX_GAP:
+            offline = (
+                flagged
+                or charging
+                or (hr is not None and hr <= 0)
+                or (spo2 is not None and spo2 <= 0)
+            )
+            if offline or _sleep_kind(sleep_state) != kind or prev - moment > max_gap:
                 break
             start = prev = moment
         since = max(start, bound)
@@ -1465,8 +1531,10 @@ def create_app(
                 }
             )
         try:
+            interval = _account_interval(account_id, accounts[account_id])
             sleep = await _widget_sleep(
-                account_id, serial, resolve_alert_timing(prefs)[1], datetime.now(UTC)
+                account_id, serial, effective_stale_after(prefs, interval), datetime.now(UTC),
+                interval_seconds=interval,
             )
         except Exception:
             logger.exception("Could not compute the widget sleep timer; sending none")
@@ -1523,7 +1591,10 @@ def create_app(
     ):
         _require_share_token(token, settings)
         ids = await _share_scope()
-        return await _widget_payload(store, hours=hours, device=device, account_ids=ids)
+        return await _widget_payload(
+            store, hours=hours, device=device, account_ids=ids,
+            max_gap_seconds=await _duration_cap_for(ids),
+        )
 
     return app
 
@@ -1533,10 +1604,14 @@ async def _widget_payload(
     hours: int = 24,
     device: str | None = None,
     account_ids: list[int] | None = None,
+    max_gap_seconds: int | None = None,
 ) -> dict[str, object]:
     readings = await store.get_analysis_readings(hours=hours, limit=100_000, device_serial=device, account_ids=account_ids)
     summary = await store.get_summary(hours=hours, device_serial=device, account_ids=account_ids)
-    insights = build_insights(await store.exclude_challenge_readings(readings, account_ids=account_ids))
+    insights = build_insights(
+        await store.exclude_challenge_readings(readings, account_ids=account_ids),
+        max_gap_seconds=max_gap_seconds or duration_cap(None),
+    )
     # Fixed week-wide window: the unread badge and toast source must not
     # shrink with the caller's vitals window (the shell polls with hours=1).
     notifications = await store.get_notifications(

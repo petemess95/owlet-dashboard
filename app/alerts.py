@@ -103,6 +103,15 @@ def resolve_alert_timing(preferences: object) -> tuple[int, int]:
     return snooze, stale
 
 
+def effective_stale_after(preferences: object, interval_seconds: float | int | None) -> int:
+    """The account's stale timeout, never shorter than two missed polls plus
+    slack, so a slow poll setting can't make every reading look stale."""
+    stale = resolve_alert_timing(preferences)[1]
+    if interval_seconds is None or interval_seconds <= 0:
+        return stale
+    return max(stale, int(2 * interval_seconds + 15))
+
+
 def _worst(levels: list[str]) -> str:
     return max(levels, key=lambda lvl: _RANK[lvl], default="none")
 

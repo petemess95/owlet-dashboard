@@ -3,6 +3,7 @@
     const BUCKET_SEC = BUCKET_MIN * 60;
     const COLS = 48;
     const el = id => document.getElementById(id);
+    const esc = text => String(text ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     const pad = n => String(n).padStart(2, '0');
     const fmtDur = seconds => {
       const totalMinutes = Math.round(seconds / 60);
@@ -154,6 +155,8 @@
     let O2 = window.owletO2(null);
     let NIGHT = { start: 19 * 60, end: 7 * 60 };
     let BIRTH = null;   // ISO 'YYYY-MM-DD' once known, for age-adjusted framing
+    let BABY = null;    // baby_name preference; copy falls back to "your baby"
+    const baby = () => BABY ? esc(BABY) : 'your baby';
     let FEEDS = true;   // feed-tracking preference gates the feed sections
 
     function ageContext() {
@@ -164,7 +167,7 @@
       if (days < 0) return '';
       const weeks = Math.floor(days / 7), months = Math.floor(days / 30.44);
       if (weeks < 6) return ` At ${weeks} week${weeks === 1 ? '' : 's'} old, a clear day-night rhythm usually hasn't emerged yet — it typically begins around 6 weeks.`;
-      if (weeks <= 16) return ` At ${weeks} weeks she's right in the 6–16 week window when the body clock switches on and night sleep consolidates fastest.`;
+      if (weeks <= 16) return ` At ${weeks} weeks ${baby()} is right in the 6–16 week window when the body clock switches on and night sleep consolidates fastest.`;
       return ` At ${months} month${months === 1 ? '' : 's'}, a consolidated night is typical — steadier and higher is better.`;
     }
     function nightWindowFrom(prefs) {
@@ -215,9 +218,9 @@
       const half = Math.max(1, Math.floor(days.length / 3));
       const early = avg(days.slice(0, half).map(d => d.share));
       const late = avg(days.slice(-half).map(d => d.share));
-      const who = name ? name + '’s' : 'her';
+      const who = name ? esc(name) + '’s' : 'your baby’s';
       let note = `About ${Math.round(late * 100)}% of ${who} sleep now lands at night`;
-      if (early != null && late != null && late - early > 0.04) note += `, up from ${Math.round(early * 100)}% at the start of this window — her body clock is organizing.`;
+      if (early != null && late != null && late - early > 0.04) note += `, up from ${Math.round(early * 100)}% at the start of this window — their body clock is organizing.`;
       else if (early != null && late != null && early - late > 0.04) note += `, down from ${Math.round(early * 100)}% here — single weeks bounce around, so watch the longer trend.`;
       else note += `, holding about steady across this window.`;
       return section('Day-night rhythm',
@@ -235,7 +238,7 @@
     }
 
     // ----- day prep vs night sleep ---------------------------------------------
-    // The question this answers: "has she been awake enough today to sleep
+    // The question this answers: "have they been awake enough today to sleep
     // well tonight?" Pairs each day's awake time with that night's sleep.
     function renderDayPrep(r5) {
       const dateKey = d => `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
@@ -549,7 +552,7 @@
       const before = avg(offsets.map((m, i) => m < 0 ? series[i] : null).filter(v => v != null));
       const after = avg(offsets.map((m, i) => (m >= 5 && m <= 30) ? series[i] : null).filter(v => v != null));
       const note = before != null && after != null && before - after > 0.8
-        ? `Feeds pull her down about ${(before - after).toFixed(1)} points in the half-hour after — a known pattern in O₂-dependent infants, worth watching during feeds.`
+        ? `Feeds pull ${baby()} down about ${(before - after).toFixed(1)} points in the half-hour after — a known pattern in O₂-dependent infants, worth watching during feeds.`
         : 'No consistent feed-associated drop in this window.';
       return section('Around feeds',
         `<div class="tile card"><h3>Median SpO₂ around ${feeds.length} logged feeds</h3>
@@ -692,6 +695,20 @@
       return res.json();
     }
 
+    // The device list decides which sock's rollups to fetch. Never fall back
+    // to an unscoped request: on a two-sock account that mixes both socks.
+    async function fetchDevices(url) {
+      let wait = 500;
+      for (let attempt = 1; ; attempt++) {
+        try { return await fetchJson(url); }
+        catch (error) {
+          if (attempt >= 3) { const e = new Error('devices'); e.devices = true; throw e; }
+          await new Promise(resolve => setTimeout(resolve, wait));
+          wait *= 2;
+        }
+      }
+    }
+
     async function boot() {
       let rollups = [], rollups5 = [], careEvents = [], challenges = [], deviceName = null;
       try {
@@ -702,7 +719,7 @@
         const devUrl = accountId != null
           ? `/api/devices?account=${encodeURIComponent(String(accountId))}`
           : '/api/devices';
-        const devices = await fetch(devUrl).then(r => r.json()).catch(() => ({}));
+        const devices = await fetchDevices(devUrl);
         const devList = devices.devices || [];
         const storedSerial = localStorage.getItem('owletSelectedDeviceSerial');
         const chosenDev = (storedSerial && devList.find(d => d.serial === storedSerial)) || devList[0];
@@ -722,11 +739,14 @@
         const prefs = (account && account.dashboard_preferences) || {};
         O2 = window.owletO2(prefs);
         deviceName = prefs.baby_name || null;
+        BABY = deviceName;
         NIGHT = nightWindowFrom(prefs);
         BIRTH = prefs.birth_date || null;
         FEEDS = prefs.feed_tracking !== false;
       } catch (error) {
-        el('content').innerHTML = '<div class="empty">Could not load readings — is the collector running? Retrying…</div>';
+        el('content').innerHTML = error && error.devices
+          ? '<div class="empty">Couldn’t load devices. Retrying…</div>'
+          : '<div class="empty">Could not load readings — is the collector running? Retrying…</div>';
         if (bootTimer) clearTimeout(bootTimer);
         const wait = bootRetryMs;
         bootRetryMs = Math.min(30000, bootRetryMs * 2);
@@ -735,7 +755,7 @@
       }
       bootRetryMs = 5000;
       bootTimer = null;
-      el('title').innerHTML = deviceName ? `The shape of <em>${deviceName}’s</em> days` : 'The shape of the days';
+      el('title').innerHTML = deviceName ? `The shape of <em>${esc(deviceName)}’s</em> days` : 'The shape of the days';
       const days = dayGrid(rollups);
       if (!days.length) {
         el('content').innerHTML = `<div class="empty">Nothing to chart yet.<br/>

@@ -8,6 +8,7 @@
     let nightOffset = 0; // 0 = most recent night
 
     const el = id => document.getElementById(id);
+    const esc = text => String(text ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     const pad = n => String(n).padStart(2, '0');
     const fmtClock = date => {
       let h = date.getHours(); const m = pad(date.getMinutes());
@@ -64,22 +65,58 @@
       return 'nodata';
     }
 
-    function nightStats(buckets) {
-      let sleep = 0, deep = 0, awake = 0;
+    // Unmeasured stretches inside the night window: runs of 5-minute buckets
+    // with no on-body reading time. The window ends at "now" while it's live.
+    function nightGaps(buckets, win) {
+      if (!win) return [];
+      const BUCKET_MS = BUCKET_SEC * 1000;
+      const covered = new Set();
+      buckets.forEach(row => {
+        if (measuredSec(row) > 0) covered.add(Math.floor(Date.parse(row.bucket_start) / BUCKET_MS));
+      });
+      const startMs = win.start.getTime();
+      const endMs = Math.min(win.end.getTime(), win.inProgress ? Date.now() : Infinity);
+      const gaps = [];
+      let gapStart = null;
+      for (let t = Math.floor(startMs / BUCKET_MS) * BUCKET_MS; t < endMs; t += BUCKET_MS) {
+        if (covered.has(t / BUCKET_MS)) {
+          if (gapStart != null) { gaps.push({ start: gapStart, end: t }); gapStart = null; }
+        } else if (gapStart == null) gapStart = Math.max(t, startMs);
+      }
+      if (gapStart != null && endMs > gapStart) gaps.push({ start: gapStart, end: endMs });
+      return gaps.map(g => ({ start: new Date(g.start), end: new Date(g.end), sec: (g.end - g.start) / 1000 }));
+    }
+    // Seconds a rollup row was actually measured; older servers sent no
+    // measured_seconds, so fall back to the bucket for rows with oxygen.
+    function measuredSec(row) {
+      if (row.measured_seconds != null) return row.measured_seconds;
+      return row.avg_oxygen_saturation != null ? BUCKET_SEC : 0;
+    }
+
+    function nightStats(buckets, win) {
+      let sleep = 0, deep = 0, awake = 0, covered = 0;
       let o2sum = 0, o2n = 0, hrSum = 0, hrN = 0, minO2 = null, minO2At = null;
       buckets.forEach(row => {
         sleep += row.sleep_seconds || 0;
         deep += row.deep_sleep_seconds || 0;
         awake += row.awake_seconds || 0;
+        covered += measuredSec(row);
         if (row.avg_oxygen_saturation != null) { o2sum += row.avg_oxygen_saturation; o2n++; }
         if (row.avg_heart_rate != null) { hrSum += row.avg_heart_rate; hrN++; }
         if (row.min_oxygen_saturation != null && (minO2 === null || row.min_oxygen_saturation < minO2)) {
           minO2 = row.min_oxygen_saturation; minO2At = new Date(row.bucket_start);
         }
       });
+      const gaps = nightGaps(buckets, win);
+      const longestGap = gaps.reduce((a, g) => (!a || g.sec > a.sec ? g : a), null);
+      let windowSec = null;
+      if (win) {
+        const endMs = Math.min(win.end.getTime(), win.inProgress ? Date.now() : Infinity);
+        windowSec = Math.max(0, (endMs - win.start.getTime()) / 1000);
+      }
       return { sleep, deep, awake,
         avgO2: o2n ? o2sum / o2n : null, avgHr: hrN ? hrSum / hrN : null,
-        minO2, minO2At, coveredSec: (o2n + 0) * BUCKET_SEC };
+        minO2, minO2At, coveredSec: covered, windowSec, gaps, longestGap };
     }
 
     function dipEvents(buckets) {
@@ -120,16 +157,29 @@
       if (!stats.coveredSec || stats.coveredSec < 1800) {
         return `Not enough readings for this night — the sock may not have been on.`;
       }
-      const name = `<b>${deviceName}</b>`;
+      const name = `<b>${esc(deviceName)}</b>`;
       const sleepText = `<b>${fmtDur(stats.sleep)}</b> of sleep` +
         (stats.deep ? ` (${fmtDur(stats.deep)} deep)` : '');
+      // "The whole way" only when the readings actually cover the night.
+      const longest = stats.longestGap;
+      const whole = stats.windowSec == null || (
+        stats.coveredSec >= 0.5 * stats.windowSec && (!longest || longest.sec <= 30 * 60));
+      let coverage = '';
+      if (!whole) {
+        coverage = ` Readings covered ${fmtDur(stats.coveredSec)} of ${fmtDur(stats.windowSec)}`;
+        coverage += longest
+          ? `; the longest gap was ${fmtDur(longest.sec)} (${fmtClock(longest.start)}–${fmtClock(longest.end)}).`
+          : '.';
+      }
       let mood;
-      if (!dips.length) mood = 'a smooth night — oxygen held steady the whole way';
-      else if (dips.length === 1) mood = `one brief dip to <b>${Math.round(dips[0].min)}%</b> around ${fmtClock(dips[0].start)}, otherwise steady`;
+      if (!dips.length) {
+        mood = whole ? 'a smooth night — oxygen held steady the whole way'
+          : `no dips below ${O2.warn}% in the readings there are`;
+      } else if (dips.length === 1) mood = `one brief dip to <b>${Math.round(dips[0].min)}%</b> around ${fmtClock(dips[0].start)}, otherwise steady`;
       else mood = `<b>${dips.length}</b> dips below ${O2.warn}%, the lowest at <b>${Math.round(Math.min(...dips.map(d => d.min)))}%</b>`;
       const capName = name.charAt(0) === '<' ? name.replace(/<b>(.)/, (m, c) => '<b>' + c.toUpperCase()) : name;
       const opener = inProgress ? `So far tonight, ${name} has logged` : `${capName} logged`;
-      return `${opener} ${sleepText}, with ${mood}.`;
+      return `${opener} ${sleepText}, with ${mood}.${coverage}`;
     }
 
     // ---- timeline <-> event list linkage -------------------------------------
@@ -234,10 +284,18 @@
           <span><i class="sw-light"></i>Light sleep</span>
           <span><i class="sw-awake"></i>Awake</span>
           <span><i class="sw-nodata"></i>No signal</span>
+          ${gapLegend(win, buckets)}
         </div>
         ${renderEvents(dips)}
         <p class="sr-only" id="tlLive" aria-live="polite"></p>
       </section>`;
+    }
+
+    function gapLegend(win, buckets) {
+      const long = nightGaps(buckets, win).filter(g => g.sec > 15 * 60);
+      if (!long.length) return '';
+      const list = long.map(g => `${fmtClock(g.start)}–${fmtClock(g.end)}`).join(', ');
+      return `<span class="gap-list">Gaps over 15 min: ${list}</span>`;
     }
 
     function defaultReadout() {
@@ -396,7 +454,7 @@
       const nights = [];
       for (let offset = 13; offset >= 0; offset--) {
         const win = nightWindow(offset);
-        const stats = nightStats(bucketsIn(win));
+        const stats = nightStats(bucketsIn(win), win);
         nights.push({ offset, win, stats });
         if (offset <= 6) maxSleep = Math.max(maxSleep, stats.sleep);
       }
@@ -461,7 +519,7 @@
     function render() {
       const win = nightWindow(nightOffset);
       const buckets = bucketsIn(win);
-      const stats = nightStats(buckets);
+      const stats = nightStats(buckets, win);
       const dips = dipEvents(buckets);
       const enough = !!stats.coveredSec && stats.coveredSec >= 1800;
       const label = win.start.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' });
@@ -494,10 +552,27 @@
     }
 
     let bootRetryMs = 5000, bootTimer = null, booted = false;
+    // Throws on any non-2xx so callers keep their last good data; a 401
+    // means the session ended, so go sign in again instead of showing stale numbers.
     async function fetchJson(url) {
       const res = await fetch(url);
+      if (res.status === 401) { window.location.assign('/login'); throw new Error('HTTP 401'); }
       if (!res.ok) throw new Error('HTTP ' + res.status);
       return res.json();
+    }
+
+    // The device list decides which sock's rollups to fetch. Never fall back
+    // to an unscoped request: on a two-sock account that mixes both socks.
+    async function fetchDevices(url) {
+      let wait = 500;
+      for (let attempt = 1; ; attempt++) {
+        try { return await fetchJson(url); }
+        catch (error) {
+          if (attempt >= 3) { const e = new Error('devices'); e.devices = true; throw e; }
+          await new Promise(resolve => setTimeout(resolve, wait));
+          wait *= 2;
+        }
+      }
     }
 
     async function boot() {
@@ -510,7 +585,7 @@
         const devUrl = accountId != null
           ? `/api/devices?account=${encodeURIComponent(String(accountId))}`
           : '/api/devices';
-        const devices = await fetch(devUrl).then(r => r.json()).catch(() => ({}));
+        const devices = await fetchDevices(devUrl);
         const devList = devices.devices || [];
         const storedSerial = localStorage.getItem('owletSelectedDeviceSerial');
         const chosenDev = (storedSerial && devList.find(d => d.serial === storedSerial)) || devList[0];
@@ -524,7 +599,9 @@
         NIGHT = nightWindowFrom(prefs);
       } catch (error) {
         el('nightSub').textContent = 'could not load — retrying';
-        el('lede').textContent = 'Could not load readings — is the collector running? Retrying…';
+        el('lede').textContent = error && error.devices
+          ? 'Couldn’t load devices. Retrying…'
+          : 'Could not load readings — is the collector running? Retrying…';
         if (bootTimer) clearTimeout(bootTimer);
         const wait = bootRetryMs;
         bootRetryMs = Math.min(30000, bootRetryMs * 2);
@@ -542,7 +619,7 @@
       el('nextNight').addEventListener('click', () => { nightOffset = Math.max(0, nightOffset - 1); render(); });
       setInterval(async () => {   // keep "still collecting" nights fresh
         if (nightOffset !== 0 || document.hidden) return;
-        const data = await fetch(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQ}`).then(r => r.json()).catch(() => null);
+        const data = await fetchJson(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQ}`).catch(() => null);
         if (data) { rollups = data.rollups || rollups; render(); }
       }, 300000);
     }

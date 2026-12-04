@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -106,6 +107,10 @@ def _measured_title(reading: OwletReading, event_type: str, title: str) -> str:
     return title
 
 
+def _to_utc(moment: datetime) -> datetime:
+    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
+
+
 def _event(
     reading: OwletReading,
     event_type: str,
@@ -117,7 +122,7 @@ def _event(
     title = _measured_title(reading, event_type, title)
     return NotificationEvent(
         device_serial=reading.device_serial,
-        recorded_at=reading.recorded_at.isoformat(),
+        recorded_at=_to_utc(reading.recorded_at).isoformat(),
         event_type=event_type,
         severity=severity,
         title=title,

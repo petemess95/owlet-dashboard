@@ -14,6 +14,9 @@ def test_settings(**kwargs) -> Settings:
     return Settings(_env_file=None, **kwargs)  # type: ignore[call-arg]
 
 
+test_settings.__test__ = False  # a helper, not a test, wherever it is imported
+
+
 @pytest.fixture
 def app_bundle(tmp_path):
     """(app, store, auth_store) wired against a tmp SQLite file."""

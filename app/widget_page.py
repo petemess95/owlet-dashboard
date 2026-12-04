@@ -244,6 +244,13 @@ WIDGET_HTML = r"""<!doctype html>
   var awakeSeen = false, awakeId = null, awakeUntil = 0;
   var series = null, seriesAt = 0, seriesBusy = false, seriesOkAt = 0;
   var size = "compact";
+  // Longest spacing that still draws as one trace: scales with the poll
+  // interval so a 5-minute poll doesn't break every segment.
+  function gapMs() {
+    var secs = last ? Number(last.poll_interval_seconds) : NaN;
+    if (!(secs > 0)) secs = 5;
+    return Math.max(90000, 3 * secs * 1000);
+  }
 
   if (invoke) {
     $("ctrls").hidden = false;
@@ -420,7 +427,7 @@ WIDGET_HTML = r"""<!doctype html>
       seg = [];
     };
     pts.forEach(function (p) {
-      if (prev && p[0] - prev[0] > 90000) flush();     // a gap in the feed stays a gap
+      if (prev && p[0] - prev[0] > gapMs()) flush();   // a gap in the feed stays a gap
       seg.push(f(x(p[0])) + "," + f(y(p[1])));
       prev = p;
     });

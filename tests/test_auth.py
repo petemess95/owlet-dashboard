@@ -12,6 +12,44 @@ def test_rate_limiter_sliding_window():
     assert limiter.allow("k", max_hits=3, window_seconds=60) is True
 
 
+def test_rate_limiter_sweeps_idle_keys():
+    clock = {"now": 0.0}
+    limiter = RateLimiter(clock=lambda: clock["now"], sweep_every=10)
+    for i in range(9):
+        limiter.allow(f"ip-{i}", max_hits=5, window_seconds=60)
+    assert len(limiter) == 9
+    # Within the window nothing is dropped, even on a sweep call.
+    clock["now"] = 30.0
+    limiter.allow("busy", max_hits=5, window_seconds=60)  # 10th call: sweep
+    assert len(limiter) == 10
+    # Past the largest window, the next sweep drops every idle key.
+    clock["now"] = 100.0
+    for _ in range(10):
+        limiter.allow("busy", max_hits=50, window_seconds=60)
+    assert len(limiter) == 1
+    # A swept key starts over with a clean window.
+    assert limiter.allow("ip-0", max_hits=1, window_seconds=60) is True
+
+
+def test_rate_limiter_sweep_respects_the_largest_window():
+    clock = {"now": 0.0}
+    limiter = RateLimiter(clock=lambda: clock["now"], sweep_every=1)
+    limiter.allow("login", max_hits=5, window_seconds=900)
+    clock["now"] = 120.0
+    limiter.allow("other", max_hits=5, window_seconds=60)
+    # "login" is idle for 120 s, past the 60 s window but inside 900 s: kept.
+    assert len(limiter) == 2
+    clock["now"] = 2000.0
+    limiter.allow("other", max_hits=5, window_seconds=60)
+    assert len(limiter) == 1
+
+
+def test_rate_limiter_denied_key_with_zero_limit_is_not_kept():
+    limiter = RateLimiter(clock=lambda: 0.0)
+    assert limiter.allow("k", max_hits=0, window_seconds=60) is False
+    assert len(limiter) == 0
+
+
 def test_signup_login_logout_flow(app_bundle):
     app, _store, _auth = app_bundle
     with client_for(app) as client:

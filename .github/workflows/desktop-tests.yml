@@ -1,0 +1,39 @@
+name: desktop-tests
+
+# Rust unit tests for the Tauri shell (alarm audio, overlay, alert loop,
+# acknowledge). Called by docker.yml and release.yml.
+
+on:
+  workflow_call:
+
+jobs:
+  cargo-test:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: dtolnay/rust-toolchain@stable
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: desktop/src-tauri
+
+    # tauri-build needs the icon and the sidecar path to exist; neither is
+    # committed. The tests never launch the sidecar, so an empty stub will do.
+    - name: Install Tauri CLI
+      run: npm install -g "@tauri-apps/cli@^2"
+
+    - name: Generate icons
+      working-directory: desktop/src-tauri
+      run: tauri icon ..\..\app\static\icon-512.png
+
+    - name: Stub the sidecar binary
+      working-directory: desktop/src-tauri
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force binaries | Out-Null
+        New-Item -ItemType File -Force binaries\owlet-server-x86_64-pc-windows-msvc.exe | Out-Null
+
+    - name: cargo test
+      working-directory: desktop/src-tauri
+      run: cargo test --quiet

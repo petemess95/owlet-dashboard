@@ -15,10 +15,10 @@ from app.alerts import (
     FUTURE_TIMESTAMP_SLACK_SECONDS,
     LOW_FLAGS,
     _to_utc,
+    effective_stale_after,
     monotonic_now,
-    resolve_alert_timing,
 )
-from app.analytics import MAX_DURATION_GAP_SECONDS, resolve_o2_thresholds
+from app.analytics import duration_cap, iter_device_intervals, resolve_o2_thresholds
 from app.models import OwletReading, raw_flag_active, vitals_timestamp
 from app.owlet_client import (
     OwletClient,
@@ -493,9 +493,8 @@ class Poller:
             prefs = self._alert_prefs
             name = self._alert_name
             warn, critical = resolve_o2_thresholds(prefs)
-            _, stale_seconds = resolve_alert_timing(prefs)
             # A slow poll interval mustn't make every device look stale.
-            stale_after = max(stale_seconds, 2 * self.interval_seconds + 15)
+            stale_after = effective_stale_after(prefs, self.interval_seconds)
             if self._stop.is_set():
                 return
             # Freshness is monotonic; Owlet timestamps are compared only with
@@ -530,7 +529,7 @@ class Poller:
         except KeyError:
             return
         prefs = account.get("dashboard_preferences") or {}
-        stale_after = max(resolve_alert_timing(prefs)[1], 2 * self.interval_seconds + 15)
+        stale_after = effective_stale_after(prefs, self.interval_seconds)
         vit_dt, vit_synth = vitals_timestamp(reading)
         if not vit_synth and (self._wall_clock() - _to_utc(vit_dt).timestamp()) > stale_after:
             watch.last_o2 = None
@@ -613,33 +612,10 @@ class Poller:
         )
         rows = [r for r in rows if r.recorded_at >= day_start]
         rows.sort(key=lambda r: r.recorded_at)
-        awake_s = sleep_s = 0.0
-        naps: list[tuple[datetime, datetime]] = []
-        nap_start: datetime | None = None
-        nap_end: datetime | None = None
         device_serial = rows[-1].device_serial if rows else "readiness"
-        for prev, cur in zip(rows, rows[1:], strict=False):
-            if is_offline_reading(prev):
-                continue
-            duration = (cur.recorded_at - prev.recorded_at).total_seconds()
-            if duration <= 0 or duration > MAX_DURATION_GAP_SECONDS:
-                continue
-            state = None if prev.sleep_state is None else str(prev.sleep_state)
-            if state == "1":
-                awake_s += duration
-            elif state in ("8", "15"):
-                sleep_s += duration
-            asleep = state in ("8", "15")
-            if asleep:
-                if nap_end is not None and (prev.recorded_at - nap_end).total_seconds() > 600:
-                    if nap_start and (nap_end - nap_start).total_seconds() >= 900:
-                        naps.append((nap_start, nap_end))
-                    nap_start = None
-                if nap_start is None:
-                    nap_start = prev.recorded_at
-                nap_end = cur.recorded_at
-        if nap_start and nap_end and (nap_end - nap_start).total_seconds() >= 900:
-            naps.append((nap_start, nap_end))
+        # One summary per sock: two socks polled side by side must not have
+        # their awake time and naps counted together.
+        per_device = _readiness_by_device(rows, duration_cap(self.interval_seconds))
         feeds = [
             e
             for e in await self.store.get_care_events(
@@ -650,15 +626,17 @@ class Poller:
         ]
         tz = now_local.tzinfo
         parts = []
-        if naps:
-            nap_total = sum((end - start).total_seconds() for start, end in naps)
-            last_end = max(end for _, end in naps).astimezone(tz)
-            parts.append(
-                f"{len(naps)} nap{'s' if len(naps) != 1 else ''} totalling "
-                f"{_fmt_duration(nap_total)}, the last ending {_fmt_clock(last_end)}."
+        if len(per_device) > 1:
+            for serial, (awake_s, naps) in per_device.items():
+                parts.append(f"{serial}: {_fmt_duration(awake_s)} awake; {_naps_text(naps, tz)}")
+            awake_title = ", ".join(
+                f"{_fmt_duration(awake_s)} ({serial})" for serial, (awake_s, _) in per_device.items()
             )
+            title = f"Tonight's prep — awake today: {awake_title}"
         else:
-            parts.append("No naps registered today.")
+            awake_s, naps = next(iter(per_device.values()), (0.0, []))
+            parts.append(_naps_text(naps, tz))
+            title = f"Tonight's prep — {_fmt_duration(awake_s)} awake today"
         if feeds:
             last_feed = max(
                 datetime.fromisoformat(str(e["at"])) for e in feeds
@@ -676,7 +654,6 @@ class Poller:
                 f"{len(feeds)} feed{'s' if len(feeds) != 1 else ''}{amount_text} logged, "
                 f"last at {_fmt_clock(last_feed)}."
             )
-        title = f"Tonight's prep — {_fmt_duration(awake_s)} awake today"
         return title, " ".join(parts), device_serial
 
     async def _persist_tokens(self) -> None:
@@ -690,6 +667,57 @@ class Poller:
             refresh_token=tokens.get("refresh"),
             status="active",
         )
+
+
+def _readiness_by_device(
+    rows: list[OwletReading], max_gap_seconds: int
+) -> dict[str, tuple[float, list[tuple[datetime, datetime]]]]:
+    """{serial: (awake_seconds, naps)} using each sock's own intervals."""
+    out: dict[str, tuple[float, list[tuple[datetime, datetime]]]] = {}
+    serial: str | None = None
+    awake_s = 0.0
+    naps: list[tuple[datetime, datetime]] = []
+    nap_start: datetime | None = None
+    nap_end: datetime | None = None
+
+    def close_nap() -> None:
+        if nap_start and nap_end and (nap_end - nap_start).total_seconds() >= 900:
+            naps.append((nap_start, nap_end))
+
+    for reading, credited, _ in iter_device_intervals(rows, max_gap_seconds):
+        if str(reading.device_serial) != serial:
+            if serial is not None:
+                close_nap()
+                out[serial] = (awake_s, naps)
+            serial = str(reading.device_serial)
+            awake_s, naps, nap_start, nap_end = 0.0, [], None, None
+        if is_offline_reading(reading) or credited <= 0:
+            continue
+        state = None if reading.sleep_state is None else str(reading.sleep_state)
+        if state == "1":
+            awake_s += credited
+        elif state in ("8", "15"):
+            if nap_end is not None and (reading.recorded_at - nap_end).total_seconds() > 600:
+                close_nap()
+                nap_start = None
+            if nap_start is None:
+                nap_start = reading.recorded_at
+            nap_end = reading.recorded_at + timedelta(seconds=credited)
+    if serial is not None:
+        close_nap()
+        out[serial] = (awake_s, naps)
+    return out
+
+
+def _naps_text(naps: list[tuple[datetime, datetime]], tz: Any) -> str:
+    if not naps:
+        return "No naps registered today."
+    nap_total = sum((end - start).total_seconds() for start, end in naps)
+    last_end = max(end for _, end in naps).astimezone(tz)
+    return (
+        f"{len(naps)} nap{'s' if len(naps) != 1 else ''} totalling "
+        f"{_fmt_duration(nap_total)}, the last ending {_fmt_clock(last_end)}."
+    )
 
 
 def make_account_reauth(

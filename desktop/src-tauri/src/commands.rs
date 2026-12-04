@@ -90,8 +90,14 @@ pub(crate) fn acknowledge_on(
             applied.key.clear();
         },
         post,
-        |applied, res| {
-            if let Err(err) = res {
+        |applied, res| match res {
+            // Hold the acknowledge locally too, so if the server stops
+            // answering before the next poll, unreachable_state keeps it
+            // instead of resuming the alarm. The snooze length bounds it
+            // (never the server's 10-minute cap); the next poll replaces it
+            // with the server's own ack_seconds_left.
+            Ok(_) => applied.ack_until = Some(Instant::now() + Duration::from_secs(secs)),
+            Err(err) => {
                 log_line(&format!("acknowledge failed, snoozing {secs} s instead: {err}"));
                 applied.snoozed_until = Some(Instant::now() + Duration::from_secs(secs));
             }
@@ -343,6 +349,40 @@ mod tests {
         let until = applied.snoozed_until.expect("fallback snooze");
         assert!(until >= before + Duration::from_secs(60));
         assert!(until <= Instant::now() + Duration::from_secs(60));
+    }
+
+    #[test]
+    fn acknowledge_post_success_holds_through_a_dead_sidecar() {
+        use crate::alert_loop::unreachable_state;
+        let shell = Shell::default();
+        shell.snooze_seconds.store(60, Ordering::SeqCst);
+        {
+            let mut applied = shell.applied.lock().unwrap();
+            applied.level = "red".into();
+            applied.last_seen = Some(Instant::now());
+        }
+        let before = Instant::now();
+        acknowledge_on(&shell, || {}, || Ok(serde_json::json!({ "acknowledged_until": "x" })));
+        let applied = shell.applied.lock().unwrap();
+        assert!(applied.snoozed_until.is_none());
+        let until = applied.ack_until.expect("local ack window");
+        assert!(until >= before + Duration::from_secs(60) && until <= Instant::now() + Duration::from_secs(60));
+        // The sidecar dies right after: red is still held, but stays silent
+        // for the ack window and comes back once it ends.
+        let now = Instant::now();
+        let during = unreachable_state(&applied, now);
+        assert_eq!(during["level"], "red");
+        assert_eq!(during["active_level"], "none");
+        assert_eq!(during["acknowledged"], true);
+        let later = crate::alert_loop::AppliedState {
+            key: String::new(),
+            level: "red".into(),
+            snoozed_until: None,
+            ack_until: applied.ack_until,
+            last_seen: Some(until),
+        };
+        let after = unreachable_state(&later, until + Duration::from_secs(1));
+        assert_eq!(after["active_level"], "red");
     }
 
     #[test]

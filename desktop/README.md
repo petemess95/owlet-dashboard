@@ -216,7 +216,7 @@ cargo tauri icon ..\..\app\static\icon-512.png    # generate icons/ (first build
 cargo tauri build                                  # NSIS installer in target\release\bundle\nsis\
 ```
 
-Versions: the app, the Python package and the Tauri config are all **0.2.0**
+Versions: the app, the Python package and the Tauri config are all **0.2.1**
 (`pyproject.toml`, `desktop/src-tauri/tauri.conf.json`, `desktop/src-tauri/Cargo.toml`).
 
 `build-sidecar.ps1` works in both Windows PowerShell 5.1 and PowerShell 7. All it does
