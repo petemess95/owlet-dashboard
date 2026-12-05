@@ -66,6 +66,8 @@ _FONT_NAME = re.compile(r"[a-z0-9-]+\.woff2")
 # Page CSS/JS moved out of the Python page modules (app/static/pages/).
 _PAGE_ASSET = re.compile(r"[a-z0-9_-]+\.(css|js)")
 _PAGE_ASSET_TYPES = {"css": "text/css", "js": "application/javascript; charset=utf-8"}
+# Pinned chart libraries (app/static/vendor/README.md), served instead of a CDN.
+_VENDOR_FILES = frozenset({"chart.umd.min.js", "hammer.min.js", "chartjs-plugin-zoom.min.js"})
 JSON_BODY = Body(default_factory=dict)
 # The desktop sidecar is only ever addressed by loopback names; anything
 # else is a DNS-rebinding page and must not inherit desktop's implicit admin.
@@ -494,6 +496,17 @@ def create_app(
             path,
             media_type=_PAGE_ASSET_TYPES[match.group(1)],
             headers={"Cache-Control": "no-cache"},
+        )
+
+    @app.get("/static/vendor/{name}")
+    async def vendor_asset(name: str) -> FileResponse:
+        # Public like /fonts: library code only. Exact allow-list, so no traversal.
+        if name not in _VENDOR_FILES:
+            raise HTTPException(status_code=404)
+        return FileResponse(
+            STATIC_DIR / "vendor" / name,
+            media_type="application/javascript; charset=utf-8",
+            headers={"Cache-Control": "public, max-age=86400"},
         )
 
     @app.get("/logo.svg")

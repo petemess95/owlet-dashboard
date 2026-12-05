@@ -2953,3 +2953,40 @@ async def test_env_credentials_do_not_collect_for_ambiguous_or_disconnected_matc
     assert env_pollers == []
     assert len(await store.list_accounts()) == (2 if case == "duplicate" else 1)
     assert "OWLET_EMAIL" in caplog.text
+
+
+# Final release P0-9: chart libraries are vendored and served locally.
+
+@pytest.mark.asyncio
+async def test_data_and_share_pages_load_vendored_chart_libraries_without_a_session(tmp_path):
+    import re
+    from pathlib import Path
+
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    token = "share-token-with-enough-length"
+    auth = AuthStore(store.db_path)
+    user, session = await make_user(auth, "owner@example.test")
+    await store.create_account(email="sock@owlet.test", user_id=user["id"])
+    app = create_app(store=store, settings=_test_settings(owlet_share_token=token), start_poller=False, auth_store=auth)
+    vendor = Path("app/static/vendor")
+    with client_for(app, session) as client:
+        pages = [client.get("/data").text, client.get(f"/share/{token}").text]
+    with client_for(app) as anonymous:
+        for html in pages:
+            assert "cdn.jsdelivr.net" not in html
+            srcs = re.findall(r'<script src="(/static/vendor/[^"]+)"', html)
+            assert srcs == [
+                "/static/vendor/chart.umd.min.js",
+                "/static/vendor/hammer.min.js",
+                "/static/vendor/chartjs-plugin-zoom.min.js",
+            ]
+            for src in srcs:
+                response = anonymous.get(src)
+                assert response.status_code == 200
+                assert response.headers["content-type"].startswith("application/javascript")
+                assert response.content == (vendor / src.rsplit("/", 1)[1]).read_bytes()
+                assert b"MIT" in response.content[:400]  # licence banner kept
+        for missing in ("README.md", "LICENSE-chart.js.md", "nope.js", "..%2F..%2Fmain.py"):
+            assert anonymous.get(f"/static/vendor/{missing}").status_code == 404
+

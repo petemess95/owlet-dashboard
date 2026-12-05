@@ -35,6 +35,7 @@ Python strings of HTML; each page's CSS/JS lives in `app/static/pages/`. Branch 
 | Data workbench (`/data`, share pages) | css `app/static/pages/data.css`, js `app/static/pages/data.js`; html + inline `API_BASE`/`SHARE_MODE` config in `app/dashboard.py` (`DATA_BODY`, `render_dashboard`) |
 | Always-on-top widget page (`/widget`) | `app/widget_page.py` (`WIDGET_HTML`) |
 | Colours / fonts / PWA | `app/static/theme.css`, `static/fonts`, `app/pwa.py` |
+| Chart.js + zoom/hammer (pinned, vendored) | `app/static/vendor/` (versions in its `README.md`), served by `vendor_asset` in `app/main.py` |
 | Env settings | `app/config.py`, `.env.example` |
 
 ### Desktop (`desktop/src-tauri/src/`, Rust)
