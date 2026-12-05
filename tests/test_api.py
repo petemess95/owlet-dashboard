@@ -2990,3 +2990,54 @@ async def test_data_and_share_pages_load_vendored_chart_libraries_without_a_sess
         for missing in ("README.md", "LICENSE-chart.js.md", "nope.js", "..%2F..%2Fmain.py"):
             assert anonymous.get(f"/static/vendor/{missing}").status_code == 404
 
+
+# Final release P0-10: the share page runs data.js without shell.js.
+
+_O2_CHECK = r"""
+const vm = require('node:vm');
+const fs = require('node:fs');
+const [dataPath, shellPath] = process.argv.slice(1);
+const data = fs.readFileSync(dataPath, 'utf8');
+const shell = fs.readFileSync(shellPath, 'utf8');
+const firstUse = data.indexOf('window.owletO2(');
+const fallback = data.match(/^[\s\S]*?\nif \(!window\.owletO2\) \{\n[\s\S]*?\n\}\n/);
+if (!fallback || fallback[0].length > firstUse) throw new Error('no owletO2 fallback before first use');
+const shellDefs = shell.match(/  window\.OWLET_O2_DEFAULTS = [^\n]*\n/)[0] +
+  shell.match(/  window\.owletO2 = function \(prefs\) \{[\s\S]*?\n  \};\n/)[0];
+const run = (code) => { const window = {}; vm.runInNewContext(code, { window }); return window.owletO2; };
+const mine = run(fallback[0]), theirs = run(shellDefs);
+for (const prefs of [null, {}, { o2_warn_threshold: 93, o2_critical_threshold: 88 },
+  { o2_warn_threshold: 92, o2_critical_threshold: 95 }, { o2_warn_threshold: 'x', o2_critical_threshold: 50 }]) {
+  const a = JSON.stringify(mine(prefs)), b = JSON.stringify(theirs(prefs));
+  if (a !== b) throw new Error(`differs for ${JSON.stringify(prefs)}: ${a} vs ${b}`);
+}
+console.log(JSON.stringify(mine(null)));
+"""
+
+
+@pytest.mark.asyncio
+async def test_share_page_has_owlet_o2_without_shell_js(tmp_path):
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    token = "share-token-with-enough-length"
+    auth = AuthStore(store.db_path)
+    app = create_app(store=store, settings=_test_settings(owlet_share_token=token), start_poller=False, auth_store=auth)
+    with client_for(app) as anonymous:
+        html = anonymous.get(f"/share/{token}").text
+    assert "/static/pages/data.js" in html and "/static/pages/shell.js" not in html
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    pages = Path("app/static/pages")
+    result = subprocess.run(
+        [node, "-e", _O2_CHECK, str(pages / "data.js"), str(pages / "shell.js")],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == '{"warn":90,"critical":86}'
+

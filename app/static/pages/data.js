@@ -1,3 +1,20 @@
+// Share pages (/share/<token>) load this file without shell.js: the same O2
+// defaults and tiers as shell.js's window.owletO2.
+if (!window.owletO2) {
+  window.OWLET_O2_DEFAULTS = window.OWLET_O2_DEFAULTS || { warn: 90, critical: 86, min: 70, max: 99 };
+  window.owletO2 = function (prefs) {
+    var d = window.OWLET_O2_DEFAULTS;
+    prefs = prefs || {};
+    function bound(value, fallback) {
+      var n = Number(value);
+      return (isFinite(n) && n >= d.min && n <= d.max) ? Math.round(n) : fallback;
+    }
+    var warn = bound(prefs.o2_warn_threshold, d.warn);
+    var critical = bound(prefs.o2_critical_threshold, d.critical);
+    if (critical >= warn) critical = warn - 1;
+    return { warn: warn, critical: critical };
+  };
+}
 
     (function themeCharts() {
       // Quiet, token-driven chart chrome so the graphs read like the rest of
