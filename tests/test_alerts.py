@@ -1761,3 +1761,44 @@ async def test_raw_crit_flag_one_raises_red(raw_value):
     t = DeviceAlertTracker(1, "AC1")
     t.observe(r, 90, 86, T0)
     assert t.level == "red"
+
+
+# Final release P0-3: the charging decision is dated by CHARGE_STATUS alone.
+
+def _ss2_docked(charge_at: datetime, batt_at: datetime, o2_at: datetime) -> OwletReading:
+    return normalize_reading(
+        {
+            "oxygen_saturation": 0, "heart_rate": 0, "charging": 1,
+            "OXYGEN_LEVEL": {"value": 0, "data_updated_at": o2_at},
+            "CHARGE_STATUS": {"value": 1, "data_updated_at": charge_at},
+            "BATT_LEVEL": {"value": 80, "data_updated_at": batt_at},
+        },
+        "AC1",
+    )
+
+
+def _ss2_red() -> DeviceAlertTracker:
+    t = DeviceAlertTracker(1, "AC1")
+    for i in range(2):
+        at = BASE + timedelta(seconds=10 * i)
+        t.observe(_ss2(at, at), 90, 86, T0 + 10 * i)
+    assert t.level == "red"
+    return t
+
+
+def test_ss2_fresh_battery_does_not_make_stale_dock_flag_fresh():
+    t = _ss2_red()
+    now_at = BASE + timedelta(seconds=20)
+    r = _ss2_docked(BASE - timedelta(hours=1), now_at, BASE + timedelta(seconds=10))
+    t.observe(r, 90, 86, T0 + 20)
+    d = t.as_dict(T0 + 20)
+    assert t.level == "red" and d["level"] == "red"
+    assert d["signal_lost"] is True
+
+
+def test_ss2_fresh_charge_status_still_clears_red():
+    t = _ss2_red()
+    now_at = BASE + timedelta(seconds=20)
+    t.observe(_ss2_docked(now_at, now_at, BASE + timedelta(seconds=10)), 90, 86, T0 + 20)
+    d = t.as_dict(T0 + 20)
+    assert t.level == "none" and d["charging"] is True and d["signal_lost"] is False

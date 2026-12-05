@@ -126,6 +126,9 @@ def _to_datetime(value: Any) -> datetime:
 
 _V2_VITALS_TIMESTAMP_KEYS = ("OXYGEN_LEVEL", "HEART_RATE", "MOVEMENT", "SLEEP_STATE")
 _V2_STATUS_TIMESTAMP_KEYS = ("CHARGE_STATUS", "BATT_LEVEL", "SOCK_OFF", "SOCK_DISCON_ALRT")
+# The charging decision is dated by the dock flag alone: a fresh BATT_LEVEL
+# must never make a stale CHARGE_STATUS look fresh.
+_V2_CHARGE_TIMESTAMP_KEYS = ("CHARGE_STATUS",)
 # Hardware question Q1 (consolidated remediation plan): if Ayla turns out to
 # refresh HEART_RATE but not an unchanged OXYGEN_LEVEL, add HEART_RATE here.
 _V2_OXYGEN_TIMESTAMP_KEYS = ("OXYGEN_LEVEL",)
@@ -179,7 +182,7 @@ def _measurement_timestamps(
     A top-level timestamp or REAL_TIME_VITALS (oxygen, heart rate, movement and
     charge state ship in one JSON) dates everything. Smart Sock 2 dates each
     property separately: the oxygen sample is OXYGEN_LEVEL only (never MOVEMENT
-    or SLEEP_STATE), and the charge/sock status is the newest status property.
+    or SLEEP_STATE), and the charge status is CHARGE_STATUS only.
     Anything else falls back to the row's recorded_at.
     """
     fallback = (recorded_at, synthesized)
@@ -189,7 +192,7 @@ def _measurement_timestamps(
     if isinstance(rtv, dict) and rtv.get("data_updated_at") not in (None, ""):
         return fallback, fallback
     vitals = _prop_timestamp(raw, _V2_OXYGEN_TIMESTAMP_KEYS) or fallback
-    status = _prop_timestamp(raw, _V2_STATUS_TIMESTAMP_KEYS) or fallback
+    status = _prop_timestamp(raw, _V2_CHARGE_TIMESTAMP_KEYS) or fallback
     return vitals, status
 
 
