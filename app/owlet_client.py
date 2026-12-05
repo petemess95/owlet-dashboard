@@ -8,10 +8,19 @@ from typing import Any
 from pyowletapi.api import OwletAPI
 from pyowletapi.sock import Sock
 
-from app.models import OwletReading, normalize_reading
+from app.models import OwletReading, _to_bool, normalize_reading
 
 logger = logging.getLogger(__name__)
 REQUEST_TIMEOUT_SECONDS = 20.0
+
+# pyowletapi flattens these with bool(value), so a raw string "0" becomes True.
+# Re-derive them from the raw Ayla property whenever it is present.
+_RAW_FLAG_SOURCES = (
+    ("critical_oxygen_alert", "CRIT_OX_ALRT"),
+    ("low_oxygen_alert", "LOW_OX_ALRT"),
+    ("sock_off", "SOCK_OFF"),
+    ("sock_disconnected", "SOCK_DISCON_ALRT"),
+)
 
 # pyowletapi's sign-in failures, matched by class name so a renamed or missing
 # exception class can never break this import.
@@ -187,6 +196,9 @@ class OwletClient:
         properties = response.get("properties") or {}
         raw_properties = response.get("raw_properties") or {}
         merged = {**raw_properties, **properties}
+        for flag, raw_key in _RAW_FLAG_SOURCES:
+            if raw_key in raw_properties:
+                merged[flag] = _to_bool(raw_properties[raw_key])
         return normalize_reading(merged, device_serial=sock.serial)
 
     @property

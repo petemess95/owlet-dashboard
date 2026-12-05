@@ -66,6 +66,8 @@ _FONT_NAME = re.compile(r"[a-z0-9-]+\.woff2")
 # Page CSS/JS moved out of the Python page modules (app/static/pages/).
 _PAGE_ASSET = re.compile(r"[a-z0-9_-]+\.(css|js)")
 _PAGE_ASSET_TYPES = {"css": "text/css", "js": "application/javascript; charset=utf-8"}
+# Pinned chart libraries (app/static/vendor/README.md), served instead of a CDN.
+_VENDOR_FILES = frozenset({"chart.umd.min.js", "hammer.min.js", "chartjs-plugin-zoom.min.js"})
 JSON_BODY = Body(default_factory=dict)
 # The desktop sidecar is only ever addressed by loopback names; anything
 # else is a DNS-rebinding page and must not inherit desktop's implicit admin.
@@ -237,18 +239,32 @@ def create_app(
                     logger.exception("Could not start Owlet poller for account_id=%s", account.get("id"))
         elif settings.has_owlet_credentials and not pollers:
             try:
-                accounts_list = await store.list_accounts()
-                default_account_id = (
-                    int(accounts_list[0]["id"])
-                    if accounts_list
-                    else int((await store.create_account(email=settings.owlet_email or ""))["id"])
-                )
-                await store.update_account_profile(
-                    default_account_id,
-                    email=settings.owlet_email or "",
-                    region=settings.owlet_region,
-                    display_name=settings.owlet_email or "Owlet account",
-                )
+                # Bind to the stored account with this email; never take over
+                # another account. Create one only when none matches.
+                env_email = (settings.owlet_email or "").strip()
+                matches = [
+                    a for a in accounts if (a.get("email") or "").strip().lower() == env_email.lower()
+                ]
+                if len(matches) > 1:
+                    logger.warning(
+                        "OWLET_EMAIL matches %d stored accounts (ids %s); not collecting with it",
+                        len(matches), ", ".join(str(a["id"]) for a in matches),
+                    )
+                    return
+                if matches and matches[0].get("status") == "disconnected":
+                    logger.warning(
+                        "OWLET_EMAIL matches account_id=%s, which was disconnected; not collecting with it",
+                        matches[0]["id"],
+                    )
+                    return
+                if matches:
+                    default_account_id = int(matches[0]["id"])
+                else:
+                    default_account_id = int((await store.create_account(
+                        email=env_email,
+                        region=settings.owlet_region,
+                        display_name=env_email or "Owlet account",
+                    ))["id"])
                 poller, client = await create_owlet_poller(
                     store=store,
                     email=settings.owlet_email or "",
@@ -480,6 +496,17 @@ def create_app(
             path,
             media_type=_PAGE_ASSET_TYPES[match.group(1)],
             headers={"Cache-Control": "no-cache"},
+        )
+
+    @app.get("/static/vendor/{name}")
+    async def vendor_asset(name: str) -> FileResponse:
+        # Public like /fonts: library code only. Exact allow-list, so no traversal.
+        if name not in _VENDOR_FILES:
+            raise HTTPException(status_code=404)
+        return FileResponse(
+            STATIC_DIR / "vendor" / name,
+            media_type="application/javascript; charset=utf-8",
+            headers={"Cache-Control": "public, max-age=86400"},
         )
 
     @app.get("/logo.svg")

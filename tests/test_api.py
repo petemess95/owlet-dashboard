@@ -2810,3 +2810,234 @@ async def test_window_around_offset_time(tmp_path):
         ).json()
 
     assert [r["oxygen_saturation"] for r in rows] == [93]
+
+
+# Final release P0-4: SS2 row time, offline rows that collide, sleep_state.
+
+def _ss2_payload(o2_at: datetime, move_at: datetime, **extra):
+    return {
+        "OXYGEN_LEVEL": {"value": 97, "data_updated_at": o2_at.isoformat()},
+        "HEART_RATE": {"value": 130, "data_updated_at": o2_at.isoformat()},
+        "MOVEMENT": {"value": 3, "data_updated_at": move_at.isoformat()},
+        "SLEEP_STATE": {"value": 8, "data_updated_at": move_at.isoformat()},
+        **extra,
+    }
+
+
+@pytest.mark.asyncio
+async def test_ss2_movement_only_updates_store_one_row(tmp_path):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    account_id = await _default_account_id(store)
+    o2_at = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=5)
+    for i in range(3):
+        r = normalize_reading(_ss2_payload(o2_at, o2_at + timedelta(seconds=5 * (i + 1))), "AC123")
+        assert r.recorded_at == o2_at
+        await store.insert_reading(r, account_id=account_id)
+    rows = await store.get_readings(hours=None, account_ids=[account_id])
+    assert len(rows) == 1 and rows[0].recorded_at == o2_at
+
+
+def test_ss2_sleep_state_is_stored_as_scalar():
+    now = datetime.now(UTC)
+    assert normalize_reading(_ss2_payload(now, now), "AC123").sleep_state == "8"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_dated", [True, False])
+async def test_disconnect_with_unchanged_vitals_time_is_stored_offline(tmp_path, status_dated):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    account_id = await _default_account_id(store)
+    at = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=2)
+    rtv = {"value": '{"ox": 97, "hr": 130}', "data_updated_at": at.isoformat()}
+    await store.insert_reading(normalize_reading({"REAL_TIME_VITALS": rtv}, "AC123"), account_id=account_id)
+    discon_at = at + timedelta(seconds=20)
+    flag = {"value": 1, "data_updated_at": discon_at.isoformat()} if status_dated else {"value": 1}
+    offline = normalize_reading({"REAL_TIME_VITALS": rtv, "SOCK_DISCON_ALRT": flag}, "AC123")
+    assert offline.recorded_at == at  # same row time as the live reading
+    await store.insert_reading(offline, account_id=account_id)
+
+    rows = await store.get_readings(hours=None, account_ids=[account_id])
+    assert len(rows) == 2
+    assert rows[0].recorded_at == at and rows[0].sock_disconnected is False
+    assert rows[1].sock_disconnected is True and rows[1].recorded_at > at
+    if status_dated:
+        assert rows[1].recorded_at == discon_at
+
+    auth = AuthStore(store.db_path)
+    _user, session = await make_user(auth, "owner@example.test")
+    app = create_app(store=store, settings=_test_settings(), start_poller=False, auth_store=auth)
+    with client_for(app, session) as client:
+        assert client.get("/api/widget?hours=24").json()["sock_reporting"] is False
+
+
+# Final release P0-8: OWLET_EMAIL/OWLET_PASSWORD bind to the matching account.
+
+@pytest.fixture
+def env_pollers(monkeypatch):
+    import app.main as main_module
+
+    started: list[int] = []
+
+    class FakePoller:
+        def __init__(self, account_id):
+            self.account_id = account_id
+            self.status = "ok"
+
+        def start(self):
+            started.append(self.account_id)
+
+        async def stop(self):
+            return None
+
+    class FakeClient:
+        async def close(self):
+            return None
+
+    async def fake_create(**kwargs):
+        return FakePoller(kwargs["account_id"]), FakeClient()
+
+    monkeypatch.setattr(main_module, "create_owlet_poller", fake_create)
+    return started
+
+
+async def _start_with_env_credentials(store, email="env@owlet.test"):
+    auth = AuthStore(store.db_path)
+    _, session = await make_user(auth, "owner@example.test")
+    settings = _test_settings(owlet_email=email, owlet_password="pw")
+    app = create_app(store=store, settings=settings, start_poller=True, auth_store=auth)
+    with client_for(app, session):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_env_credentials_bind_to_the_matching_account_only(tmp_path, env_pollers):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    other = await store.create_account(email="other@owlet.test", display_name="Other baby")
+    match = await store.create_account(email="ENV@owlet.test", display_name="Env baby")
+    await _start_with_env_credentials(store)
+    assert env_pollers == [match["id"]]
+    after = await store.get_account(other["id"])
+    assert (after["email"], after["display_name"]) == ("other@owlet.test", "Other baby")
+    assert len(await store.list_accounts()) == 2
+
+
+@pytest.mark.asyncio
+async def test_env_credentials_create_an_account_when_none_matches(tmp_path, env_pollers):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    other = await store.create_account(email="other@owlet.test", display_name="Other baby")
+    await _start_with_env_credentials(store)
+    accounts = await store.list_accounts()
+    assert len(accounts) == 2
+    created = [a for a in accounts if a["id"] != other["id"]][0]
+    assert created["email"] == "env@owlet.test"
+    assert env_pollers == [created["id"]]
+    after = await store.get_account(other["id"])
+    assert (after["email"], after["display_name"]) == ("other@owlet.test", "Other baby")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["duplicate", "disconnected"])
+async def test_env_credentials_do_not_collect_for_ambiguous_or_disconnected_match(tmp_path, env_pollers, case, caplog):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    first = await store.create_account(email="env@owlet.test")
+    if case == "duplicate":
+        await store.create_account(email="env@owlet.test")
+    else:
+        await store.disconnect_account(first["id"])
+    await _start_with_env_credentials(store)
+    assert env_pollers == []
+    assert len(await store.list_accounts()) == (2 if case == "duplicate" else 1)
+    assert "OWLET_EMAIL" in caplog.text
+
+
+# Final release P0-9: chart libraries are vendored and served locally.
+
+@pytest.mark.asyncio
+async def test_data_and_share_pages_load_vendored_chart_libraries_without_a_session(tmp_path):
+    import re
+    from pathlib import Path
+
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    token = "share-token-with-enough-length"
+    auth = AuthStore(store.db_path)
+    user, session = await make_user(auth, "owner@example.test")
+    await store.create_account(email="sock@owlet.test", user_id=user["id"])
+    app = create_app(store=store, settings=_test_settings(owlet_share_token=token), start_poller=False, auth_store=auth)
+    vendor = Path("app/static/vendor")
+    with client_for(app, session) as client:
+        pages = [client.get("/data").text, client.get(f"/share/{token}").text]
+    with client_for(app) as anonymous:
+        for html in pages:
+            assert "cdn.jsdelivr.net" not in html
+            srcs = re.findall(r'<script src="(/static/vendor/[^"]+)"', html)
+            assert srcs == [
+                "/static/vendor/chart.umd.min.js",
+                "/static/vendor/hammer.min.js",
+                "/static/vendor/chartjs-plugin-zoom.min.js",
+            ]
+            for src in srcs:
+                response = anonymous.get(src)
+                assert response.status_code == 200
+                assert response.headers["content-type"].startswith("application/javascript")
+                assert response.content == (vendor / src.rsplit("/", 1)[1]).read_bytes()
+                assert b"MIT" in response.content[:400]  # licence banner kept
+        for missing in ("README.md", "LICENSE-chart.js.md", "nope.js", "..%2F..%2Fmain.py"):
+            assert anonymous.get(f"/static/vendor/{missing}").status_code == 404
+
+
+# Final release P0-10: the share page runs data.js without shell.js.
+
+_O2_CHECK = r"""
+const vm = require('node:vm');
+const fs = require('node:fs');
+const [dataPath, shellPath] = process.argv.slice(1);
+const data = fs.readFileSync(dataPath, 'utf8');
+const shell = fs.readFileSync(shellPath, 'utf8');
+const firstUse = data.indexOf('window.owletO2(');
+const fallback = data.match(/^[\s\S]*?\nif \(!window\.owletO2\) \{\n[\s\S]*?\n\}\n/);
+if (!fallback || fallback[0].length > firstUse) throw new Error('no owletO2 fallback before first use');
+const shellDefs = shell.match(/  window\.OWLET_O2_DEFAULTS = [^\n]*\n/)[0] +
+  shell.match(/  window\.owletO2 = function \(prefs\) \{[\s\S]*?\n  \};\n/)[0];
+const run = (code) => { const window = {}; vm.runInNewContext(code, { window }); return window.owletO2; };
+const mine = run(fallback[0]), theirs = run(shellDefs);
+for (const prefs of [null, {}, { o2_warn_threshold: 93, o2_critical_threshold: 88 },
+  { o2_warn_threshold: 92, o2_critical_threshold: 95 }, { o2_warn_threshold: 'x', o2_critical_threshold: 50 }]) {
+  const a = JSON.stringify(mine(prefs)), b = JSON.stringify(theirs(prefs));
+  if (a !== b) throw new Error(`differs for ${JSON.stringify(prefs)}: ${a} vs ${b}`);
+}
+console.log(JSON.stringify(mine(null)));
+"""
+
+
+@pytest.mark.asyncio
+async def test_share_page_has_owlet_o2_without_shell_js(tmp_path):
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    token = "share-token-with-enough-length"
+    auth = AuthStore(store.db_path)
+    app = create_app(store=store, settings=_test_settings(owlet_share_token=token), start_poller=False, auth_store=auth)
+    with client_for(app) as anonymous:
+        html = anonymous.get(f"/share/{token}").text
+    assert "/static/pages/data.js" in html and "/static/pages/shell.js" not in html
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    pages = Path("app/static/pages")
+    result = subprocess.run(
+        [node, "-e", _O2_CHECK, str(pages / "data.js"), str(pages / "shell.js")],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == '{"warn":90,"critical":86}'
+

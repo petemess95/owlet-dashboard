@@ -95,6 +95,7 @@ impl Default for Shell {
                 snoozed_until: None,
                 ack_until: None,
                 last_seen: None,
+                holding: false,
             }),
             snooze_generation: AtomicU64::new(0),
             snooze_in_flight: AtomicUsize::new(0),

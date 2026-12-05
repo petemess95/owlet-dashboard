@@ -138,12 +138,11 @@ docker run -d --name owlet-dashboard \
   `%LOCALAPPDATA%\owlet-dashboard\owlet.sqlite3` so it can automatically sign back in if a
   refresh token expires while the PC is off (desktop mode also trusts local processes on
   `127.0.0.1:8877`).
-- **Closing Sign-Ups:** Sign-ups are enabled by default. Once your own login exists, set the
-  environment variable below to close public sign-ups (creating the first user is always
-  allowed):
+- **Sign-Ups:** Sign-ups are off by default: the first user can always sign up, and after that
+  nobody else can. To let other people create their own logins on this server, set:
 
 ```dotenv
-# ALLOW_SIGNUP=false   # recommended on an internet-facing server once your own login exists
+ALLOW_SIGNUP=true
 ```
 
 ---

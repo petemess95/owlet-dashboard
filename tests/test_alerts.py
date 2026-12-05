@@ -1619,7 +1619,7 @@ def test_ss2_movement_update_does_not_refresh_stale_oxygen():
     old = BASE - timedelta(minutes=60)
     for i in range(2):
         r = _ss2(old, BASE + timedelta(seconds=10 * i))
-        assert r.recorded_at == BASE + timedelta(seconds=10 * i)  # row time unchanged
+        assert r.recorded_at == old  # P0-4: the row is dated by its oxygen sample
         t.observe(r, 90, 86, T0 + 10 * i)
     d = t.as_dict(T0 + 10)
     assert t.level == "none" and d["level"] == "none"
@@ -1717,3 +1717,116 @@ def test_never_seen_sock_appears_stale_in_alert_state():
     assert devices["AC2"]["level"] == "none" and devices["AC2"]["read_failures"] == 0
     m.forget_device(1, "AC2")
     assert [d["device_serial"] for d in m.state(1, [1], True, T0)["devices"]] == ["AC1"]
+
+
+# Final release P0-2: alarm flags come from the raw Ayla property, not the
+# SDK's bool(value), which turns the string "0" into True.
+
+async def _client_reading(raw_value, keys=("CRIT_OX_ALRT", "LOW_OX_ALRT", "SOCK_OFF", "SOCK_DISCON_ALRT")):
+    from types import SimpleNamespace
+
+    from app.owlet_client import OwletClient
+
+    sdk_bool = bool(raw_value)  # what pyowletapi.const.PROPERTIES does
+    sdk_names = {"CRIT_OX_ALRT": "critical_oxygen_alert", "LOW_OX_ALRT": "low_oxygen_alert",
+                 "SOCK_OFF": "sock_off", "SOCK_DISCON_ALRT": "sock_disconnected"}
+    props = {"oxygen_saturation": 98, "heart_rate": 130}
+    props.update({sdk_names[key]: sdk_bool for key in keys})
+    raw = {key: {"value": raw_value, "data_updated_at": BASE.isoformat()} for key in keys}
+    raw["REAL_TIME_VITALS"] = {"value": '{"ox": 98, "hr": 130}', "data_updated_at": BASE.isoformat()}
+
+    async def update_properties():
+        return {"properties": props, "raw_properties": raw}
+
+    client = OwletClient(email="a@b.c", password="pw", region="world")
+    try:
+        return await client._read_sock(SimpleNamespace(serial="AC1", update_properties=update_properties))
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_string_zero_alarm_flags_do_not_raise_red():
+    r = await _client_reading("0")
+    assert r.sock_off is False and r.sock_disconnected is False
+    t = DeviceAlertTracker(1, "AC1")
+    t.observe(r, 90, 86, T0)
+    assert t.level == "none"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_value", [1, "1"])
+async def test_raw_crit_flag_one_raises_red(raw_value):
+    r = await _client_reading(raw_value, keys=("CRIT_OX_ALRT",))
+    t = DeviceAlertTracker(1, "AC1")
+    t.observe(r, 90, 86, T0)
+    assert t.level == "red"
+
+
+# Final release P0-3: the charging decision is dated by CHARGE_STATUS alone.
+
+def _ss2_docked(charge_at: datetime, batt_at: datetime, o2_at: datetime) -> OwletReading:
+    return normalize_reading(
+        {
+            "oxygen_saturation": 0, "heart_rate": 0, "charging": 1,
+            "OXYGEN_LEVEL": {"value": 0, "data_updated_at": o2_at},
+            "CHARGE_STATUS": {"value": 1, "data_updated_at": charge_at},
+            "BATT_LEVEL": {"value": 80, "data_updated_at": batt_at},
+        },
+        "AC1",
+    )
+
+
+def _ss2_red() -> DeviceAlertTracker:
+    t = DeviceAlertTracker(1, "AC1")
+    for i in range(2):
+        at = BASE + timedelta(seconds=10 * i)
+        t.observe(_ss2(at, at), 90, 86, T0 + 10 * i)
+    assert t.level == "red"
+    return t
+
+
+def test_ss2_fresh_battery_does_not_make_stale_dock_flag_fresh():
+    t = _ss2_red()
+    now_at = BASE + timedelta(seconds=20)
+    r = _ss2_docked(BASE - timedelta(hours=1), now_at, BASE + timedelta(seconds=10))
+    t.observe(r, 90, 86, T0 + 20)
+    d = t.as_dict(T0 + 20)
+    assert t.level == "red" and d["level"] == "red"
+    assert d["signal_lost"] is True
+
+
+def test_ss2_fresh_charge_status_still_clears_red():
+    t = _ss2_red()
+    now_at = BASE + timedelta(seconds=20)
+    t.observe(_ss2_docked(now_at, now_at, BASE + timedelta(seconds=10)), 90, 86, T0 + 20)
+    d = t.as_dict(T0 + 20)
+    assert t.level == "none" and d["charging"] is True and d["signal_lost"] is False
+
+
+# Final release P0-5: impossible SpO2/HR values are not readings.
+
+@pytest.mark.parametrize("bad", [255, 101, "nan", "inf"])
+def test_impossible_spo2_does_not_count_as_recovery(bad):
+    t = feed(DeviceAlertTracker(1, "AC1"), [80, 80])
+    assert t.level == "red"
+    for i in (2, 3):
+        r = normalize_reading(
+            {"oxygen_saturation": bad, "heart_rate": 130,
+             "timestamp": (BASE + timedelta(seconds=10 * i)).isoformat()},
+            "AC1",
+        )
+        assert r.oxygen_saturation is None
+        t.observe(r, 90, 86, T0 + 10 * i)
+    assert t.level == "red"
+
+
+@pytest.mark.parametrize(("value", "expected"), [(301, None), ("nan", None), (0, 0.0), (130, 130.0)])
+def test_heart_rate_range_check(value, expected):
+    r = normalize_reading({"oxygen_saturation": 97, "heart_rate": value}, "AC1")
+    assert r.heart_rate == expected
+
+
+@pytest.mark.parametrize(("value", "expected"), [(100, 100.0), (0, 0.0), (97.5, 97.5)])
+def test_plausible_spo2_and_offline_zero_are_kept(value, expected):
+    assert normalize_reading({"oxygen_saturation": value}, "AC1").oxygen_saturation == expected

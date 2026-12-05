@@ -42,6 +42,7 @@ function page(path, {
   let response = initial;
   let armedAnswer = armed;
   let failure = false;
+  let hanging = false;
   let overlayListener;
   let resizeListener = () => {};
   const docListeners = {};
@@ -76,6 +77,7 @@ function page(path, {
     setInterval: (fn, ms) => intervals.set(ms, fn),
     fetch: async (url, options) => {
       calls.push(`${options.method || 'GET'} ${url}`);
+      if (hanging) return new Promise(() => {});
       if (failure) throw new Error('Server disconnected');
       if (options.method === 'POST') snooze();
       if (url.startsWith('/api/widget-series')) return { ok: true, json: async () => series };
@@ -86,6 +88,7 @@ function page(path, {
     element, calls, intervals,
     respond: (value) => { response = value; failure = false; },
     disconnect: () => { failure = true; },
+    hang: () => { hanging = true; },
     advance: (ms) => { now += ms; },
     push: (value) => overlayListener({ payload: value }),
     setArmed: (value) => { armedAnswer = value; },
@@ -540,7 +543,13 @@ for (const level of ['red', 'amber']) {
     p.intervals.get(1000)();
     assert.equal(text(p.element('micro').innerHTML), `${spo2} · Ack`);
     Object.assign(p.element('micro'), { scrollWidth: 0, clientWidth: 0 });
-    p.advance(400 * 1000);
+    // The server keeps answering; between answers the countdown ticks locally.
+    p.respond(state({
+      level, active_level: 'none', acknowledged: true, ack_seconds_left: 25,
+      devices: [device({ level, spo2 })],
+    }));
+    await p.poll();
+    p.advance(5000);
     p.intervals.get(1000)();
     assert.equal(p.element('status').textContent, `Acknowledged — ${spo2}% · 20s left`);
   });
@@ -861,10 +870,10 @@ test('awake note shows only on a change after the first value, for 60 s', async 
   assert.equal(p.element('frame').className, '');      // no flash
   assert.equal(p.element('snooze').hidden, true);      // nothing to snooze
   p.advance(59000);
-  p.intervals.get(1000)();
+  await p.poll();   // the server is still answering
   assert.equal(p.element('awake').hidden, false);
   p.advance(2000);
-  p.intervals.get(1000)();
+  await p.poll();
   assert.equal(p.element('awake').hidden, true);
 });
 
@@ -941,7 +950,7 @@ test('expanded timer shows "Asleep 2h 14m" in the plain state and ticks each min
   assert.equal(p.element('sleep').className, 'sleep');
   assert.match(p.element('sleep').innerHTML, /<svg/);            // a shape, not colour alone
   p.advance(55000);
-  p.intervals.get(1000)();
+  await p.poll();                                                // the server is still answering
   assert.equal(timer(p), 'Asleep 2h 15m');                       // ticks locally, no new fetch
   assert.equal(p.calls.filter((c) => c.startsWith('GET /api/widget-series')).length, 1);
 });
@@ -1171,7 +1180,7 @@ test('widget disconnection warning respects acknowledged state until expiry', as
   assert.equal(p.element('frame').className, 'alert-red');
 });
 
-test('widget discards stale out-of-order refresh responses', async () => {
+test('widget keeps one refresh in flight, so answers cannot arrive out of order', async () => {
   let resolvers = [];
   const elements = new Map();
   const element = (id) => {
@@ -1189,14 +1198,14 @@ test('widget discards stale out-of-order refresh responses', async () => {
     setInterval: (fn, ms) => intervals.set(ms, fn),
     fetch: () => new Promise((resolve) => { resolvers.push(resolve); }),
   });
-  // Initial fetch is seq 1; trigger seq 2 before seq 1 resolves.
+  // The initial fetch is pending: the next tick does not start another.
+  intervals.get(2000)();
+  assert.equal(resolvers.length, 1);
+  resolvers[0]({ ok: true, json: async () => state({ devices: [device({ level: 'red', spo2: 81 })] }) });
+  await flush();
   intervals.get(2000)();
   assert.equal(resolvers.length, 2);
   resolvers[1]({ ok: true, json: async () => normal({ spo2: 99 }) });
-  await flush();
-  assert.equal(element('spo2').innerHTML, '99<small>%</small>');
-  // Late seq 1 response must be ignored.
-  resolvers[0]({ ok: true, json: async () => state({ devices: [device({ level: 'red', spo2: 81 })] }) });
   await flush();
   assert.equal(element('spo2').innerHTML, '99<small>%</small>');
 });
@@ -1235,4 +1244,34 @@ test('widget fetch timeout marks hung server as unresponsive', async () => {
   timers[0].fn();
   await flush();
   assert.equal(element('status').textContent, 'Dashboard server not responding');
+});
+
+for (const [name, initial, spo2, micro] of [
+  ['an active alert shows Signal lost', state(), 'Signal lost', /Signal lost/],
+  ['no alert shows No server', normal(), '--', /No server/],
+]) {
+  test(`widget whose server hangs reports it within about 6 s: ${name}`, async () => {
+    const p = page('app/widget_page.py', { initial });
+    await flush();
+    p.hang();
+    let gets = 0;
+    for (let i = 0; i < 4; i++) {
+      p.advance(2000);
+      p.intervals.get(2000)();   // never settles: not awaited
+      p.intervals.get(1000)();
+      await flush();
+      gets = p.calls.filter((c) => c === 'GET /api/alert-state').length;
+    }
+    assert.equal(gets, 2, 'one request in flight at a time');
+    assert.equal(p.element('spo2').textContent, spo2);
+    assert.match(text(p.element('micro').innerHTML), micro);
+    assert.equal(p.element('status').textContent, 'Dashboard server not responding');
+  });
+}
+
+test('widget still says Connecting before its first answer', async () => {
+  const p = page('app/widget_page.py');
+  p.hang();
+  p.intervals.get(1000)();
+  assert.match(text(p.element('micro').innerHTML), /Connecting/);
 });

@@ -545,18 +545,24 @@ async def test_offline_or_charging_status_update_does_not_overwrite_captured_liv
         device_serial="AC1",
     )
     sock_off_dup = normalize_reading(
-        {"heart_rate": 125, "oxygen_saturation": 97, "SOCK_OFF": {"value": 1}, "last_updated": ts},
+        {"heart_rate": 125, "oxygen_saturation": 97, "last_updated": ts,
+         "SOCK_OFF": {"value": 1, "data_updated_at": "2026-07-02T01:00:30Z"}},
         device_serial="AC1",
     )
     await store.insert_reading(charging_dup, account_id=account["id"])
     await store.insert_reading(sock_off_dup, account_id=account["id"])
 
     rows = await store.get_readings(hours=None, account_ids=[account["id"]])
-    assert len(rows) == 1
+    # The live row is kept; each transition is stored at its own later time
+    # instead of being dropped (final release P0-4).
+    assert len(rows) == 3
     assert rows[0].heart_rate == 125
     assert rows[0].oxygen_saturation == 97
     assert rows[0].charging is False
     assert rows[0].sock_off is False
+    # sock-off is dated by its SOCK_OFF property; charging by receipt time.
+    assert rows[1].sock_off is True and rows[1].recorded_at.isoformat().startswith("2026-07-02T01:00:30")
+    assert rows[2].charging is True and rows[2].recorded_at > rows[1].recorded_at
 
     notifications = await store.get_notifications(hours=None, account_ids=[account["id"]])
     assert any(n["event_type"] == "sock_off" for n in notifications["items"])

@@ -380,6 +380,7 @@ mod tests {
             snoozed_until: None,
             ack_until: applied.ack_until,
             last_seen: Some(until),
+            holding: false,
         };
         let after = unreachable_state(&later, until + Duration::from_secs(1));
         assert_eq!(after["active_level"], "red");

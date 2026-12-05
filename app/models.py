@@ -73,6 +73,14 @@ def _to_bool(value: Any) -> bool:
     return False
 
 
+def _plausible(value: float | None, upper: float) -> float | None:
+    """None for a non-finite value or one above ``upper`` (Owlet sends 255 as a
+    "no reading" sentinel). Zero and below are kept: they mark offline rows."""
+    if value is None or not math.isfinite(value) or value > upper:
+        return None
+    return value
+
+
 def raw_flag_active(raw: dict[str, Any], *names: str) -> bool:
     return any(_to_bool(raw.get(name)) for name in names)
 
@@ -126,6 +134,9 @@ def _to_datetime(value: Any) -> datetime:
 
 _V2_VITALS_TIMESTAMP_KEYS = ("OXYGEN_LEVEL", "HEART_RATE", "MOVEMENT", "SLEEP_STATE")
 _V2_STATUS_TIMESTAMP_KEYS = ("CHARGE_STATUS", "BATT_LEVEL", "SOCK_OFF", "SOCK_DISCON_ALRT")
+# The charging decision is dated by the dock flag alone: a fresh BATT_LEVEL
+# must never make a stale CHARGE_STATUS look fresh.
+_V2_CHARGE_TIMESTAMP_KEYS = ("CHARGE_STATUS",)
 # Hardware question Q1 (consolidated remediation plan): if Ayla turns out to
 # refresh HEART_RATE but not an unchanged OXYGEN_LEVEL, add HEART_RATE here.
 _V2_OXYGEN_TIMESTAMP_KEYS = ("OXYGEN_LEVEL",)
@@ -141,7 +152,9 @@ def _extract_raw_timestamp(raw: dict[str, Any]) -> Any | None:
     if isinstance(rtv, dict) and rtv.get("data_updated_at") not in (None, ""):
         return rtv["data_updated_at"]
 
-    for group in (_V2_VITALS_TIMESTAMP_KEYS, _V2_STATUS_TIMESTAMP_KEYS):
+    # Smart Sock 2: the row is dated by its oxygen sample, so a MOVEMENT or
+    # SLEEP_STATE update upserts the same row instead of counting it again.
+    for group in (_V2_OXYGEN_TIMESTAMP_KEYS, _V2_VITALS_TIMESTAMP_KEYS, _V2_STATUS_TIMESTAMP_KEYS):
         candidates: list[Any] = []
         for key in group:
             prop = raw.get(key)
@@ -171,6 +184,12 @@ def _prop_timestamp(raw: dict[str, Any], keys: tuple[str, ...]) -> tuple[datetim
     return (max(parsed), False) if parsed else None
 
 
+def newest_status_timestamp(raw: dict[str, Any]) -> datetime | None:
+    """Newest trusted data_updated_at over the sock status properties."""
+    found = _prop_timestamp(raw, _V2_STATUS_TIMESTAMP_KEYS)
+    return found[0] if found else None
+
+
 def _measurement_timestamps(
     raw: dict[str, Any], recorded_at: datetime, synthesized: bool
 ) -> tuple[tuple[datetime, bool], tuple[datetime, bool]]:
@@ -179,7 +198,7 @@ def _measurement_timestamps(
     A top-level timestamp or REAL_TIME_VITALS (oxygen, heart rate, movement and
     charge state ship in one JSON) dates everything. Smart Sock 2 dates each
     property separately: the oxygen sample is OXYGEN_LEVEL only (never MOVEMENT
-    or SLEEP_STATE), and the charge/sock status is the newest status property.
+    or SLEEP_STATE), and the charge status is CHARGE_STATUS only.
     Anything else falls back to the row's recorded_at.
     """
     fallback = (recorded_at, synthesized)
@@ -189,7 +208,7 @@ def _measurement_timestamps(
     if isinstance(rtv, dict) and rtv.get("data_updated_at") not in (None, ""):
         return fallback, fallback
     vitals = _prop_timestamp(raw, _V2_OXYGEN_TIMESTAMP_KEYS) or fallback
-    status = _prop_timestamp(raw, _V2_STATUS_TIMESTAMP_KEYS) or fallback
+    status = _prop_timestamp(raw, _V2_CHARGE_TIMESTAMP_KEYS) or fallback
     return vitals, status
 
 
@@ -241,7 +260,7 @@ def normalize_reading(raw: dict[str, Any], device_serial: str) -> OwletReading:
     (vitals_at, vitals_synth), (status_at, status_synth) = _measurement_timestamps(
         raw, recorded_at, timestamp_synthesized
     )
-    sleep_state = field("sleep_state", "SLEEP_STATE", "ss")
+    sleep_state = _scalar(field("sleep_state", "SLEEP_STATE", "ss"))
     sock_disconnected = raw_flag_active(raw, "sock_disconnected", "SOCK_DISCON_ALRT") or raw_alert_mask_has(raw, 16)
     sock_off = raw_flag_active(raw, "sock_off", "SOCK_OFF") or raw_alert_mask_has(raw, 64)
     oxygen_10_av = _to_float(field("oxygen_10_av", "oxta"))
@@ -256,9 +275,9 @@ def normalize_reading(raw: dict[str, Any], device_serial: str) -> OwletReading:
         vitals_timestamp_synthesized=vitals_synth,
         status_recorded_at=status_at,
         status_timestamp_synthesized=status_synth,
-        heart_rate=_to_float(field("heart_rate", "HEART_RATE", "hr")),
-        oxygen_saturation=_to_float(
-            field("oxygen_saturation", "oxygen_level", "OXYGEN_LEVEL", "ox")
+        heart_rate=_plausible(_to_float(field("heart_rate", "HEART_RATE", "hr")), 300),
+        oxygen_saturation=_plausible(
+            _to_float(field("oxygen_saturation", "oxygen_level", "OXYGEN_LEVEL", "ox")), 100
         ),
         battery=_to_float(field("battery", "battery_percentage", "BATT_LEVEL", "bat")),
         battery_minutes=_to_float(field("battery_minutes", "btt", "BATTERY_MINUTES")),
