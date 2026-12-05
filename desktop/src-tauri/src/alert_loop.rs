@@ -34,6 +34,9 @@ pub(crate) struct AppliedState {
     pub(crate) ack_until: Option<Instant>,
     /// When the server last answered; bounds the unreachable warning.
     pub(crate) last_seen: Option<Instant>,
+    /// A restarted server is answering without data while amber/red is held
+    /// (see `held_through_restart`).
+    pub(crate) holding: bool,
 }
 
 /// Alert-thread state behind the armed verdict, keep-awake and watchdog.
@@ -421,9 +424,42 @@ pub(crate) fn unreachable_state(applied: &AppliedState, now: Instant) -> Value {
     })
 }
 
+/// While amber or red is held, a server that answers without knowing anything
+/// (a restarted sidecar: no devices, or a collector still starting, retrying or
+/// needing sign-in) must not clear it. Returns the state to show instead: the
+/// held level as signal lost, until a device reports fresh evidence or
+/// SIGNAL_LOST_WINDOW has passed since the server last reported real data.
+/// Snooze and acknowledge stay the local ones (the new server has lost them).
+pub(crate) fn held_through_restart(applied: &mut AppliedState, state: &Value, now: Instant) -> Option<Value> {
+    let devices = state["devices"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let fresh = devices.iter().any(|d| d["stale"].as_bool() == Some(false));
+    let collector = state["collector_status"].as_str().unwrap_or("ok");
+    let blind = devices.is_empty() || matches!(collector, "starting" | "retrying" | "needs_signin");
+    let server_level = state["level"].as_str().unwrap_or("none");
+    if server_level != "none" || fresh || !(blind || applied.holding) {
+        applied.holding = false;
+        return None;
+    }
+    let mut held = unreachable_state(applied, now);
+    if held["signal_lost"] != json!(true) {
+        applied.holding = false;
+        return None;
+    }
+    applied.holding = true;
+    held["message"] = json!("Dashboard server restarting");
+    held["collector_status"] = state["collector_status"].clone();
+    Some(held)
+}
+
 pub(crate) fn apply_state(app: &AppHandle, state: &Value, generation: u64) {
     let shell = app.state::<Shell>();
     let Some(mut applied) = shell.poll_state(generation) else { return };
+    if let Some(mut held) = held_through_restart(&mut applied, state, Instant::now()) {
+        // last_seen is not refreshed, so the hold stays bounded.
+        held["snooze_seconds"] = json!(shell.snooze_secs());
+        apply_ui(app, &held, &mut applied);
+        return;
+    }
     applied.level = state["level"].as_str().unwrap_or("none").into();
     applied.last_seen = Some(Instant::now());
     applied.snoozed_until = if state["snoozed"].as_bool() == Some(true) {
@@ -564,6 +600,7 @@ mod tests {
                 snoozed_until: Some(now + Duration::from_secs(15)),
                 ack_until: None,
                 last_seen: Some(now),
+                holding: false,
             };
             let state = unreachable_state(&applied, now);
             assert_eq!(state["active_level"], "none");
@@ -583,6 +620,7 @@ mod tests {
             snoozed_until: None,
             ack_until: None,
             last_seen: Some(now),
+            holding: false,
         };
         let just_before = unreachable_state(&applied, now + SIGNAL_LOST_WINDOW - Duration::from_secs(1));
         assert_eq!(just_before["active_level"], "red");
@@ -601,6 +639,7 @@ mod tests {
             snoozed_until: None,
             ack_until: Some(now + Duration::from_secs(120)),
             last_seen: Some(now),
+            holding: false,
         };
         let acked = unreachable_state(&applied, now + Duration::from_secs(60));
         assert_eq!(acked["active_level"], "none");
@@ -764,5 +803,68 @@ mod tests {
         assert_eq!(fired.len(), 1);
         assert_eq!(fired[0].1, "Dashboard server not responding for 3 min.");
         assert!(tracker.on_poll(None, "none", 3, now + Duration::from_secs(300)).is_empty());
+    }
+
+    fn held_red(now: Instant) -> AppliedState {
+        AppliedState {
+            key: "red".into(),
+            level: "red".into(),
+            snoozed_until: None,
+            ack_until: None,
+            last_seen: Some(now),
+            holding: false,
+        }
+    }
+
+    #[test]
+    fn restarted_server_without_devices_does_not_clear_held_red() {
+        let now = Instant::now();
+        let mut applied = held_red(now);
+        let starting = json!({
+            "level": "none", "active_level": "none", "collector_status": "starting", "devices": [],
+        });
+        let held = held_through_restart(&mut applied, &starting, now + Duration::from_secs(4)).expect("held");
+        assert_eq!(held["level"], "red");
+        assert_eq!(held["active_level"], "red");
+        assert_eq!(held["signal_lost"], true);
+        assert!(applied.holding);
+
+        // Collector ok but the sock is still stale: keep holding.
+        let stale = json!({
+            "level": "none", "collector_status": "ok", "devices": [{ "stale": true, "level": "none" }],
+        });
+        assert!(held_through_restart(&mut applied, &stale, now + Duration::from_secs(8)).is_some());
+        // needs_signin / retrying with devices also hold.
+        for status in ["retrying", "needs_signin"] {
+            let s = json!({ "level": "none", "collector_status": status, "devices": [{ "stale": true }] });
+            assert!(held_through_restart(&mut held_red(now), &s, now).is_some());
+        }
+        // Bounded by the signal-lost window since the last real answer.
+        let late = held_through_restart(&mut applied, &starting, now + SIGNAL_LOST_WINDOW);
+        assert!(late.is_none() && !applied.holding);
+    }
+
+    #[test]
+    fn fresh_device_or_server_alert_releases_the_hold() {
+        let now = Instant::now();
+        let mut applied = held_red(now);
+        let starting = json!({ "level": "none", "collector_status": "starting", "devices": [] });
+        assert!(held_through_restart(&mut applied, &starting, now).is_some());
+        let fresh = json!({
+            "level": "none", "collector_status": "ok", "devices": [{ "stale": false, "level": "none" }],
+        });
+        assert!(held_through_restart(&mut applied, &fresh, now).is_none());
+        assert!(!applied.holding);
+
+        let amber = json!({ "level": "amber", "collector_status": "starting", "devices": [] });
+        assert!(held_through_restart(&mut held_red(now), &amber, now).is_none());
+        // A normal answer with stale devices and a healthy collector (the
+        // server's own signal-lost expiry) is not a restart: not held.
+        let expired = json!({ "level": "none", "collector_status": "ok", "devices": [{ "stale": true }] });
+        assert!(held_through_restart(&mut held_red(now), &expired, now).is_none());
+        // Nothing held: nothing to keep.
+        let mut quiet = held_red(now);
+        quiet.level = "none".into();
+        assert!(held_through_restart(&mut quiet, &starting, now).is_none());
     }
 }
