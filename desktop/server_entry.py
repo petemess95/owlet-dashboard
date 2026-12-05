@@ -54,10 +54,13 @@ def main() -> None:
     data_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "owlet-dashboard"
     data_dir.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("DATABASE_PATH", str(data_dir / "owlet.sqlite3"))
-    os.environ.setdefault("HOST", "127.0.0.1")
-    os.environ.setdefault("PORT", str(DESKTOP_PORT))
-    os.environ.setdefault("SEED_DEFAULT_ADMIN", "true")
-    os.environ.setdefault("OWLET_DESKTOP", "1")
+    # Assigned, not defaulted: a stray global HOST/PORT must never move the
+    # sidecar off loopback (desktop mode trusts local requests) or off the
+    # port the shell talks to.
+    os.environ["HOST"] = "127.0.0.1"
+    os.environ["PORT"] = str(DESKTOP_PORT)
+    os.environ["SEED_DEFAULT_ADMIN"] = "true"
+    os.environ["OWLET_DESKTOP"] = "1"
 
     import uvicorn
 

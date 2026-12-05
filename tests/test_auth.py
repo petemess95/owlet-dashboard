@@ -134,6 +134,7 @@ def test_signup_disabled_allows_first_user(app_bundle):
 
 def test_signup_validation_and_login_failures(app_bundle):
     app, *_ = app_bundle
+    app.state.settings.allow_signup = True  # needs sign-ups after the first user
     with client_for(app) as client:
         short = client.post(
             "/auth/signup", data={"email": "a@b.c", "password": "short"}, follow_redirects=False
@@ -152,6 +153,7 @@ def test_signup_validation_and_login_failures(app_bundle):
 
 def test_change_email_and_password(app_bundle):
     app, *_ = app_bundle
+    app.state.settings.allow_signup = True  # needs sign-ups after the first user
     with client_for(app) as client:
         client.post("/auth/signup", data={"email": "parent@example.com", "password": "hunter22"})
 
@@ -426,3 +428,38 @@ def test_hosted_mode_keeps_never_store_promise(app_bundle):
     app, _store, auth = app_bundle
     with client_for(app) as client:
         assert "never stored" in client.get("/login").text
+
+
+# Final release P0-11: safe defaults.
+
+def test_signup_is_off_by_default():
+    from app.config import Settings
+
+    assert Settings(_env_file=None).allow_signup is False
+
+
+def test_desktop_sidecar_ignores_stray_host_and_port(monkeypatch, tmp_path):
+    import importlib.util
+    import os
+    from pathlib import Path
+
+    import uvicorn
+
+    import app.main
+
+    spec = importlib.util.spec_from_file_location(
+        "server_entry", Path(__file__).resolve().parents[1] / "desktop" / "server_entry.py"
+    )
+    server_entry = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(server_entry)
+    for name, value in (("HOST", "0.0.0.0"), ("PORT", "9999"), ("OWLET_DESKTOP", "0"),
+                        ("SEED_DEFAULT_ADMIN", "false"), ("LOCALAPPDATA", str(tmp_path))):
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "owlet.sqlite3"))
+    ran = {}
+    monkeypatch.setattr(uvicorn, "run", lambda _app, **kw: ran.update(kw))
+    monkeypatch.setattr(app.main, "create_app", lambda: object())
+    monkeypatch.setattr(server_entry, "_opt_out_of_power_throttling", lambda: None)
+    server_entry.main()
+    assert (ran["host"], ran["port"]) == ("127.0.0.1", server_entry.DESKTOP_PORT)
+    assert os.environ["OWLET_DESKTOP"] == "1" and os.environ["SEED_DEFAULT_ADMIN"] == "true"

@@ -234,8 +234,10 @@ the window; it reuses an already-running server on port 8877 if one exists).
 
 ## How it fits together
 
-- `server_entry.py` — sidecar entry point; sets desktop defaults (`OWLET_DESKTOP=1`,
+- `server_entry.py` — sidecar entry point; sets desktop mode (`OWLET_DESKTOP=1`,
   `SEED_DEFAULT_ADMIN=true`, DB in `%LOCALAPPDATA%`) and runs uvicorn on `127.0.0.1:8877`.
+  `HOST`, `PORT`, `OWLET_DESKTOP` and `SEED_DEFAULT_ADMIN` are always set, so global
+  environment variables cannot override them; only `DATABASE_PATH` can.
 - `build-sidecar.ps1` — PyInstaller freeze + copy to `src-tauri/binaries/` with the
   target-triple name Tauri requires.
 - `src-tauri/src/main.rs` — spawns the sidecar, waits for the port, opens the window,

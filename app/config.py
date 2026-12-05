@@ -29,7 +29,8 @@ class Settings(BaseSettings):
     port: int = Field(default=8788, alias="PORT")
     owlet_share_token: str | None = Field(default=None, alias="OWLET_SHARE_TOKEN")
     owlet_share_user_email: str | None = Field(default=None, alias="OWLET_SHARE_USER_EMAIL")
-    allow_signup: bool = Field(default=True, alias="ALLOW_SIGNUP")
+    # Off by default: only the first user can sign up (auth_routes._signup_open).
+    allow_signup: bool = Field(default=False, alias="ALLOW_SIGNUP")
     # Seeds an 'admin'/'password' login at startup. Convenience for local/desktop
     # use only - NEVER enable on a publicly reachable deployment.
     seed_default_admin: bool = Field(default=False, alias="SEED_DEFAULT_ADMIN")
