@@ -231,8 +231,10 @@ WIDGET_HTML = r"""<!doctype html>
   var T = window.__TAURI__;
   var invoke = T && T.core && T.core.invoke;
   var $ = function (id) { return document.getElementById(id); };
-  var last = null, lastAt = 0, failed = false, reqSeq = 0;
+  var last = null, lastAt = 0, failed = false, reqSeq = 0, inFlight = false;
+  var startedAt = Date.now();
   var SIGNAL_LOST_SECONDS = 600;
+  var NO_ANSWER_MS = 6000;   // no successful answer for this long counts as failed
   var ARMED_SILENCE_MS = 15000;
   var AWAKE_NOTE_MS = 60000;
   var SERIES_MIN_MS = 30000;
@@ -539,7 +541,8 @@ WIDGET_HTML = r"""<!doctype html>
     var aview = armedView();
     var appCls = "size-" + size;
     renderDots(aview);
-    if (failed) {
+    // A hung server never fails its requests: no answer for NO_ANSWER_MS is a failure too.
+    if (failed || Date.now() - (lastAt || startedAt) > NO_ANSWER_MS) {
       // Mirrors the shell: warn only if an alert was active within the last
       // 10 minutes; otherwise the server is simply down.
       var sinceLast = (Date.now() - lastAt) / 1000;
@@ -659,6 +662,8 @@ WIDGET_HTML = r"""<!doctype html>
 
   function refresh() {
     pollArmed();
+    if (inFlight) return;   // one request at a time, so a timed-out one reports its failure
+    inFlight = true;
     var seq = ++reqSeq;
     var ctrl = typeof AbortController === "function" ? new AbortController() : null;
     var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 4000) : null;
@@ -668,8 +673,8 @@ WIDGET_HTML = r"""<!doctype html>
       signal: ctrl ? ctrl.signal : undefined,
     })
       .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
-      .then(function (j) { if (timer) clearTimeout(timer); if (seq !== reqSeq) return; last = j; lastAt = Date.now(); failed = false; observe(j); render(); })
-      .catch(function () { if (timer) clearTimeout(timer); if (seq !== reqSeq) return; failed = true; render(); });
+      .then(function (j) { inFlight = false; if (timer) clearTimeout(timer); if (seq !== reqSeq) return; last = j; lastAt = Date.now(); failed = false; observe(j); render(); })
+      .catch(function () { inFlight = false; if (timer) clearTimeout(timer); if (seq !== reqSeq) return; failed = true; render(); });
   }
 
   render();
