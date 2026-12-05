@@ -237,18 +237,32 @@ def create_app(
                     logger.exception("Could not start Owlet poller for account_id=%s", account.get("id"))
         elif settings.has_owlet_credentials and not pollers:
             try:
-                accounts_list = await store.list_accounts()
-                default_account_id = (
-                    int(accounts_list[0]["id"])
-                    if accounts_list
-                    else int((await store.create_account(email=settings.owlet_email or ""))["id"])
-                )
-                await store.update_account_profile(
-                    default_account_id,
-                    email=settings.owlet_email or "",
-                    region=settings.owlet_region,
-                    display_name=settings.owlet_email or "Owlet account",
-                )
+                # Bind to the stored account with this email; never take over
+                # another account. Create one only when none matches.
+                env_email = (settings.owlet_email or "").strip()
+                matches = [
+                    a for a in accounts if (a.get("email") or "").strip().lower() == env_email.lower()
+                ]
+                if len(matches) > 1:
+                    logger.warning(
+                        "OWLET_EMAIL matches %d stored accounts (ids %s); not collecting with it",
+                        len(matches), ", ".join(str(a["id"]) for a in matches),
+                    )
+                    return
+                if matches and matches[0].get("status") == "disconnected":
+                    logger.warning(
+                        "OWLET_EMAIL matches account_id=%s, which was disconnected; not collecting with it",
+                        matches[0]["id"],
+                    )
+                    return
+                if matches:
+                    default_account_id = int(matches[0]["id"])
+                else:
+                    default_account_id = int((await store.create_account(
+                        email=env_email,
+                        region=settings.owlet_region,
+                        display_name=env_email or "Owlet account",
+                    ))["id"])
                 poller, client = await create_owlet_poller(
                     store=store,
                     email=settings.owlet_email or "",

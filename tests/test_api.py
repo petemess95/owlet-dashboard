@@ -2870,3 +2870,86 @@ async def test_disconnect_with_unchanged_vitals_time_is_stored_offline(tmp_path,
     app = create_app(store=store, settings=_test_settings(), start_poller=False, auth_store=auth)
     with client_for(app, session) as client:
         assert client.get("/api/widget?hours=24").json()["sock_reporting"] is False
+
+
+# Final release P0-8: OWLET_EMAIL/OWLET_PASSWORD bind to the matching account.
+
+@pytest.fixture
+def env_pollers(monkeypatch):
+    import app.main as main_module
+
+    started: list[int] = []
+
+    class FakePoller:
+        def __init__(self, account_id):
+            self.account_id = account_id
+            self.status = "ok"
+
+        def start(self):
+            started.append(self.account_id)
+
+        async def stop(self):
+            return None
+
+    class FakeClient:
+        async def close(self):
+            return None
+
+    async def fake_create(**kwargs):
+        return FakePoller(kwargs["account_id"]), FakeClient()
+
+    monkeypatch.setattr(main_module, "create_owlet_poller", fake_create)
+    return started
+
+
+async def _start_with_env_credentials(store, email="env@owlet.test"):
+    auth = AuthStore(store.db_path)
+    _, session = await make_user(auth, "owner@example.test")
+    settings = _test_settings(owlet_email=email, owlet_password="pw")
+    app = create_app(store=store, settings=settings, start_poller=True, auth_store=auth)
+    with client_for(app, session):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_env_credentials_bind_to_the_matching_account_only(tmp_path, env_pollers):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    other = await store.create_account(email="other@owlet.test", display_name="Other baby")
+    match = await store.create_account(email="ENV@owlet.test", display_name="Env baby")
+    await _start_with_env_credentials(store)
+    assert env_pollers == [match["id"]]
+    after = await store.get_account(other["id"])
+    assert (after["email"], after["display_name"]) == ("other@owlet.test", "Other baby")
+    assert len(await store.list_accounts()) == 2
+
+
+@pytest.mark.asyncio
+async def test_env_credentials_create_an_account_when_none_matches(tmp_path, env_pollers):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    other = await store.create_account(email="other@owlet.test", display_name="Other baby")
+    await _start_with_env_credentials(store)
+    accounts = await store.list_accounts()
+    assert len(accounts) == 2
+    created = [a for a in accounts if a["id"] != other["id"]][0]
+    assert created["email"] == "env@owlet.test"
+    assert env_pollers == [created["id"]]
+    after = await store.get_account(other["id"])
+    assert (after["email"], after["display_name"]) == ("other@owlet.test", "Other baby")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["duplicate", "disconnected"])
+async def test_env_credentials_do_not_collect_for_ambiguous_or_disconnected_match(tmp_path, env_pollers, case, caplog):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    first = await store.create_account(email="env@owlet.test")
+    if case == "duplicate":
+        await store.create_account(email="env@owlet.test")
+    else:
+        await store.disconnect_account(first["id"])
+    await _start_with_env_credentials(store)
+    assert env_pollers == []
+    assert len(await store.list_accounts()) == (2 if case == "duplicate" else 1)
+    assert "OWLET_EMAIL" in caplog.text
