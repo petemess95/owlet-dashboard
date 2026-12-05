@@ -73,6 +73,14 @@ def _to_bool(value: Any) -> bool:
     return False
 
 
+def _plausible(value: float | None, upper: float) -> float | None:
+    """None for a non-finite value or one above ``upper`` (Owlet sends 255 as a
+    "no reading" sentinel). Zero and below are kept: they mark offline rows."""
+    if value is None or not math.isfinite(value) or value > upper:
+        return None
+    return value
+
+
 def raw_flag_active(raw: dict[str, Any], *names: str) -> bool:
     return any(_to_bool(raw.get(name)) for name in names)
 
@@ -259,9 +267,9 @@ def normalize_reading(raw: dict[str, Any], device_serial: str) -> OwletReading:
         vitals_timestamp_synthesized=vitals_synth,
         status_recorded_at=status_at,
         status_timestamp_synthesized=status_synth,
-        heart_rate=_to_float(field("heart_rate", "HEART_RATE", "hr")),
-        oxygen_saturation=_to_float(
-            field("oxygen_saturation", "oxygen_level", "OXYGEN_LEVEL", "ox")
+        heart_rate=_plausible(_to_float(field("heart_rate", "HEART_RATE", "hr")), 300),
+        oxygen_saturation=_plausible(
+            _to_float(field("oxygen_saturation", "oxygen_level", "OXYGEN_LEVEL", "ox")), 100
         ),
         battery=_to_float(field("battery", "battery_percentage", "BATT_LEVEL", "bat")),
         battery_minutes=_to_float(field("battery_minutes", "btt", "BATTERY_MINUTES")),

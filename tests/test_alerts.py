@@ -1802,3 +1802,31 @@ def test_ss2_fresh_charge_status_still_clears_red():
     t.observe(_ss2_docked(now_at, now_at, BASE + timedelta(seconds=10)), 90, 86, T0 + 20)
     d = t.as_dict(T0 + 20)
     assert t.level == "none" and d["charging"] is True and d["signal_lost"] is False
+
+
+# Final release P0-5: impossible SpO2/HR values are not readings.
+
+@pytest.mark.parametrize("bad", [255, 101, "nan", "inf"])
+def test_impossible_spo2_does_not_count_as_recovery(bad):
+    t = feed(DeviceAlertTracker(1, "AC1"), [80, 80])
+    assert t.level == "red"
+    for i in (2, 3):
+        r = normalize_reading(
+            {"oxygen_saturation": bad, "heart_rate": 130,
+             "timestamp": (BASE + timedelta(seconds=10 * i)).isoformat()},
+            "AC1",
+        )
+        assert r.oxygen_saturation is None
+        t.observe(r, 90, 86, T0 + 10 * i)
+    assert t.level == "red"
+
+
+@pytest.mark.parametrize(("value", "expected"), [(301, None), ("nan", None), (0, 0.0), (130, 130.0)])
+def test_heart_rate_range_check(value, expected):
+    r = normalize_reading({"oxygen_saturation": 97, "heart_rate": value}, "AC1")
+    assert r.heart_rate == expected
+
+
+@pytest.mark.parametrize(("value", "expected"), [(100, 100.0), (0, 0.0), (97.5, 97.5)])
+def test_plausible_spo2_and_offline_zero_are_kept(value, expected):
+    assert normalize_reading({"oxygen_saturation": value}, "AC1").oxygen_saturation == expected
