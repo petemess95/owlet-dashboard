@@ -29,11 +29,16 @@ alarm sound).
 |---|---|---|
 | ![Tonight page](docs/screenshots/tonight.png) | ![Rhythms page](docs/screenshots/rhythms.png) | ![Data workbench](docs/screenshots/data.png) |
 
-| Amber warning over a game | Red alert over a browser |
-|---|---|
-| ![Amber low-oxygen warning shown full screen over a game](docs/screenshots/alert-amber.png) | ![Red low-oxygen alert shown full screen over a web browser](docs/screenshots/alert-red.png) |
+### Desktop alert overlays (v0.2.2 — Ambient Horizon)
 
-The alert pictures are mock-ups: the real desktop overlay page drawn over a made-up game and web page. On screen it flashes about once a second. Not a medical alarm.
+| Amber warning — low oxygen | Red alert — low oxygen |
+|---|---|
+| ![Amber low-oxygen warning in the v0.2.2 desktop app](docs/screenshots/alert-amber.png) | ![Red low-oxygen alert in the v0.2.2 desktop app](docs/screenshots/alert-red.png) |
+
+These captures show the v0.2.2 desktop overlay with synthetic readings against a dark
+background, during the lit phase of its once-per-second flash. Click anywhere to snooze
+for the configured duration (15 seconds shown), or use “I'm checking” to acknowledge.
+Not a medical alarm.
 
 Screenshots use made-up demo data.
 
