@@ -152,7 +152,9 @@ def _extract_raw_timestamp(raw: dict[str, Any]) -> Any | None:
     if isinstance(rtv, dict) and rtv.get("data_updated_at") not in (None, ""):
         return rtv["data_updated_at"]
 
-    for group in (_V2_VITALS_TIMESTAMP_KEYS, _V2_STATUS_TIMESTAMP_KEYS):
+    # Smart Sock 2: the row is dated by its oxygen sample, so a MOVEMENT or
+    # SLEEP_STATE update upserts the same row instead of counting it again.
+    for group in (_V2_OXYGEN_TIMESTAMP_KEYS, _V2_VITALS_TIMESTAMP_KEYS, _V2_STATUS_TIMESTAMP_KEYS):
         candidates: list[Any] = []
         for key in group:
             prop = raw.get(key)
@@ -180,6 +182,12 @@ def _prop_timestamp(raw: dict[str, Any], keys: tuple[str, ...]) -> tuple[datetim
             if not synth:
                 parsed.append(dt)
     return (max(parsed), False) if parsed else None
+
+
+def newest_status_timestamp(raw: dict[str, Any]) -> datetime | None:
+    """Newest trusted data_updated_at over the sock status properties."""
+    found = _prop_timestamp(raw, _V2_STATUS_TIMESTAMP_KEYS)
+    return found[0] if found else None
 
 
 def _measurement_timestamps(
@@ -252,7 +260,7 @@ def normalize_reading(raw: dict[str, Any], device_serial: str) -> OwletReading:
     (vitals_at, vitals_synth), (status_at, status_synth) = _measurement_timestamps(
         raw, recorded_at, timestamp_synthesized
     )
-    sleep_state = field("sleep_state", "SLEEP_STATE", "ss")
+    sleep_state = _scalar(field("sleep_state", "SLEEP_STATE", "ss"))
     sock_disconnected = raw_flag_active(raw, "sock_disconnected", "SOCK_DISCON_ALRT") or raw_alert_mask_has(raw, 16)
     sock_off = raw_flag_active(raw, "sock_off", "SOCK_OFF") or raw_alert_mask_has(raw, 64)
     oxygen_10_av = _to_float(field("oxygen_10_av", "oxta"))

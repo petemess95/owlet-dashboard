@@ -10,7 +10,7 @@ from typing import Any
 import aiosqlite
 
 from app.analytics import duration_cap
-from app.models import OwletReading, raw_alert_mask_has, raw_flag_active
+from app.models import OwletReading, newest_status_timestamp, raw_alert_mask_has, raw_flag_active
 from app.notifications import NotificationEvent, extract_notifications
 from app.oxygen_challenges import challenge_analysis, parse_time, reading_in_any_period
 from app.quality import FrozenVitalsDetector, is_offline_reading
@@ -762,57 +762,72 @@ class ReadingStore:
                 )
                 existing_row = await cursor.fetchone()
                 if existing_row is not None and not is_offline_reading(self._row_to_reading(existing_row)):
-                    await self._insert_notification_rows(db, reading, account_id=account_id)
-                    await db.commit()
-                    existing_preserved = True
-                else:
-                    existing_preserved = False
-            else:
-                existing_preserved = False
+                    # Keep the live row, and store the transition at its own
+                    # time instead of dropping it: the newest status-property
+                    # time when that is later and free, else the receipt time.
+                    reading, recorded_at_iso = await self._offline_collision_time(db, reading, account_id)
 
-            if not existing_preserved:
-                await db.execute(
-                    """
-                    INSERT INTO readings (
-                        account_id, device_serial, recorded_at, heart_rate, oxygen_saturation, battery,
-                        movement, sleep_state, skin_temperature, raw_json,
-                        battery_minutes, movement_bucket, oxygen_10_av, signal_strength, charging
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(account_id, device_serial, recorded_at) DO UPDATE SET
-                        heart_rate=excluded.heart_rate,
-                        oxygen_saturation=excluded.oxygen_saturation,
-                        battery=excluded.battery,
-                        movement=excluded.movement,
-                        sleep_state=excluded.sleep_state,
-                        skin_temperature=excluded.skin_temperature,
-                        raw_json=excluded.raw_json,
-                        battery_minutes=excluded.battery_minutes,
-                        movement_bucket=excluded.movement_bucket,
-                        oxygen_10_av=excluded.oxygen_10_av,
-                        signal_strength=excluded.signal_strength,
-                        charging=excluded.charging
-                    """,
-                    (
-                        account_id,
-                        reading.device_serial,
-                        recorded_at_iso,
-                        reading.heart_rate,
-                        reading.oxygen_saturation,
-                        reading.battery,
-                        reading.movement,
-                        reading.sleep_state,
-                        reading.skin_temperature,
-                        json.dumps(slim, default=str),
-                        reading.battery_minutes,
-                        reading.movement_bucket,
-                        reading.oxygen_10_av,
-                        reading.signal_strength,
-                        1 if reading.charging else 0,
-                    ),
-                )
-                await self._insert_notification_rows(db, reading, account_id=account_id)
-                await db.commit()
+            await db.execute(
+                """
+                INSERT INTO readings (
+                    account_id, device_serial, recorded_at, heart_rate, oxygen_saturation, battery,
+                    movement, sleep_state, skin_temperature, raw_json,
+                    battery_minutes, movement_bucket, oxygen_10_av, signal_strength, charging
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, device_serial, recorded_at) DO UPDATE SET
+                    heart_rate=excluded.heart_rate,
+                    oxygen_saturation=excluded.oxygen_saturation,
+                    battery=excluded.battery,
+                    movement=excluded.movement,
+                    sleep_state=excluded.sleep_state,
+                    skin_temperature=excluded.skin_temperature,
+                    raw_json=excluded.raw_json,
+                    battery_minutes=excluded.battery_minutes,
+                    movement_bucket=excluded.movement_bucket,
+                    oxygen_10_av=excluded.oxygen_10_av,
+                    signal_strength=excluded.signal_strength,
+                    charging=excluded.charging
+                """,
+                (
+                    account_id,
+                    reading.device_serial,
+                    recorded_at_iso,
+                    reading.heart_rate,
+                    reading.oxygen_saturation,
+                    reading.battery,
+                    reading.movement,
+                    reading.sleep_state,
+                    reading.skin_temperature,
+                    json.dumps(slim, default=str),
+                    reading.battery_minutes,
+                    reading.movement_bucket,
+                    reading.oxygen_10_av,
+                    reading.signal_strength,
+                    1 if reading.charging else 0,
+                ),
+            )
+            await self._insert_notification_rows(db, reading, account_id=account_id)
+            await db.commit()
         await self._maybe_update_device_snapshot(reading, account_id)
+
+    async def _offline_collision_time(
+        self, db: aiosqlite.Connection, reading: OwletReading, account_id: int
+    ) -> tuple[OwletReading, str]:
+        """New row time for an offline reading whose time is a live row's."""
+        row_at = reading.recorded_at
+        row_at = row_at.replace(tzinfo=UTC) if row_at.tzinfo is None else row_at.astimezone(UTC)
+        now = datetime.now(UTC)
+        at = now
+        status_at = newest_status_timestamp(reading.raw or {})
+        if status_at is not None and row_at < status_at <= now:
+            cursor = await db.execute(
+                "SELECT 1 FROM readings WHERE account_id = ? AND device_serial = ? AND recorded_at = ?",
+                (account_id, reading.device_serial, status_at.isoformat()),
+            )
+            if await cursor.fetchone() is None:
+                at = status_at
+        moved = reading.model_copy(update={"recorded_at": at, "timestamp_synthesized": at is now})
+        return moved, at.isoformat()
 
     async def _maybe_update_device_snapshot(self, reading: OwletReading, account_id: int) -> None:
         """Keep one full copy of the device payload per sock, re-written only

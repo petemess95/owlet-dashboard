@@ -2810,3 +2810,63 @@ async def test_window_around_offset_time(tmp_path):
         ).json()
 
     assert [r["oxygen_saturation"] for r in rows] == [93]
+
+
+# Final release P0-4: SS2 row time, offline rows that collide, sleep_state.
+
+def _ss2_payload(o2_at: datetime, move_at: datetime, **extra):
+    return {
+        "OXYGEN_LEVEL": {"value": 97, "data_updated_at": o2_at.isoformat()},
+        "HEART_RATE": {"value": 130, "data_updated_at": o2_at.isoformat()},
+        "MOVEMENT": {"value": 3, "data_updated_at": move_at.isoformat()},
+        "SLEEP_STATE": {"value": 8, "data_updated_at": move_at.isoformat()},
+        **extra,
+    }
+
+
+@pytest.mark.asyncio
+async def test_ss2_movement_only_updates_store_one_row(tmp_path):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    account_id = await _default_account_id(store)
+    o2_at = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=5)
+    for i in range(3):
+        r = normalize_reading(_ss2_payload(o2_at, o2_at + timedelta(seconds=5 * (i + 1))), "AC123")
+        assert r.recorded_at == o2_at
+        await store.insert_reading(r, account_id=account_id)
+    rows = await store.get_readings(hours=None, account_ids=[account_id])
+    assert len(rows) == 1 and rows[0].recorded_at == o2_at
+
+
+def test_ss2_sleep_state_is_stored_as_scalar():
+    now = datetime.now(UTC)
+    assert normalize_reading(_ss2_payload(now, now), "AC123").sleep_state == "8"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_dated", [True, False])
+async def test_disconnect_with_unchanged_vitals_time_is_stored_offline(tmp_path, status_dated):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    account_id = await _default_account_id(store)
+    at = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=2)
+    rtv = {"value": '{"ox": 97, "hr": 130}', "data_updated_at": at.isoformat()}
+    await store.insert_reading(normalize_reading({"REAL_TIME_VITALS": rtv}, "AC123"), account_id=account_id)
+    discon_at = at + timedelta(seconds=20)
+    flag = {"value": 1, "data_updated_at": discon_at.isoformat()} if status_dated else {"value": 1}
+    offline = normalize_reading({"REAL_TIME_VITALS": rtv, "SOCK_DISCON_ALRT": flag}, "AC123")
+    assert offline.recorded_at == at  # same row time as the live reading
+    await store.insert_reading(offline, account_id=account_id)
+
+    rows = await store.get_readings(hours=None, account_ids=[account_id])
+    assert len(rows) == 2
+    assert rows[0].recorded_at == at and rows[0].sock_disconnected is False
+    assert rows[1].sock_disconnected is True and rows[1].recorded_at > at
+    if status_dated:
+        assert rows[1].recorded_at == discon_at
+
+    auth = AuthStore(store.db_path)
+    _user, session = await make_user(auth, "owner@example.test")
+    app = create_app(store=store, settings=_test_settings(), start_poller=False, auth_store=auth)
+    with client_for(app, session) as client:
+        assert client.get("/api/widget?hours=24").json()["sock_reporting"] is False

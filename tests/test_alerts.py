@@ -1619,7 +1619,7 @@ def test_ss2_movement_update_does_not_refresh_stale_oxygen():
     old = BASE - timedelta(minutes=60)
     for i in range(2):
         r = _ss2(old, BASE + timedelta(seconds=10 * i))
-        assert r.recorded_at == BASE + timedelta(seconds=10 * i)  # row time unchanged
+        assert r.recorded_at == old  # P0-4: the row is dated by its oxygen sample
         t.observe(r, 90, 86, T0 + 10 * i)
     d = t.as_dict(T0 + 10)
     assert t.level == "none" and d["level"] == "none"
