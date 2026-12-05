@@ -1717,3 +1717,47 @@ def test_never_seen_sock_appears_stale_in_alert_state():
     assert devices["AC2"]["level"] == "none" and devices["AC2"]["read_failures"] == 0
     m.forget_device(1, "AC2")
     assert [d["device_serial"] for d in m.state(1, [1], True, T0)["devices"]] == ["AC1"]
+
+
+# Final release P0-2: alarm flags come from the raw Ayla property, not the
+# SDK's bool(value), which turns the string "0" into True.
+
+async def _client_reading(raw_value, keys=("CRIT_OX_ALRT", "LOW_OX_ALRT", "SOCK_OFF", "SOCK_DISCON_ALRT")):
+    from types import SimpleNamespace
+
+    from app.owlet_client import OwletClient
+
+    sdk_bool = bool(raw_value)  # what pyowletapi.const.PROPERTIES does
+    sdk_names = {"CRIT_OX_ALRT": "critical_oxygen_alert", "LOW_OX_ALRT": "low_oxygen_alert",
+                 "SOCK_OFF": "sock_off", "SOCK_DISCON_ALRT": "sock_disconnected"}
+    props = {"oxygen_saturation": 98, "heart_rate": 130}
+    props.update({sdk_names[key]: sdk_bool for key in keys})
+    raw = {key: {"value": raw_value, "data_updated_at": BASE.isoformat()} for key in keys}
+    raw["REAL_TIME_VITALS"] = {"value": '{"ox": 98, "hr": 130}', "data_updated_at": BASE.isoformat()}
+
+    async def update_properties():
+        return {"properties": props, "raw_properties": raw}
+
+    client = OwletClient(email="a@b.c", password="pw", region="world")
+    try:
+        return await client._read_sock(SimpleNamespace(serial="AC1", update_properties=update_properties))
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_string_zero_alarm_flags_do_not_raise_red():
+    r = await _client_reading("0")
+    assert r.sock_off is False and r.sock_disconnected is False
+    t = DeviceAlertTracker(1, "AC1")
+    t.observe(r, 90, 86, T0)
+    assert t.level == "none"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_value", [1, "1"])
+async def test_raw_crit_flag_one_raises_red(raw_value):
+    r = await _client_reading(raw_value, keys=("CRIT_OX_ALRT",))
+    t = DeviceAlertTracker(1, "AC1")
+    t.observe(r, 90, 86, T0)
+    assert t.level == "red"
