@@ -72,7 +72,7 @@
       const BUCKET_MS = BUCKET_SEC * 1000;
       const covered = new Set();
       buckets.forEach(row => {
-        if (measuredSec(row) > 0) covered.add(Math.floor(Date.parse(row.bucket_start) / BUCKET_MS));
+        if (row.measured_seconds > 0) covered.add(Math.floor(Date.parse(row.bucket_start) / BUCKET_MS));
       });
       const startMs = win.start.getTime();
       const endMs = Math.min(win.end.getTime(), win.inProgress ? Date.now() : Infinity);
@@ -86,13 +86,6 @@
       if (gapStart != null && endMs > gapStart) gaps.push({ start: gapStart, end: endMs });
       return gaps.map(g => ({ start: new Date(g.start), end: new Date(g.end), sec: (g.end - g.start) / 1000 }));
     }
-    // Seconds a rollup row was actually measured; older servers sent no
-    // measured_seconds, so fall back to the bucket for rows with oxygen.
-    function measuredSec(row) {
-      if (row.measured_seconds != null) return row.measured_seconds;
-      return row.avg_oxygen_saturation != null ? BUCKET_SEC : 0;
-    }
-
     function nightStats(buckets, win) {
       let sleep = 0, deep = 0, awake = 0, covered = 0;
       let o2sum = 0, o2n = 0, hrSum = 0, hrN = 0, minO2 = null, minO2At = null;
@@ -100,7 +93,7 @@
         sleep += row.sleep_seconds || 0;
         deep += row.deep_sleep_seconds || 0;
         awake += row.awake_seconds || 0;
-        covered += measuredSec(row);
+        covered += row.measured_seconds;
         if (row.avg_oxygen_saturation != null) { o2sum += row.avg_oxygen_saturation; o2n++; }
         if (row.avg_heart_rate != null) { hrSum += row.avg_heart_rate; hrN++; }
         if (row.min_oxygen_saturation != null && (minO2 === null || row.min_oxygen_saturation < minO2)) {
@@ -121,16 +114,12 @@
 
     function dipEvents(buckets) {
       // A "dip" groups adjacent 5m buckets whose floor fell under the warning
-      // tier — but the
-      // bucket span wildly overstates a blip, so we carry the actual seconds
-      // bucket over-reports, so we take the seconds actually spent under it
-      // (low_oxygen_seconds) and report THAT.
+      // tier and sums the measured time spent below that threshold.
       const dips = [];
       let current = null;
       buckets.forEach(row => {
         const low = row.min_oxygen_saturation != null && row.min_oxygen_saturation < O2.warn;
         if (low) {
-          const lowSec = row.low_oxygen_seconds != null ? row.low_oxygen_seconds : BUCKET_SEC;
           if (!current) {
             current = { start: new Date(row.bucket_start), min: row.min_oxygen_saturation,
                         minAt: new Date(row.bucket_start), lowSec: 0 };
@@ -138,7 +127,7 @@
             current.min = row.min_oxygen_saturation;
             current.minAt = new Date(row.bucket_start);
           }
-          current.lowSec += lowSec;
+          current.lowSec += row.low_oxygen_seconds;
           current.end = new Date(new Date(row.bucket_start).getTime() + BUCKET_SEC * 1000);
         } else if (current) { dips.push(current); current = null; }
       });
