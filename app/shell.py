@@ -12,7 +12,6 @@ TABS = [
     ("now", "Today", "/", "•"),
     ("night", "Tonight", "/night", "☾"),
     ("rhythms", "Rhythms", "/rhythms", "▦"),
-    ("data", "Data", "/data", "≡"),
 ]
 
 # Runs before first paint so the page never flashes the wrong theme.
@@ -409,7 +408,6 @@ def render_shell(
         <button type="button" data-span="360">6h</button>
       </div>
       <div class="focus-charts" id="focusCharts"></div>
-      <a id="focusDataLink" class="focus-link" href="/data">Open in the Data workbench →</a>
     </div>
   </div>
   <div id="settingsBackdrop" class="focus-backdrop" hidden>

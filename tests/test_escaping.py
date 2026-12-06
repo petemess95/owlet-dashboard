@@ -22,9 +22,6 @@ def _src(name: str) -> str:
     ("page", "expected"),
     [
         ("shell.js", "escapeHtml(a.display_name || a.email)"),
-        ("data.js", "${esc(label)}${esc(status)}</option>"),
-        ("data.js", "${esc(item.label || 'Oxygen challenge')}"),
-        ("data.js", "${esc(label)}</option>"),
         ("night.js", "<b>${esc(deviceName)}</b>"),
         ("rhythms.js", "esc(name) + '’s'"),
         ("rhythms.js", "<em>${esc(deviceName)}’s</em>"),
@@ -39,7 +36,7 @@ def test_no_raw_name_or_label_interpolation_left():
         r"\$\{(?:deviceName|name|label|item\.label|a\.display_name)\b[^}]*\}"
         r"|\+ \(a\.display_name"
     )
-    for page in ("shell.js", "data.js", "night.js", "rhythms.js"):
+    for page in ("shell.js", "night.js", "rhythms.js"):
         hits = [line for line in _src(page).splitlines() if "innerHTML" in line or "<option" in line]
         # The challenge summary's mini cards use constant labels.
         hits = [h for h in hits if 'class="mini"' not in h]
@@ -47,7 +44,7 @@ def test_no_raw_name_or_label_interpolation_left():
 
 
 def test_escape_helpers_cover_markup_characters():
-    for page in ("data.js", "night.js", "rhythms.js"):
+    for page in ("night.js", "rhythms.js"):
         helper = next(line for line in _src(page).splitlines() if "const esc = " in line)
         for char, entity in (("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"), ('"', "&quot;")):
             assert char in helper and entity in helper, (page, char)

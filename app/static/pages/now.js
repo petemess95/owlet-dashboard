@@ -1161,7 +1161,7 @@
           <span>${fmtClock(d.start)}</span>
           <span class="mut">${underText(d)}</span>
           <b class="dip-low${d.min < O2.critical ? ' deep' : ''}">low ${Math.round(d.min)}%</b>
-          <a href="/data?focus=${encodeURIComponent(new Date(d.minAt.getTime() + 150000).toISOString())}&span=45&label=${encodeURIComponent('Dip to ' + Math.round(d.min) + '%')}">inspect →</a>
+          <a href="/?focus=${encodeURIComponent(new Date(d.minAt.getTime() + 150000).toISOString())}&span=45&label=${encodeURIComponent('Dip to ' + Math.round(d.min) + '%')}">inspect →</a>
         </div>`).join('');
       openSheet('O₂ dips today', rows +
         `<p class="note">"Under" is the actual time below ${O2.warn}% — a momentary blip counts its seconds, not its whole 5-minute bucket. "Inspect" opens the raw data at that moment.</p>`);
@@ -1359,7 +1359,6 @@
 
       const segButtons = SPANS.map(s =>
         `<button type="button" data-span="${s.ms}" class="${s.ms === msState.spanMs ? 'active' : ''}">${s.label}</button>`).join('');
-      const focusIso = new Date(msState.center ?? (t1 - msState.spanMs / 2)).toISOString();
       openSheet(metric.label,
         `<div class="ms-top">
           <div class="ms-value" id="msValue">—<small> ${metric.unit}</small></div>
@@ -1373,8 +1372,7 @@
           <div class="ms-xline" id="msX" hidden></div>
         </div>
         <div class="ms-axis"><span>${fmtClock(new Date(t0))}</span><span>${msState.center == null ? 'now' : fmtClock(new Date(t1))}</span></div>
-        ${stats}${dips}
-        <a class="ms-link" data-workbench href="/data?focus=${encodeURIComponent(focusIso)}&span=${Math.round(msState.spanMs / 60000)}">Open in the Data workbench →</a>`);
+        ${stats}${dips}`);
 
       el('msSeg').addEventListener('click', event => {
         const span = event.target.dataset && event.target.dataset.span;
@@ -1854,10 +1852,8 @@
           + (dipsToday ? `<small>below ${O2.warn}%</small>` : ''))
         + feedRow);
 
-      // --- below the grid: tonight prep (daytime only) and the Data door -------
-      setHtml(el('belowHero'), `${prepCardMarkup()}
-        <a class="door card tcard" href="/data"><b>The raw data →</b>
-          <span>Full charts, tables, exports: every reading behind these numbers.</span></a>`);
+      // --- below the grid: tonight prep (daytime only) ------------------------
+      setHtml(el('belowHero'), prepCardMarkup());
     }
 
     // One listener for everything that opens a detail sheet (rows, sessions, + feed).

@@ -7,7 +7,6 @@ import json
 import logging
 import math
 import re
-import secrets
 import time
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
@@ -55,8 +54,7 @@ from app.analytics import (
 from app.auth_routes import current_user, require_user
 from app.auth_routes import router as auth_router
 from app.auth_store import AuthStore
-from app.config import Settings, valid_share_token
-from app.dashboard import render_dashboard
+from app.config import Settings
 from app.night_page import render_night_page
 from app.now_page import render_now_page
 from app.owlet_client import OwletClient
@@ -76,8 +74,6 @@ _FONT_NAME = re.compile(r"[a-z0-9-]+\.woff2")
 # Page CSS/JS moved out of the Python page modules (app/static/pages/).
 _PAGE_ASSET = re.compile(r"[a-z0-9_-]+\.(css|js)")
 _PAGE_ASSET_TYPES = {"css": "text/css", "js": "application/javascript; charset=utf-8"}
-# Pinned chart libraries (app/static/vendor/README.md), served instead of a CDN.
-_VENDOR_FILES = frozenset({"chart.umd.min.js", "hammer.min.js", "chartjs-plugin-zoom.min.js"})
 JSON_BODY = Body(default_factory=dict)
 # The desktop sidecar is only ever addressed by loopback names; anything
 # else is a DNS-rebinding page and must not inherit desktop's implicit admin.
@@ -175,14 +171,9 @@ def create_app(
     auth_store: AuthStore | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
-    if settings.owlet_share_token and valid_share_token(settings.owlet_share_token) is None:
-        logger.warning(
-            "OWLET_SHARE_TOKEN is blank, too short, or uses a placeholder value; anonymous sharing is disabled"
-        )
     store = store or ReadingStore(settings.database_path)
     auth_store = auth_store or AuthStore(settings.database_path)
     state: dict[str, object] = {"store": store}
-    share_warned: set[str] = set()
     rollup_cache: dict[tuple, tuple[float, dict]] = {}
     account_lock = asyncio.Lock()
 
@@ -314,14 +305,6 @@ def create_app(
     app.include_router(auth_router)
 
     @app.middleware("http")
-    async def share_guard(request: Request, call_next):
-        if request.url.path.startswith("/share/"):
-            if _share_path_is_authorized(request.url.path, settings.owlet_share_token):
-                return await call_next(request)
-            return Response(status_code=404)
-        return await call_next(request)
-
-    @app.middleware("http")
     async def desktop_origin_guard(request: Request, call_next):
         # The shell sends no Origin. Browser/widget POSTs come from the local
         # sidecar; other origins must never inherit desktop's implicit admin.
@@ -351,14 +334,9 @@ def create_app(
         return HTMLResponse(render_now_page())
 
     @app.get("/data")
-    async def data_workbench(request: Request):
-        user = await current_user(request)
-        if user is None:
-            return RedirectResponse("/login", status_code=303)
-        accounts = await store.list_accounts(user_id=user["id"])
-        if not any(a.get("status") != "disconnected" for a in accounts):
-            return RedirectResponse("/", status_code=303)
-        return HTMLResponse(render_dashboard())
+    async def legacy_data_redirect(request: Request) -> RedirectResponse:
+        target = f"/?{request.url.query}" if "focus" in request.query_params else "/"
+        return RedirectResponse(target, status_code=303)
 
     @app.get("/night")
     async def night_report(request: Request):
@@ -437,17 +415,6 @@ def create_app(
             headers={"Cache-Control": "no-cache"},
         )
 
-    @app.get("/static/vendor/{name}")
-    async def vendor_asset(name: str) -> FileResponse:
-        # Public like /fonts: library code only. Exact allow-list, so no traversal.
-        if name not in _VENDOR_FILES:
-            raise HTTPException(status_code=404)
-        return FileResponse(
-            STATIC_DIR / "vendor" / name,
-            media_type="application/javascript; charset=utf-8",
-            headers={"Cache-Control": "public, max-age=86400"},
-        )
-
     @app.get("/logo.svg")
     async def logo() -> FileResponse:
         return FileResponse(
@@ -474,11 +441,6 @@ def create_app(
             headers={"Cache-Control": "public, max-age=86400"},
         )
 
-    @app.get("/share/{token}", response_class=HTMLResponse)
-    async def shared_dashboard(token: str = Path(min_length=20)) -> str:
-        _require_share_token(token, settings)
-        return render_dashboard(api_base=f"/share/{token}", share_mode=True)
-
     @app.get("/api/health")
     async def health(request: Request) -> dict[str, object]:
         payload = {
@@ -491,16 +453,6 @@ def create_app(
         if await current_user(request) is not None:
             payload["database_path"] = str(settings.database_path)
         return payload
-
-    @app.get("/share/{token}/api/health")
-    async def shared_health(token: str = Path(min_length=20)) -> dict[str, object]:
-        _require_share_token(token, settings)
-        return {
-            "ok": True,
-            "collecting": bool(state.get("pollers")),
-            "has_credentials": False,
-            "database_path": "shared read-only view",
-        }
 
     @app.get("/api/me")
     async def me(user: dict = Depends(require_user)):
@@ -555,34 +507,6 @@ def create_app(
         if account not in owned:
             raise HTTPException(status_code=404, detail="Not found")
         return [account]
-
-    async def _share_scope() -> list[int] | None:
-        """Accounts a share link may show. None = all (only before any user exists)."""
-        email = (settings.owlet_share_user_email or "").strip()
-        if email:
-            owner = await auth_store.get_user_by_email(email)
-            if owner is None:
-                if "no-owner" not in share_warned:
-                    share_warned.add("no-owner")
-                    logger.warning(
-                        "OWLET_SHARE_USER_EMAIL=%s matches no user; share link disabled", email
-                    )
-                raise HTTPException(status_code=404)
-            user_id = int(owner["id"])
-        else:
-            ids = await auth_store.list_user_ids(limit=2)
-            if not ids:
-                return None
-            if len(ids) > 1:
-                if "several-users" not in share_warned:
-                    share_warned.add("several-users")
-                    logger.warning(
-                        "OWLET_SHARE_TOKEN is set but this server has several users; set "
-                        "OWLET_SHARE_USER_EMAIL to choose whose data the share link shows"
-                    )
-                raise HTTPException(status_code=404)
-            user_id = ids[0]
-        return [int(a["id"]) for a in await store.list_accounts(user_id=user_id)]
 
     async def _stop_account_pollers(account_id: int) -> None:
         live = state.setdefault("pollers", [])  # type: ignore[union-attr]
@@ -755,12 +679,6 @@ def create_app(
     ):
         return {"devices": await store.list_devices(account_ids=await _scope(user, account))}
 
-    @app.get("/share/{token}/api/devices")
-    async def shared_devices(token: str = Path(min_length=20)):
-        _require_share_token(token, settings)
-        ids = await _share_scope()
-        return {"devices": await store.list_devices(account_ids=ids)}
-
     @app.get("/api/device-info")
     async def device_info(
         account: int | None = Query(default=None, ge=1),
@@ -857,20 +775,6 @@ def create_app(
             },
         )
 
-    @app.get("/share/{token}/api/readings")
-    async def shared_readings(
-        token: str = Path(min_length=20),
-        hours: int | None = Query(default=None, ge=1, le=24 * 365),
-        limit: int = Query(default=5000, ge=1, le=100_000),
-        device: str | None = Query(default=None),
-    ):
-        _require_share_token(token, settings)
-        ids = await _share_scope()
-        rows = await store.get_analysis_readings(
-            hours=hours, limit=limit, device_serial=device, account_ids=ids
-        )
-        return [_reading_response(row) for row in rows]
-
     @app.get("/api/summary")
     async def summary(
         hours: int | None = Query(default=None, ge=1, le=24 * 365),
@@ -882,16 +786,6 @@ def create_app(
             hours=hours, device_serial=device, account_ids=await _scope(user, account)
         )
 
-    @app.get("/share/{token}/api/summary")
-    async def shared_summary(
-        token: str = Path(min_length=20),
-        hours: int | None = Query(default=None, ge=1, le=24 * 365),
-        device: str | None = Query(default=None),
-    ):
-        _require_share_token(token, settings)
-        ids = await _share_scope()
-        return await store.get_summary(hours=hours, device_serial=device, account_ids=ids)
-
     @app.get("/api/insights")
     async def insights(
         hours: int | None = Query(default=None, ge=1, le=24 * 365),
@@ -901,21 +795,6 @@ def create_app(
     ):
         ids = await _scope(user, account)
         rows = await store.get_analysis_readings(hours=hours, limit=100_000, device_serial=device, account_ids=ids)
-        rows = await store.exclude_challenge_readings(rows, account_ids=ids)
-        cap = await _duration_cap_for(ids)
-        return await asyncio.to_thread(build_insights, rows, max_gap_seconds=cap)
-
-    @app.get("/share/{token}/api/insights")
-    async def shared_insights(
-        token: str = Path(min_length=20),
-        hours: int | None = Query(default=None, ge=1, le=24 * 365),
-        device: str | None = Query(default=None),
-    ):
-        _require_share_token(token, settings)
-        ids = await _share_scope()
-        rows = await store.get_analysis_readings(
-            hours=hours, limit=100_000, device_serial=device, account_ids=ids
-        )
         rows = await store.exclude_challenge_readings(rows, account_ids=ids)
         cap = await _duration_cap_for(ids)
         return await asyncio.to_thread(build_insights, rows, max_gap_seconds=cap)
@@ -1003,27 +882,6 @@ def create_app(
                 rollup_cache.pop(next(iter(rollup_cache)))
         return JSONResponse(payload, headers={"Cache-Control": "private, max-age=30"})
 
-    @app.get("/share/{token}/api/rollups")
-    async def shared_rollups(
-        token: str = Path(min_length=20),
-        bucket: Literal["5m", "15m", "30m", "hour", "6h", "12h", "day"] = Query(default="hour"),
-        hours: int | None = Query(default=None, ge=1, le=24 * 365),
-        device: str | None = Query(default=None),
-    ):
-        _require_share_token(token, settings)
-        ids = await _share_scope()
-        rows = await store.get_analysis_readings(
-            hours=hours, limit=300_000, device_serial=device, account_ids=ids
-        )
-        rows = await store.exclude_challenge_readings(rows, account_ids=ids)
-        return {
-            "bucket": bucket,
-            "rollups": await asyncio.to_thread(
-                build_rollups, rows, bucket=bucket, max_gap_seconds=await _duration_cap_for(ids)
-            ),
-        }
-
-
     @app.get("/api/notifications")
     async def notifications(
         hours: int | None = Query(default=None, ge=1, le=24 * 365),
@@ -1041,20 +899,6 @@ def create_app(
             account_ids=await _scope(user, account),
         )
 
-    @app.get("/share/{token}/api/notifications")
-    async def shared_notifications(
-        token: str = Path(min_length=20),
-        hours: int | None = Query(default=None, ge=1, le=24 * 365),
-        limit: int = Query(default=50, ge=1, le=500),
-        offset: int = Query(default=0, ge=0),
-        device: str | None = Query(default=None),
-    ):
-        _require_share_token(token, settings)
-        ids = await _share_scope()
-        return await store.get_notifications(
-            hours=hours, limit=limit, offset=offset, device_serial=device, account_ids=ids
-        )
-
     @app.get("/api/oxygen-challenges")
     async def oxygen_challenges(
         hours: int | None = Query(default=None, ge=1, le=24 * 365),
@@ -1070,20 +914,6 @@ def create_app(
             offset=offset,
             device_serial=device,
             account_ids=await _scope(user, account),
-        )
-
-    @app.get("/share/{token}/api/oxygen-challenges")
-    async def shared_oxygen_challenges(
-        token: str = Path(min_length=20),
-        hours: int | None = Query(default=None, ge=1, le=24 * 365),
-        limit: int = Query(default=100, ge=1, le=500),
-        offset: int = Query(default=0, ge=0),
-        device: str | None = Query(default=None),
-    ):
-        _require_share_token(token, settings)
-        ids = await _share_scope()
-        return await store.get_oxygen_challenges(
-            hours=hours, limit=limit, offset=offset, device_serial=device, account_ids=ids
         )
 
     @app.post("/api/oxygen-challenges")
@@ -1126,18 +956,6 @@ def create_app(
             return await store.get_oxygen_challenge(
                 challenge_id, account_ids=await _scope(user, None)
             )
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Challenge not found") from exc
-
-    @app.get("/share/{token}/api/oxygen-challenges/{challenge_id}")
-    async def shared_oxygen_challenge(
-        token: str = Path(min_length=20),
-        challenge_id: int = Path(ge=1),
-    ):
-        _require_share_token(token, settings)
-        ids = await _share_scope()
-        try:
-            return await store.get_oxygen_challenge(challenge_id, account_ids=ids)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Challenge not found") from exc
 
@@ -1582,19 +1400,6 @@ def create_app(
     async def widget_window(user: dict = Depends(require_user)):
         return HTMLResponse(widget_page.render())
 
-    @app.get("/share/{token}/api/widget")
-    async def shared_widget(
-        token: str = Path(min_length=20),
-        hours: int = Query(default=24, ge=1, le=24 * 30),
-        device: str | None = Query(default=None),
-    ):
-        _require_share_token(token, settings)
-        ids = await _share_scope()
-        return await _widget_payload(
-            store, hours=hours, device=device, account_ids=ids,
-            max_gap_seconds=await _duration_cap_for(ids),
-        )
-
     return app
 
 
@@ -1667,9 +1472,8 @@ def _public_dashboard_preferences_patch(value: object) -> dict[str, object] | No
         layout_value = chart_settings.get("layout")
         if str(layout_value) in {"combined", "split"}:
             safe_settings["layout"] = str(layout_value)
-        for key in ("challenge_bands", "sleep_highlight", "sleep_ballpark"):
-            if isinstance(chart_settings.get(key), bool):
-                safe_settings[key] = bool(chart_settings[key])
+        if isinstance(chart_settings.get("sleep_ballpark"), bool):
+            safe_settings["sleep_ballpark"] = chart_settings["sleep_ballpark"]
         allowed["chart_settings"] = safe_settings
     theme_value = value.get("theme")
     if str(theme_value) in {"auto", "light", "dark"}:
@@ -1799,20 +1603,6 @@ def _public_account(account: dict[str, object]) -> dict[str, object]:
         "has_refresh_token": bool(account.get("refresh_token")),
         "has_api_token": bool(account.get("api_token")),
     }
-
-
-def _require_share_token(token: str, settings: Settings) -> None:
-    expected = valid_share_token(settings.owlet_share_token)
-    if not expected or not secrets.compare_digest(token, expected):
-        raise HTTPException(status_code=404)
-
-
-def _share_path_is_authorized(path: str, token: str | None) -> bool:
-    expected = valid_share_token(token)
-    if not expected or not path.startswith("/share/"):
-        return False
-    candidate = path.removeprefix("/share/").split("/", 1)[0]
-    return bool(candidate) and secrets.compare_digest(candidate, expected)
 
 
 app = create_app()

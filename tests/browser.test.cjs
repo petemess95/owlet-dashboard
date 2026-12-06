@@ -42,6 +42,57 @@ test('shell boots and refreshes with fake time', async t => {
   assert.equal(requests.filter(({ url }) => url.pathname === '/api/widget').length, 2);
 });
 
+test('a notification opens the focus modal in place', async t => {
+  const recordedAt = '2026-01-15T10:00:00.000Z';
+  const { document, requests, advance } = await loadPage(t, 'shell', {
+    api(request) {
+      if (request.url.pathname === '/api/notifications') {
+        return { json: { items: [{ recorded_at: recordedAt, title: 'Earlier event', message: 'Details' }] } };
+      }
+      if (request.url.pathname === '/api/readings/window') return { json: [] };
+      return bootApi(request);
+    },
+  });
+  document.getElementById('shellBell').click();
+  await advance(0);
+  const link = document.querySelector('#bellList .bell-item');
+  assert.equal(link.getAttribute('href'), '/?focus=' + encodeURIComponent(recordedAt) + '&span=30&label=Earlier%20event');
+  link.click();
+  await advance(0);
+  assert.equal(document.getElementById('focusBackdrop').hidden, false);
+  assert.match(document.getElementById('focusTitle').textContent, /^Earlier event/);
+  const trace = requests.find(({ url }) => url.pathname === '/api/readings/window');
+  assert.equal(trace.url.searchParams.get('around'), recordedAt);
+  assert.equal(trace.url.searchParams.get('span'), '30');
+});
+
+test('opening a focus URL waits for the account and device scope', async t => {
+  const recordedAt = '2026-01-15T10:00:00.000Z';
+  const { document, requests, advance } = await loadPage(t, 'today', {
+    query: '?focus=' + encodeURIComponent(recordedAt) + '&span=120&label=Shared%20moment',
+    api(request) {
+      if (request.url.pathname === '/api/accounts') {
+        return { json: { accounts: [{ id: 7, email: 'owner@owlet.test' }] }, delay: 50 };
+      }
+      if (request.url.pathname === '/api/devices') {
+        return { json: { devices: [{ account_id: 7, serial: 'SOCK7' }] } };
+      }
+      if (request.url.pathname === '/api/readings/window') return { json: [] };
+      return bootApi(request);
+    },
+  });
+  const backdrop = document.getElementById('focusBackdrop');
+  assert.equal(backdrop.hidden, true);
+  await advance(50);
+  assert.equal(backdrop.hidden, false);
+  assert.match(document.getElementById('focusTitle').textContent, /^Shared moment/);
+  const trace = requests.find(({ url }) => url.pathname === '/api/readings/window');
+  assert.equal(trace.url.searchParams.get('around'), recordedAt);
+  assert.equal(trace.url.searchParams.get('span'), '120');
+  assert.equal(trace.url.searchParams.get('account'), '7');
+  assert.equal(trace.url.searchParams.get('device'), 'SOCK7');
+});
+
 test('desktop logout disconnects only the selected account', async t => {
   const { window, document, requests, advance } = await loadPage(t, 'shell', {
     storage: { owletSelectedAccountId: '2' },

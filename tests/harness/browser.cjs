@@ -68,7 +68,7 @@ function installFetch(window, api, requests, errors) {
  * Record requests in order and use `advance(ms)` to run timers and their
  * promise continuations. Delay is in milliseconds and error is a message.
  */
-async function loadPage(t, page, { api, now = Date.UTC(2026, 0, 15, 12), storage = {} }) {
+async function loadPage(t, page, { api, now = Date.UTC(2026, 0, 15, 12), storage = {}, query = '' }) {
   const requests = [];
   const errors = [];
   const virtualConsole = new VirtualConsole();
@@ -77,7 +77,7 @@ async function loadPage(t, page, { api, now = Date.UTC(2026, 0, 15, 12), storage
   let clock;
   let loaded;
   const dom = new JSDOM(renderPage(page), {
-    url: new URL(PAGE_PATHS[page], ORIGIN).href,
+    url: new URL(PAGE_PATHS[page] + query, ORIGIN).href,
     runScripts: 'dangerously',
     resources: new PageResources(),
     pretendToBeVisual: true,
