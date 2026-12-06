@@ -28,7 +28,6 @@ from pydantic import BaseModel
 
 from app import auth_pages, widget_page
 from app.alerts import (
-    ALERTS,
     ASLEEP_STATES,
     AWAKE_STATE,
     SNOOZE_MAX_SECONDS,
@@ -37,6 +36,7 @@ from app.alerts import (
     STALE_MAX_SECONDS,
     STALE_MIN_SECONDS,
     STALE_SECONDS,
+    AlertMonitor,
     clamp_setting_seconds,
     effective_stale_after,
     monotonic_now,
@@ -162,6 +162,7 @@ def create_app(
     settings = settings or Settings()
     store = store or ReadingStore(settings.database_path)
     auth_store = auth_store or AuthStore(settings.database_path)
+    alert_monitor = AlertMonitor()
     state: dict[str, object] = {"store": store}
     rollup_cache: dict[tuple, tuple[float, dict]] = {}
     account_lock = asyncio.Lock()
@@ -180,7 +181,7 @@ def create_app(
                 await client.close()
             except Exception:
                 logger.exception("Could not close an Owlet client")
-        ALERTS.clear_all_silence()
+        alert_monitor.clear_all_silence()
 
     async def _start_local_pollers() -> None:
         if not start_poller:
@@ -206,6 +207,7 @@ def create_app(
                         interval_seconds=int(
                             account.get("poll_interval_seconds") or settings.poll_interval_seconds
                         ),
+                        alert_monitor=alert_monitor,
                         password=account.get("owlet_password"),
                     )
                     poller.client = client
@@ -249,6 +251,7 @@ def create_app(
                     region=settings.owlet_region,
                     interval_seconds=settings.poll_interval_seconds,
                     account_id=default_account_id,
+                    alert_monitor=alert_monitor,
                 )
                 poller.client = client
                 poller.start()
@@ -288,6 +291,7 @@ def create_app(
 
     app = FastAPI(title="Owlet History Server", lifespan=lifespan)
     app.state.owlet_state = state
+    app.state.alert_monitor = alert_monitor
     app.state.settings = settings
     app.state.auth_store = auth_store
     app.state.rate_limiter = RateLimiter()
@@ -581,6 +585,7 @@ def create_app(
                         client,
                         account_id,
                         int(account.get("poll_interval_seconds") or settings.poll_interval_seconds),
+                        alert_monitor=alert_monitor,
                         connected=True,
                     )
                     poller.start()
@@ -606,7 +611,7 @@ def create_app(
     async def _clear_silence_if_idle(user_id: int) -> None:
         remaining = await store.list_accounts(user_id=user_id)
         if not any(a.get("status") != "disconnected" for a in remaining):
-            ALERTS.clear_user_silence(user_id)
+            alert_monitor.clear_user_silence(user_id)
 
     @app.delete("/api/accounts/{account_id}")
     async def unlink_account(
@@ -1071,7 +1076,7 @@ def create_app(
     async def alert_state(user: dict = Depends(require_user)):
         ids = await _scope(user, None)
         collecting, collector_status = _collector_summary(ids)
-        payload = ALERTS.state(
+        payload = alert_monitor.state(
             user["id"], ids, collecting, monotonic_now(),
             snooze_seconds=await _snooze_seconds_for(user, ids),
         )
@@ -1182,7 +1187,7 @@ def create_app(
         accounts = {int(a["id"]): a for a in await store.list_accounts(user_id=user["id"])}
 
         # Read-only: same call /api/alert-state makes on every poll.
-        alert = ALERTS.state(
+        alert = alert_monitor.state(
             user["id"], ids, _collector_summary(ids)[0], monotonic_now(),
             snooze_seconds=await _snooze_seconds_for(user, ids),
         )
@@ -1252,7 +1257,7 @@ def create_app(
     async def alert_snooze(user: dict = Depends(require_user)):
         ids = await _scope(user, None)
         secs = await _snooze_seconds_for(user, ids)
-        until = ALERTS.snooze(user["id"], ids, monotonic_now(), snooze_seconds=secs)
+        until = alert_monitor.snooze(user["id"], ids, monotonic_now(), snooze_seconds=secs)
         return {
             "snoozed_until": alert_iso(until),
             "snooze_seconds": secs,
@@ -1261,16 +1266,16 @@ def create_app(
     @app.post("/api/alert/acknowledge")
     async def alert_acknowledge(user: dict = Depends(require_user)):
         ids = await _scope(user, None)
-        until = ALERTS.acknowledge(user["id"], ids, monotonic_now())
+        until = alert_monitor.acknowledge(user["id"], ids, monotonic_now())
         return {"acknowledged_until": alert_iso(until)}
 
     @app.post("/api/alert/test")
     async def alert_test(body: AlertTestBody, user: dict = Depends(require_user)):
         now = monotonic_now()
-        ALERTS.set_test(user["id"], body.level, body.seconds, now)
+        alert_monitor.set_test(user["id"], body.level, body.seconds, now)
         ids = await _scope(user, None)
         collecting, collector_status = _collector_summary(ids)
-        payload = ALERTS.state(
+        payload = alert_monitor.state(
             user["id"], ids, collecting, now,
             snooze_seconds=await _snooze_seconds_for(user, ids),
         )

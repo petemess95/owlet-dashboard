@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 import app.owlet_client as owlet_client_mod
-from app.alerts import ALERTS, monotonic_now
+from app.alerts import AlertMonitor, monotonic_now
 from app.auth_store import AuthStore
 from app.main import create_app
 from app.models import OwletReading, normalize_reading
@@ -63,13 +63,6 @@ def _reading():
     )
 
 
-@pytest.fixture(autouse=True)
-def _reset_alerts():
-    ALERTS.reset()
-    yield
-    ALERTS.reset()
-
-
 def _run_poller(store, connect_errors, *, stop_after_connects=None, token_snapshot=None):
     """Run a poller whose connect raises each of connect_errors in turn, then
     succeeds. The loop stops inside read_once, or after stop_after_connects
@@ -89,7 +82,7 @@ def _run_poller(store, connect_errors, *, stop_after_connects=None, token_snapsh
         return PollResult([_reading()])
 
     poller = Poller(
-        store, read_once=read_once, interval_seconds=0, account_id=1,
+        store, read_once=read_once, interval_seconds=0, alert_monitor=AlertMonitor(), account_id=1,
         connect=connect, token_snapshot=token_snapshot,
     )
     poller._retry_delay = lambda: 0  # type: ignore[method-assign]
@@ -156,7 +149,7 @@ def test_failed_read_while_connected_keeps_the_normal_interval():
             return PollResult([_reading()])
         raise OSError("blip")
 
-    poller = Poller(store, read_once=read_once, interval_seconds=0, account_id=1)
+    poller = Poller(store, read_once=read_once, interval_seconds=0, alert_monitor=AlertMonitor(), account_id=1)
 
     def retry_delay():
         delays.append(1)
@@ -212,6 +205,7 @@ async def test_boot_starts_a_poller_for_needs_reauth_account(tmp_path, monkeypat
     with client_for(app, session) as client:
         pollers = app.state.owlet_state["pollers"]
         assert [p.account_id for p in pollers] == [account["id"]]
+        assert pollers[0].alert_monitor is app.state.alert_monitor
         body = client.get("/api/alert-state").json()
         assert body["collecting"] is True
         assert body["collector_status"] == "starting"
@@ -266,7 +260,7 @@ def test_poller_mid_run_reauth_recovers_without_needs_signin():
         calls["reauth"] += 1
         return True
 
-    poller = Poller(store, read_once=read_once, interval_seconds=0, account_id=1, reauth=reauth)
+    poller = Poller(store, read_once=read_once, interval_seconds=0, alert_monitor=AlertMonitor(), account_id=1, reauth=reauth)
     asyncio.run(poller._run())
     assert calls["reauth"] == 1
     assert poller.needs_signin is False
@@ -289,7 +283,7 @@ def test_poller_falls_back_to_needs_signin_when_reauth_returns_false():
     async def reauth():
         return False
 
-    poller = Poller(store, read_once=read_once, interval_seconds=0, account_id=1, reauth=reauth)
+    poller = Poller(store, read_once=read_once, interval_seconds=0, alert_monitor=AlertMonitor(), account_id=1, reauth=reauth)
     poller._retry_delay = lambda: 0  # type: ignore[method-assign]
     asyncio.run(poller._run())
     assert poller.needs_signin is True
@@ -362,7 +356,7 @@ async def test_reauth_transient_network_error_does_not_wedge_needs_signin():
             raise ConnectionError("temporary network blip")
         return True
 
-    poller = Poller(store, read_once=read_once, interval_seconds=0, account_id=1, reauth=reauth)
+    poller = Poller(store, read_once=read_once, interval_seconds=0, alert_monitor=AlertMonitor(), account_id=1, reauth=reauth)
     poller._retry_delay = lambda: 0  # type: ignore[method-assign]
     await poller._run()
     assert reauth_calls == 5
@@ -431,7 +425,7 @@ async def test_poller_skips_duplicate_synthesized_inserts_and_future_readings(tm
     await store.init()
     account = await store.create_account(email="poller@example.test")
     now = datetime(2026, 12, 3, 12, 0, 0, tzinfo=UTC)
-    poller = Poller(store, read_once=None, account_id=account["id"])
+    poller = Poller(store, read_once=None, alert_monitor=AlertMonitor(), account_id=account["id"])
     poller._wall_clock = lambda: now.timestamp()
 
     # Two identical readings without source timestamps -> stored only once.
@@ -516,7 +510,7 @@ def test_poller_rediscovers_devices_after_persistent_non_auth_failures():
         poller._stop.set()
         return PollResult([_reading()])
 
-    poller = Poller(store, read_once=read_once, interval_seconds=0, account_id=1, connect=connect)
+    poller = Poller(store, read_once=read_once, interval_seconds=0, alert_monitor=AlertMonitor(), account_id=1, connect=connect)
     poller._retry_delay = lambda: 0  # type: ignore[method-assign]
     asyncio.run(poller._run())
     assert calls["connect"] == 2
@@ -526,6 +520,8 @@ def test_poller_rediscovers_devices_after_persistent_non_auth_failures():
 
 
 def test_poller_sets_recording_fault_on_db_write_failure_and_clears_on_recovery():
+    monitor = AlertMonitor()
+
     class FlakyStore(FakeStore):
         def __init__(self):
             super().__init__()
@@ -552,9 +548,12 @@ def test_poller_sets_recording_fault_on_db_write_failure_and_clears_on_recovery(
         await poller._poll_once()
         assert poller.recording_fault is False
         assert len(store.readings) == 1
-        assert ALERTS.state(1, [1], True, monotonic_now())["level"] == "red"
+        assert monitor.state(1, [1], True, monotonic_now())["level"] == "red"
 
-    poller = Poller(store, read_once=lambda: asyncio.sleep(0, result=PollResult([_reading()])), interval_seconds=5, account_id=1)
+    poller = Poller(
+        store, read_once=lambda: asyncio.sleep(0, result=PollResult([_reading()])),
+        interval_seconds=5, account_id=1, alert_monitor=monitor,
+    )
     asyncio.run(run_cycle())
 
 
@@ -663,7 +662,7 @@ async def test_too_many_attempts_does_not_reauth_in_a_loop():
         calls["reauth"] += 1
         raise OwletAuthenticationError("Too many incorrect attempts. Try again later")
 
-    poller = Poller(store, read_once=None, interval_seconds=5, account_id=1, reauth=reauth)  # type: ignore[arg-type]
+    poller = Poller(store, read_once=None, interval_seconds=5, alert_monitor=AlertMonitor(), account_id=1, reauth=reauth)  # type: ignore[arg-type]
     poller._clock = lambda: clock["now"]
     expired = OwletAuthenticationError("Refresh token not valid")
     for _ in range(5):
@@ -693,6 +692,8 @@ async def test_one_of_two_socks_failing_triggers_rediscovery_and_keeps_healthy_s
     from app.owlet_client import PollResult
     from app.poller import REDISCOVER_AFTER_FAILURES
 
+    monitor = AlertMonitor()
+
     store = FakeStore()
     calls = {"connect": 0, "read": 0}
 
@@ -707,7 +708,7 @@ async def test_one_of_two_socks_failing_triggers_rediscovery_and_keeps_healthy_s
             expected=["SOCK-A", "SOCK-B"],
         )
 
-    poller = Poller(store, read_once=read_once, interval_seconds=5, account_id=1, connect=connect)
+    poller = Poller(store, read_once=read_once, interval_seconds=5, alert_monitor=monitor, account_id=1, connect=connect)
     poller.client = SimpleNamespace(serials=["SOCK-A", "SOCK-B"])
     for _ in range(8):
         await poller._poll_once()
@@ -716,7 +717,7 @@ async def test_one_of_two_socks_failing_triggers_rediscovery_and_keeps_healthy_s
     assert poller.consecutive_failures == 0 and poller.status == "ok"
     assert poller._sock_failures == {"SOCK-A": 0, "SOCK-B": 8}
     assert poller.expected_serials == {"SOCK-A", "SOCK-B"}
-    devices = {d["device_serial"]: d for d in ALERTS.state(0, [1], True, monotonic_now())["devices"]}
+    devices = {d["device_serial"]: d for d in monitor.state(0, [1], True, monotonic_now())["devices"]}
     assert devices["SOCK-B"]["stale"] is True and devices["SOCK-B"]["read_failures"] == 8
     assert devices["SOCK-A"]["stale"] is False
     assert REDISCOVER_AFTER_FAILURES == 5
@@ -725,6 +726,8 @@ async def test_one_of_two_socks_failing_triggers_rediscovery_and_keeps_healthy_s
 @pytest.mark.asyncio
 async def test_rediscovery_drops_a_sock_no_longer_on_the_account():
     from app.owlet_client import PollResult
+
+    monitor = AlertMonitor()
 
     store = FakeStore()
     client = SimpleNamespace(serials=["SOCK-A", "SOCK-B"])
@@ -735,12 +738,12 @@ async def test_rediscovery_drops_a_sock_no_longer_on_the_account():
     async def read_once():
         return PollResult([_fresh("SOCK-A")], {"SOCK-B": OSError("gone")}, list(client.serials))
 
-    poller = Poller(store, read_once=read_once, interval_seconds=5, account_id=1, connect=connect)
+    poller = Poller(store, read_once=read_once, interval_seconds=5, alert_monitor=monitor, account_id=1, connect=connect)
     poller.client = client
     for _ in range(5):
         await poller._poll_once()
     assert poller.expected_serials == {"SOCK-A"}
-    assert (1, "SOCK-B") not in ALERTS.trackers
+    assert (1, "SOCK-B") not in monitor.trackers
 
 
 @pytest.mark.asyncio
@@ -765,7 +768,7 @@ async def test_recording_fault_is_per_serial():
         age = 10 - tick["n"]
         return PollResult([_fresh("SOCK-A", age), _fresh("SOCK-B", age)], {}, ["SOCK-A", "SOCK-B"])
 
-    poller = Poller(store, read_once=read_once, interval_seconds=5, account_id=1)
+    poller = Poller(store, read_once=read_once, interval_seconds=5, alert_monitor=AlertMonitor(), account_id=1)
     await poller._poll_once()
     await poller._poll_once()
     # Sock B's successful insert must not clear sock A's fault.
@@ -778,11 +781,13 @@ async def test_recording_fault_is_per_serial():
 def test_build_account_poller_can_rediscover_when_already_connected():
     from app.poller import build_account_poller
 
+    monitor = AlertMonitor()
+
     async def read_once():
         return None
 
     client = SimpleNamespace(read_once=read_once, tokens={}, serials=["SOCK-A"])
-    poller = build_account_poller(FakeStore(), client, 1, 5, connected=True)  # type: ignore[arg-type]
+    poller = build_account_poller(FakeStore(), client, 1, 5, alert_monitor=monitor, connected=True)  # type: ignore[arg-type]
     assert poller.connect is not None and poller._connected is True
     assert poller.expected_serials == {"SOCK-A"}
-    assert (1, "SOCK-A") in ALERTS.trackers
+    assert (1, "SOCK-A") in monitor.trackers
