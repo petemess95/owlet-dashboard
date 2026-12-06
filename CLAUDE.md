@@ -19,12 +19,12 @@ Python strings of HTML; each page's CSS/JS lives in `app/static/pages/`. Branch 
 
 | Want to change | File (anchor to grep) |
 |---|---|
-| HTTP routes, API JSON, share links, desktop config | `app/main.py` (`create_app`; routes are `@app.get/post(...)` inside it; helpers at bottom) |
+| HTTP routes, API JSON, share links | `app/main.py` (`create_app`; routes are `@app.get/post(...)` inside it; helpers at bottom) |
 | Alert JSON for widget/overlay (`/api/widget`, `/api/alert-state`, snooze/ack/test) | `app/main.py` (`_widget_payload`, `alert_state`) + `app/alerts.py` |
 | Amber/red alert engine, snooze, timing | `app/alerts.py` (`DeviceAlertTracker`, `AlertMonitor`, `resolve_alert_timing`) |
 | Polling Owlet, notifications/events creation | `app/poller.py` (`Poller`); Owlet API adapter only in `app/owlet_client.py` |
 | DB schema, migrations, queries | `app/store.py` (`ReadingStore`, `init`, `_ensure_*_schema`) |
-| Users/sessions/login | `app/auth_store.py`, `auth_routes.py`, `auth_pages.py`, `security.py`, `ratelimit.py` |
+| Users, sessions, login and local desktop onboarding | `app/auth_store.py`, `auth_routes.py`, `auth_pages.py`, `security.py`, `ratelimit.py` |
 | Data models | `app/models.py`, `notifications.py`, `quality.py` (offline filter) |
 | UTC timestamp parsing | `app/timeutil.py` (`parse_time`) |
 | Stats / trends / insights | `app/analytics.py`, `oxygen_challenges.py`; client side `app/static/insights.js` |

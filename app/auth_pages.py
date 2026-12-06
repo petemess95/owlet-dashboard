@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import html
-import json
-from urllib.parse import urlsplit
 
 from app.shell import THEME_RESOLVER
 
@@ -12,7 +10,6 @@ from app.shell import THEME_RESOLVER
 # the default; THEME_RESOLVER (the app's own) sets data-theme from the theme
 # saved on this device, else the system setting, so sign-in looks like the app
 # the visitor is about to land in.
-_THEME_LINK = '<link rel="stylesheet" href="/theme.css" />'
 _BASE_STYLES = """
     :root, :root[data-theme="dark"] { color-scheme: dark; --radius-field:14px; }
     :root[data-theme="light"] { color-scheme: light; }
@@ -100,124 +97,6 @@ def _page(title: str, body: str) -> str:
 def _error(error: str | None) -> str:
     # role="alert" makes screen readers announce the failure on page load
     return f'<div class="notice" role="alert">{html.escape(error)}</div>' if error else ""
-
-
-def is_http_url(url: str) -> bool:
-    """True for an absolute http(s) URL with a host, the only kind of backend
-    the desktop window may be bounced to."""
-    try:
-        parts = urlsplit(url.strip())
-    except ValueError:
-        return False
-    return parts.scheme in ("http", "https") and bool(parts.netloc)
-
-
-def desktop_redirect_page(url: str) -> str:
-    """Bounce the desktop window to a remote instance. A plain meta/JS redirect
-    so the webview lands on the always-on server and behaves as its web app."""
-    if not is_http_url(url):
-        raise ValueError("desktop backend must be an http(s) URL")
-    safe = html.escape(url, quote=True)
-    return (
-        f'<!doctype html><meta charset="utf-8">'
-        f'<meta http-equiv="refresh" content="0; url={safe}">'
-        f'{THEME_RESOLVER}{_THEME_LINK}<style>{_BASE_STYLES}</style>'
-        f'<script>location.replace({_script_json(url)})</script>'
-        f'<p style="font-size:15px;padding:24px;color:var(--dim)">Connecting to {safe}…</p>'
-    )
-
-
-def _script_json(value: str) -> str:
-    """A JSON string literal safe inside <script>: JSON-encoded (not
-    HTML-escaped, which the script element would not decode), ASCII-only, and
-    with "</" broken up so it can't close the tag."""
-    return json.dumps(value, ensure_ascii=True).replace("</", "<\\/")
-
-
-def desktop_launcher_page(current_backend: str | None = None, error: str | None = None) -> str:
-    change = ""
-    if current_backend:
-        change = (
-            f'<p class="alt">Currently connected to '
-            f'<b>{html.escape(current_backend)}</b>.</p>'
-        )
-    prefill = html.escape(current_backend or "", quote=True)
-    return _LAUNCHER.format(error=_error(error), change=change, prefill=prefill,
-                            base_styles=_BASE_STYLES, resolver=THEME_RESOLVER)
-
-
-_LAUNCHER = """<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Owlet Dashboard — get started</title>
-  <link rel="icon" href="/favicon.ico" sizes="any" />
-  {resolver}
-  <link rel="stylesheet" href="/theme.css" />
-  <style>{base_styles}
-    h1, h2, p {{ margin:0; }}
-    body {{ min-height:100vh; display:flex; align-items:center; justify-content:center; padding:32px 16px; }}
-    .wrap {{ width:100%; max-width:640px; }}
-    .brand {{ display:flex; align-items:center; gap:12px; margin-bottom:8px; }}
-    .brand img {{ width:40px; height:40px; border-radius:12px; }}
-    .brand span {{ font-size:19px; font-weight:700; letter-spacing:-.01em; }}
-    h1 {{ font-size:30px; font-weight:700; line-height:1.15; margin:16px 0 6px; }}
-    .lede {{ color:var(--dim); font-size:16px; line-height:1.55; margin-bottom:22px; }}
-    .opt {{ background:var(--surface); border-radius:var(--radius-card); padding:24px 26px; margin-bottom:16px; }}
-    .opt h2 {{ font-size:19px; font-weight:700; margin-bottom:4px; }}
-    .opt p {{ color:var(--dim); font-size:14.5px; line-height:1.5; margin-bottom:14px; }}
-    /* the suggested choice is named in words; the other option's button is quieter */
-    .opt .tag {{ display:inline-block; margin-bottom:8px; padding:3px 10px; border-radius:var(--radius-control);
-      background:var(--accent-soft); color:var(--accent); font-size:12.5px; font-weight:700; }}
-    input {{ margin-bottom:10px; }}
-    button.ghost {{ background:var(--bg-accent-2); color:var(--ink); }}
-    .alt {{ font-size:14px; color:var(--dim); margin-top:8px; text-align:center; }}
-    .alt b {{ color:var(--ink); }}
-    footer {{ text-align:center; font-size:12.5px; color:var(--dim); margin-top:14px; }}
-  </style>
-</head>
-<body>
-  <div class="wrap">
-    <div class="brand"><img src="/logo.svg" alt="" /><span>Owlet Dashboard</span></div>
-    <h1>How do you want to use this app?</h1>
-    <p class="lede">Point this window at an always-on server you run, or collect right here on
-      this PC.</p>
-    {error}
-    <div class="opt primary">
-      <span class="tag">Recommended</span>
-      <h2>Connect to a live server</h2>
-      <p>Best if you run the Docker/Unraid version somewhere always-on. This window becomes a
-        view-only viewer for it — real 24/7 history, nothing lost when this PC sleeps, and a
-        normal login (no native PC alerts, widget, or alarm).</p>
-      <input id="serverUrl" type="url" inputmode="url" placeholder="https://owlet.yourdomain.com"
-        value="{prefill}" autocomplete="off" />
-      <button id="connectBtn" type="button">Connect</button>
-    </div>
-    <div class="opt">
-      <h2>Collect on this PC</h2>
-      <p>No server needed. This app collects readings itself and enables native PC alerts, the
-        widget, and the alarm — but only while it's open and the PC is awake, so expect gaps.
-        Good for trying it out or travel.</p>
-      <form method="post" action="/desktop/use-local"><button class="ghost" type="submit">Use this PC</button></form>
-    </div>
-    {change}
-    <footer>You can switch anytime from the Instance menu.</footer>
-  </div>
-  <script>
-    var btn = document.getElementById('connectBtn');
-    btn.addEventListener('click', function () {{
-      var url = document.getElementById('serverUrl').value.trim();
-      if (!/^https?:\\/\\//i.test(url)) {{ alert('Enter a full address starting with http:// or https://'); return; }}
-      btn.disabled = true; btn.textContent = 'Connecting…';
-      fetch('/desktop/connect', {{ method:'POST', headers:{{'Content-Type':'application/json'}}, body: JSON.stringify({{ url: url }}) }})
-        .then(function (r) {{ return r.json().then(function (d) {{ return {{ ok: r.ok, d: d }}; }}); }})
-        .then(function (res) {{ if (!res.ok) throw new Error(res.d.detail || 'Could not connect'); window.location.href = res.d.url; }})
-        .catch(function (e) {{ btn.disabled = false; btn.textContent = 'Connect'; alert(e.message); }});
-    }});
-  </script>
-</body>
-</html>"""
 
 
 _LANDING = """<!doctype html>

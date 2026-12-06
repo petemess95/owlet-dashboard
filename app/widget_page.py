@@ -624,8 +624,7 @@ WIDGET_HTML = r"""<!doctype html>
       active === "red" ? "Low oxygen" : "Oxygen warning") +
       (d ? " · " + ago((d.age_seconds || 0) + elapsed) + " ago" : ""), active);
     else if (aview2) setStatus(aview2.status, aview2.statusCls);
-    else if (!s.collecting && !s.test) setStatus(s.remote_mode ?
-      "Alerts unavailable — viewing a remote server" : "No Owlet account linked", true);
+    else if (!s.collecting && !s.test) setStatus("No Owlet account linked", true);
     else if (!d) setStatus("Waiting for data", true);
     else if (d.stale) setStatus("No data for " + ago((d.age_seconds || 0) + elapsed), true);
     else if (!d.sock_reporting) setStatus(d.charging ? "Charging" : "Sock off", true);

@@ -4,7 +4,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager};
 
 use crate::commands::{do_acknowledge, do_show_main, do_snooze, do_test_alert, do_toggle_widget};
-use crate::{launcher_url, Shell};
+use crate::Shell;
 
 pub(crate) const TRAY_ID: &str = "main";
 
@@ -42,11 +42,7 @@ pub(crate) fn tooltip_for(state: &Value, dev: Option<&Value>) -> String {
         return format!("Owlet \u{2014} Low oxygen{pct}");
     }
     if state["collecting"].as_bool() == Some(false) {
-        return if state["remote_mode"].as_bool() == Some(true) {
-            "Owlet Dashboard (viewing a remote server)".into()
-        } else {
-            "Owlet Dashboard (No Owlet account linked)".into()
-        };
+        return "Owlet Dashboard (No Owlet account linked)".into();
     }
     match dev {
         Some(d) if d["stale"].as_bool() == Some(true) => "Owlet \u{2014} no recent data".into(),
@@ -176,11 +172,6 @@ pub(crate) fn build_tray(app: &tauri::App) -> tauri::Result<()> {
 
 pub(crate) fn handle_menu(app: &AppHandle, id: &str) {
     match id {
-        "switch" => {
-            if let (Some(win), Ok(url)) = (app.get_webview_window("main"), launcher_url().parse::<tauri::Url>()) {
-                let _ = win.navigate(url);
-            }
-        }
         "reload" => {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.eval("location.reload()");
@@ -227,11 +218,9 @@ mod tests {
     }
 
     #[test]
-    fn tooltip_distinguishes_an_unlinked_account_from_remote_viewing() {
-        let mut state = json!({ "collecting": false, "remote_mode": false });
+    fn tooltip_describes_an_unlinked_account() {
+        let state = json!({ "collecting": false });
         assert_eq!(tooltip_for(&state, None), "Owlet Dashboard (No Owlet account linked)");
-        state["remote_mode"] = json!(true);
-        assert_eq!(tooltip_for(&state, None), "Owlet Dashboard (viewing a remote server)");
     }
 
     #[test]

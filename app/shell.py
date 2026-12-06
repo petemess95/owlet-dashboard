@@ -384,8 +384,6 @@ def render_shell(
           </form>
           <button id="logoutOwlet" class="pp-switch" type="button" hidden
             title="Sign out of your Owlet login — your history is kept">Log out</button>
-          <button id="switchServer" class="pp-switch" type="button" hidden
-            title="Connect to a different server, or collect on this PC">Switch server…</button>
         </div>
         <div class="pp-status" id="status"><span class="status-dot"></span>Checking collector…</div>
         <div class="pp-version" id="appVersion" hidden></div>
@@ -671,15 +669,9 @@ def render_shell(
           <p>Download the installer from the releases page:</p>
           <a class="install-cta" href="https://github.com/petemess95/owlet-dashboard/releases/latest"
             target="_blank" rel="noopener noreferrer">Open the releases page →</a>
-          <p class="install-hint"><b>You pick how it runs on first launch:</b></p>
-          <ul class="install-modes">
-            <li><b>Collect on this PC</b> — the app gathers readings itself, but only
-              while it's open and the PC is awake, so expect gaps when it sleeps.</li>
-            <li><b>Connect to your server</b> — point it at an always-on instance
-              (Docker / Unraid) running Owlet Dashboard. The desktop app becomes a
-              viewer with <b>complete data continuity</b> — nothing is lost when this
-              PC sleeps. This is the best experience.</li>
-          </ul>
+          <p class="install-hint">The Windows app collects on this PC while the app is
+            running and the PC is awake. If a server already collects from your Owlet
+            login, use this web app to keep a single collector.</p>
         </section>
       </div>
     </div>

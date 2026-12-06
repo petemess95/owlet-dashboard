@@ -815,7 +815,7 @@ class AlertMonitor:
 
     def state(
         self, user_id: int, account_ids: list[int] | None, collecting: bool, now: float,
-        *, remote_mode: bool = False, snooze_seconds: int = SNOOZE_SECONDS,
+        *, snooze_seconds: int = SNOOZE_SECONDS,
     ) -> dict[str, Any]:
         devices = self._devices(user_id, account_ids, now)
         level = _worst([d["level"] for d in devices])
@@ -843,7 +843,6 @@ class AlertMonitor:
         return {
             "generated_at": _iso(now),
             "collecting": bool(collecting),
-            "remote_mode": bool(remote_mode),
             "level": level,
             "active_level": "none" if (snoozed or acknowledged) else level,
             "signal_lost": any(d["signal_lost"] for d in devices),

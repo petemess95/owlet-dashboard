@@ -66,12 +66,7 @@ pub(crate) fn verdict(i: &VerdictInputs) -> Value {
 
 fn server_checks(state: &Value, problems: &mut Vec<Value>) {
     if state["collecting"].as_bool() == Some(false) {
-        let text = if state["remote_mode"].as_bool() == Some(true) {
-            "Viewing a remote server"
-        } else {
-            "No Owlet account linked"
-        };
-        problems.push(problem("not_collecting", text));
+        problems.push(problem("not_collecting", "No Owlet account linked"));
     }
     let mut collector_fault = false;
     match state["collector_status"].as_str() {
@@ -517,8 +512,6 @@ mod tests {
 
     #[test]
     fn not_collecting_texts() {
-        let v = Case::new(json!({ "collecting": false, "remote_mode": true, "devices": [] })).run();
-        assert_eq!(texts(&v), ["Viewing a remote server"]);
         let v = Case::new(json!({ "collecting": false, "devices": [] })).run();
         assert_eq!(codes(&v), ["not_collecting"]);
         assert_eq!(texts(&v), ["No Owlet account linked"]);
