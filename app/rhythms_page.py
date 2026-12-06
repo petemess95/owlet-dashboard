@@ -19,7 +19,7 @@ RHYTHMS_BODY = """<h1 id="title">The shape of <em>the days</em></h1>
       this page is where you watch it happen.</p>
     <div id="content"></div>"""
 
-RHYTHMS_SCRIPTS = '<script src="/static/pages/rhythms.js"></script>'
+RHYTHMS_SCRIPTS = '<script src="/insights.js"></script><script src="/static/pages/rhythms.js"></script>'
 
 
 def render_rhythms_page() -> str:

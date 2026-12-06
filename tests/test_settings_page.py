@@ -256,7 +256,7 @@ def test_pages_scope_requests_to_selected_account_and_device(page_name):
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const [shellPath, pagePath] = process.argv.slice(1);
+const [shellPath, insightsPath, pagePath] = process.argv.slice(1);
 const shell = fs.readFileSync(shellPath, 'utf8');
 const helpers = ['owletActiveAccount', 'owletScopeParams'].map(name =>
   shell.match(new RegExp('  window\\.' + name + ' = function \\([^]*?\\n  \\};'))[0]
@@ -278,6 +278,7 @@ const ctx = {
   },
 };
 vm.runInNewContext(helpers, ctx);
+vm.runInNewContext(fs.readFileSync(insightsPath, 'utf8'), ctx);
 vm.runInNewContext(fs.readFileSync(pagePath, 'utf8'), ctx);
 setImmediate(() => {
   assert.ok(urls.includes('/api/devices?account=2'), JSON.stringify(urls));
@@ -291,7 +292,8 @@ setImmediate(() => {
 });
 """
     result = subprocess.run(
-        [NODE, "-e", harness, str(PAGES / "shell.js"), str(PAGES / f"{page_name}.js")],
+        [NODE, "-e", harness, str(PAGES / "shell.js"),
+         str(PAGES.parent / "insights.js"), str(PAGES / f"{page_name}.js")],
         capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr

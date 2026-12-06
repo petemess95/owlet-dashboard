@@ -23,14 +23,6 @@
 
     // The user's night window (default 7 PM -> 7 AM); loaded from preferences in boot().
     let NIGHT = { start: 19 * 60, end: 7 * 60 };
-    function nightWindowFrom(prefs) {
-      const toMin = (value, fallback) => {
-        const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(value || '');
-        return m ? Number(m[1]) * 60 + Number(m[2]) : fallback;
-      };
-      const win = { start: toMin(prefs.night_start, 19 * 60), end: toMin(prefs.night_end, 7 * 60) };
-      return win.start > win.end ? win : { start: 19 * 60, end: 7 * 60 }; // night must cross midnight
-    }
 
     function nightWindow(offset) {
       // A "night" spans the configured window, local time. The most recent
@@ -585,7 +577,7 @@
         const prefs = (account && account.dashboard_preferences) || {};
         if (prefs.baby_name) deviceName = prefs.baby_name;
         O2 = window.owletO2(prefs);
-        NIGHT = nightWindowFrom(prefs);
+        NIGHT = window.OwletInsights.nightWindowFrom(prefs);
       } catch (error) {
         el('nightSub').textContent = 'could not load — retrying';
         el('lede').textContent = error && error.devices
