@@ -10,10 +10,10 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.alerts import (
-    ALERTS,
     CRIT_FLAGS,
     FUTURE_TIMESTAMP_SLACK_SECONDS,
     LOW_FLAGS,
+    AlertMonitor,
     _to_utc,
     effective_stale_after,
     monotonic_now,
@@ -112,8 +112,11 @@ class Poller:
         token_snapshot: TokenSnapshot | None = None,
         connect: ConnectOnce | None = None,
         reauth: ReauthOnce | None = None,
+        *,
+        alert_monitor: AlertMonitor,
     ):
         self.store = store
+        self.alert_monitor = alert_monitor
         # Connecting happens inside the poll loop, so a failed start (no
         # network yet, Owlet outage) is retried instead of leaving no poller.
         self.connect = connect
@@ -169,7 +172,7 @@ class Poller:
                 if not self._task.cancelled():
                     raise
         if self.account_id is not None:
-            ALERTS.forget_account(self.account_id)
+            self.alert_monitor.forget_account(self.account_id)
 
     @property
     def recording_fault(self) -> bool:
@@ -225,10 +228,10 @@ class Poller:
             self._sock_failures.pop(serial, None)
             self._recording_faults.pop(serial, None)
             if self.account_id is not None:
-                ALERTS.forget_device(self.account_id, serial)
+                self.alert_monitor.forget_device(self.account_id, serial)
         self.expected_serials = new
         if self.account_id is not None and not self._stop.is_set():
-            ALERTS.expect_devices(self.account_id, self._alert_name, sorted(new))
+            self.alert_monitor.expect_devices(self.account_id, self._alert_name, sorted(new))
 
     def _sync_expected_from_client(self) -> None:
         if self.client is not None:
@@ -247,13 +250,13 @@ class Poller:
             serial = str(reading.device_serial)
             self._sock_failures[serial] = 0
             if self.account_id is not None:
-                ALERTS.set_read_failures(self.account_id, serial, 0)
+                self.alert_monitor.set_read_failures(self.account_id, serial, 0)
         rediscover = False
         for serial in failures:
             count = self._sock_failures.get(serial, 0) + 1
             self._sock_failures[serial] = count
             if self.account_id is not None:
-                ALERTS.set_read_failures(self.account_id, serial, count)
+                self.alert_monitor.set_read_failures(self.account_id, serial, count)
             if count % REDISCOVER_AFTER_FAILURES == 0:
                 rediscover = True
         if not rediscover or self.connect is None or self._stop.is_set():
@@ -477,7 +480,7 @@ class Poller:
                 return
             # Freshness is monotonic; Owlet timestamps are compared only with
             # the wall clock, so a wall-clock step can't silence alerts.
-            ALERTS.observe(
+            self.alert_monitor.observe(
                 self.account_id, name, reading, warn, critical, monotonic_now(),
                 stale_after=stale_after,
                 awake_chime=prefs.get("awake_chime") is True,
@@ -727,6 +730,7 @@ async def create_account_poller(
     account: dict[str, Any],
     interval_seconds: int,
     *,
+    alert_monitor: AlertMonitor,
     password: str | None = None,
 ) -> tuple[Poller, OwletClient]:
     client = OwletClient(
@@ -737,7 +741,10 @@ async def create_account_poller(
         api_token_expiry=account.get("api_token_expiry"),
         refresh_token=account.get("refresh_token"),
     )
-    return build_account_poller(store, client, int(account["id"]), interval_seconds), client
+    poller = build_account_poller(
+        store, client, int(account["id"]), interval_seconds, alert_monitor=alert_monitor,
+    )
+    return poller, client
 
 
 def build_account_poller(
@@ -746,6 +753,7 @@ def build_account_poller(
     account_id: int,
     interval_seconds: int,
     *,
+    alert_monitor: AlertMonitor,
     connected: bool = False,
 ) -> Poller:
     """A poller for one account that can (re)discover its socks. Pass
@@ -774,6 +782,7 @@ def build_account_poller(
         token_snapshot=lambda: client.tokens,
         connect=connect,
         reauth=make_account_reauth(store, client, account_id),
+        alert_monitor=alert_monitor,
     )
     poller.client = client
     if connected:
@@ -789,6 +798,8 @@ async def create_owlet_poller(
     region: str,
     interval_seconds: int,
     account_id: int,
+    *,
+    alert_monitor: AlertMonitor,
 ) -> tuple[Poller, OwletClient]:
     account = {
         "id": account_id,
@@ -798,4 +809,6 @@ async def create_owlet_poller(
         "api_token_expiry": None,
         "refresh_token": None,
     }
-    return await create_account_poller(store, account, interval_seconds, password=password)
+    return await create_account_poller(
+        store, account, interval_seconds, alert_monitor=alert_monitor, password=password,
+    )

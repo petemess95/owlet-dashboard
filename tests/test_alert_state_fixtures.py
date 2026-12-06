@@ -11,7 +11,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from app.alerts import AlertMonitor
 from app.models import OwletReading
 from tests.conftest import client_for, make_user
 
@@ -25,9 +24,8 @@ async def test_shared_alert_state_fixtures(app_bundle, monkeypatch):
     user, session = await make_user(auth, "fixture@example.test")
     account = await store.create_account(email="sock@example.test", user_id=user["id"])
     account_id = account["id"]
-    monitor = AlertMonitor()
+    monitor = app.state.alert_monitor
     now = START.timestamp()
-    monkeypatch.setattr("app.main.ALERTS", monitor)
     monkeypatch.setattr("app.main.monotonic_now", lambda: now)
 
     def observe(spo2):

@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 import aiosqlite
 import pytest
 
+from app.alerts import AlertMonitor
 from app.auth_store import AuthStore
 from app.config import Settings
 from app.main import create_app
@@ -1328,7 +1329,7 @@ async def test_custom_low_oxygen_alert_fires_once_per_crossing(tmp_path):
     await store.update_account_preferences(
         account["id"], dashboard_preferences={"o2_alert_threshold": 90}
     )
-    poller = Poller(store, read_once=None, account_id=account["id"])
+    poller = Poller(store, read_once=None, account_id=account["id"], alert_monitor=AlertMonitor())
     start = datetime(2026, 7, 13, 1, 0, 0, tzinfo=UTC)
     poller._wall_clock = lambda: start.timestamp() + 15
 
@@ -1381,7 +1382,7 @@ async def test_custom_alert_fires_for_a_dip_that_started_inside_the_rate_limit(t
     await store.update_account_preferences(
         account["id"], dashboard_preferences={"o2_alert_threshold": 90}
     )
-    poller = Poller(store, read_once=None, account_id=account["id"])
+    poller = Poller(store, read_once=None, account_id=account["id"], alert_monitor=AlertMonitor())
     clock = [0.0]
     poller._clock = lambda: clock[0]
     start = datetime(2026, 7, 13, tzinfo=UTC)
@@ -1416,7 +1417,7 @@ async def test_custom_alert_recovery_cancels_a_pending_dip(tmp_path):
     await store.update_account_preferences(
         account["id"], dashboard_preferences={"o2_alert_threshold": 90}
     )
-    poller = Poller(store, read_once=None, account_id=account["id"])
+    poller = Poller(store, read_once=None, account_id=account["id"], alert_monitor=AlertMonitor())
     clock = [0.0]
     poller._clock = lambda: clock[0]
     start = datetime(2026, 7, 13, tzinfo=UTC)
@@ -1451,7 +1452,7 @@ async def test_custom_alert_state_is_per_sock(tmp_path):
     await store.update_account_preferences(
         account["id"], dashboard_preferences={"o2_alert_threshold": 90}
     )
-    poller = Poller(store, read_once=None, account_id=account["id"])
+    poller = Poller(store, read_once=None, account_id=account["id"], alert_monitor=AlertMonitor())
     clock = [0.0]
     poller._clock = lambda: clock[0]
     start = datetime(2026, 7, 13, tzinfo=UTC)
@@ -1694,7 +1695,7 @@ async def test_readiness_report_fires_once_and_summarizes_day(tmp_path):
         account_id=account["id"], at=now_utc - timedelta(minutes=45), kind="Feeding"
     )
 
-    poller = Poller(store, read_once=None, account_id=account["id"])
+    poller = Poller(store, read_once=None, account_id=account["id"], alert_monitor=AlertMonitor())
     await poller._maybe_send_readiness()
     await poller._maybe_send_readiness()   # same scheduled moment -> no repeat
     poller._last_readiness_key = None      # a restart mustn't re-fire either
@@ -1827,7 +1828,7 @@ async def test_poller_stop_is_bounded_when_read_hangs():
         async def insert_reading(self, *a, **k):
             return None
 
-    poller = Poller(store=_Store(), read_once=slow_read, interval_seconds=5, account_id=1)
+    poller = Poller(store=_Store(), read_once=slow_read, interval_seconds=5, account_id=1, alert_monitor=AlertMonitor())
     poller.start()
     await started.wait()
 
@@ -1908,7 +1909,6 @@ async def test_widget_series_minutes_default_and_clamping(tmp_path):
 async def test_widget_series_prefers_alerting_device_then_most_recent(tmp_path):
     import time
 
-    from app.alerts import ALERTS
     from app.models import OwletReading
 
     store, _, user, session, app = await _series_setup(tmp_path)
@@ -1917,48 +1917,38 @@ async def test_widget_series_prefers_alerting_device_then_most_recent(tmp_path):
     await _seed_reading(store, _ago(minutes=5), spo2=80, device_serial="ALERTING", account_id=aid)
     await _seed_reading(store, _ago(minutes=1), spo2=97, device_serial="FRESH", account_id=aid)
 
-    ALERTS.reset()
-    try:
-        with client_for(app, session) as client:
-            # Nothing alerting: the most recently reporting device.
-            assert client.get("/api/widget-series").json()["device_serial"] == "FRESH"
+    with client_for(app, session) as client:
+        # Nothing alerting: the most recently reporting device.
+        assert client.get("/api/widget-series").json()["device_serial"] == "FRESH"
 
-            now = datetime.now(UTC)
-            for i in range(3):
-                ALERTS.observe(
-                    aid, "Baby",
-                    OwletReading(device_serial="ALERTING", recorded_at=now + timedelta(seconds=i),
-                                 oxygen_saturation=80, heart_rate=130),
-                    90, 86, time.time(),
-                )
-            before = client.get("/api/alert-state").json()
-            assert before["level"] == "red"
-            body = client.get("/api/widget-series").json()
-            after = client.get("/api/alert-state").json()
-        assert body["device_serial"] == "ALERTING"
-        assert [p["spo2"] for p in body["points"]] == [80]
-        # read-only: no snooze / ack side effects
-        assert (before["snoozed"], before["acknowledged"]) == (False, False)
-        assert (after["snoozed"], after["acknowledged"]) == (False, False)
-    finally:
-        ALERTS.reset()
+        now = datetime.now(UTC)
+        for i in range(3):
+            app.state.alert_monitor.observe(
+                aid, "Baby",
+                OwletReading(device_serial="ALERTING", recorded_at=now + timedelta(seconds=i),
+                             oxygen_saturation=80, heart_rate=130),
+                90, 86, time.time(),
+            )
+        before = client.get("/api/alert-state").json()
+        assert before["level"] == "red"
+        body = client.get("/api/widget-series").json()
+        after = client.get("/api/alert-state").json()
+    assert body["device_serial"] == "ALERTING"
+    assert [p["spo2"] for p in body["points"]] == [80]
+    # read-only: no snooze / ack side effects
+    assert (before["snoozed"], before["acknowledged"]) == (False, False)
+    assert (after["snoozed"], after["acknowledged"]) == (False, False)
 
 
 @pytest.mark.asyncio
 async def test_widget_series_ignores_test_alert_device(tmp_path):
-    from app.alerts import ALERTS
-
     store, _, user, session, app = await _series_setup(tmp_path)
     account = await store.create_account(email="sock@x.y", user_id=user["id"])
     await _seed_reading(store, _ago(minutes=1), spo2=97, account_id=account["id"])
-    ALERTS.reset()
-    try:
-        with client_for(app, session) as client:
-            assert client.post("/api/alert/test", json={"level": "red", "seconds": 60}).status_code == 200
-            body = client.get("/api/widget-series").json()
-        assert body["device_serial"] == "AC123"
-    finally:
-        ALERTS.reset()
+    with client_for(app, session) as client:
+        assert client.post("/api/alert/test", json={"level": "red", "seconds": 60}).status_code == 200
+        body = client.get("/api/widget-series").json()
+    assert body["device_serial"] == "AC123"
 
 
 @pytest.mark.asyncio
@@ -2188,8 +2178,6 @@ async def test_widget_sleep_run_just_inside_16_hours_is_not_clipped(tmp_path):
 
 @pytest.mark.asyncio
 async def test_widget_sleep_ignores_the_test_alert_device(tmp_path):
-    from app.alerts import ALERTS
-
     store, session, app, aid = await _sleep_setup(tmp_path)
     now = datetime.now(UTC)  # one clock for every sample
     start = _ago(now, minutes=30)
@@ -2197,50 +2185,41 @@ async def test_widget_sleep_ignores_the_test_alert_device(tmp_path):
     for m in (22, 14, 6):
         await _seed_raw(store, _ago(now, minutes=m), aid, sleep_state=8)
     await _seed_raw(store, _ago(now, seconds=5), aid, sleep_state=8)
-    ALERTS.reset()
-    try:
-        with client_for(app, session) as client:
-            assert client.post("/api/alert/test", json={"level": "red", "seconds": 60}).status_code == 200
-            body = client.get("/api/widget-series").json()
-            state = client.get("/api/alert-state").json()
-        assert body["device_serial"] == "AC123"
-        assert body["sleep"] == {"state": "asleep", "since": start}
-        assert state["active_level"] == "red"          # the test alert is untouched
-    finally:
-        ALERTS.reset()
+    with client_for(app, session) as client:
+        assert client.post("/api/alert/test", json={"level": "red", "seconds": 60}).status_code == 200
+        body = client.get("/api/widget-series").json()
+        state = client.get("/api/alert-state").json()
+    assert body["device_serial"] == "AC123"
+    assert body["sleep"] == {"state": "asleep", "since": start}
+    assert state["active_level"] == "red"          # the test alert is untouched
 
 
 @pytest.mark.asyncio
 async def test_widget_sleep_is_read_only_for_alert_state(tmp_path):
     import time
 
-    from app.alerts import ALERTS
     from app.models import OwletReading
 
     store, session, app, aid = await _sleep_setup(tmp_path)
     now = datetime.now(UTC)  # one clock for every sample
     await _seed_raw(store, _ago(now, minutes=5), aid, sleep_state=8, oxygen_saturation=80)
     await _seed_raw(store, _ago(now, seconds=5), aid, sleep_state=8, oxygen_saturation=80)
-    ALERTS.reset()
-    try:
-        now = datetime.now(UTC)
-        for i in range(3):
-            ALERTS.observe(
-                aid, "Baby",
-                OwletReading(device_serial="AC123", recorded_at=now + timedelta(seconds=i),
-                             oxygen_saturation=80, heart_rate=130, sleep_state="8"),
-                90, 86, time.time(),
-            )
-        with client_for(app, session) as client:
-            before = client.get("/api/alert-state").json()
-            body = client.get("/api/widget-series").json()
-            after = client.get("/api/alert-state").json()
-        assert body["sleep"]["state"] == "asleep"
-        for key in ("level", "active_level", "snoozed", "acknowledged", "awake_event_id"):
-            assert before[key] == after[key], key
-        assert after["active_level"] == "red"
-    finally:
-        ALERTS.reset()
+    now = datetime.now(UTC)
+    for i in range(3):
+        app.state.alert_monitor.observe(
+            aid, "Baby",
+            OwletReading(device_serial="AC123", recorded_at=now + timedelta(seconds=i),
+                         oxygen_saturation=80, heart_rate=130, sleep_state="8"),
+            90, 86, time.time(),
+        )
+    with client_for(app, session) as client:
+        before = client.get("/api/alert-state").json()
+        body = client.get("/api/widget-series").json()
+        after = client.get("/api/alert-state").json()
+    assert body["sleep"]["state"] == "asleep"
+    for key in ("level", "active_level", "snoozed", "acknowledged", "awake_event_id"):
+        assert before[key] == after[key], key
+    assert after["active_level"] == "red"
 
 
 @pytest.mark.asyncio
@@ -2274,7 +2253,7 @@ async def test_custom_alert_ignores_stale_cloud_reading(tmp_path):
     await store.update_account_preferences(
         account["id"], dashboard_preferences={"o2_alert_threshold": 90}
     )
-    poller = Poller(store, read_once=None, account_id=account["id"])
+    poller = Poller(store, read_once=None, account_id=account["id"], alert_monitor=AlertMonitor())
     now = datetime(2026, 7, 13, 2, 0, 0, tzinfo=UTC)
     poller._wall_clock = lambda: now.timestamp()
     stale_reading = normalize_reading(

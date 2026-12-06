@@ -604,9 +604,6 @@ def _device_broke_through(
 
 class AlertMonitor:
     def __init__(self) -> None:
-        self.reset()
-
-    def reset(self) -> None:
         self.trackers: dict[tuple[int, str], DeviceAlertTracker] = {}
         self.users: dict[int, _UserAlerts] = {}
         self._awake_counter = 0
@@ -859,6 +856,3 @@ class AlertMonitor:
             "devices": devices,
             "awake_event_id": max(awake_ids, default=None),
         }
-
-
-ALERTS = AlertMonitor()
