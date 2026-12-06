@@ -1968,6 +1968,12 @@
       }
     }
 
+    let refreshTimer;
+    function scheduleRefresh() {
+      clearInterval(refreshTimer);
+      refreshTimer = setInterval(refresh, Math.max(5, pollSeconds) * 1000);
+    }
+
     let bootRetryMs = 5000, bootTimer = null, booted = false;
     // Throws on any non-2xx so callers keep their last good data; a 401
     // means the session ended, so go sign in again instead of showing stale numbers.
@@ -2028,15 +2034,21 @@
       await refresh();
       ensureHistoryHours(Math.max(3, Math.ceil(windowMs / 3600000)));
       rollupsReady.then(refresh);
-      setInterval(refresh, Math.max(5, pollSeconds) * 1000);
+      scheduleRefresh();
       setInterval(async () => {  // refresh baselines occasionally
         const data = await fetch(`/api/rollups?bucket=5m&hours=192&limit=100000${scopeQuery()}`).then(r => r.json()).catch(() => null);
         if (data) rollups = data.rollups || rollups;
       }, 5 * 60 * 1000);
       setInterval(loadEvents, 5 * 60 * 1000);
       document.addEventListener('owlet:prefs-changed', event => {
-        const prefs = (event.detail && event.detail.dashboard_preferences) || null;
+        const account = event.detail;
+        const prefs = account?.dashboard_preferences;
         if (!prefs) return;
+        const interval = account.poll_interval_seconds;
+        if (interval && interval !== pollSeconds) {
+          pollSeconds = interval;
+          scheduleRefresh();
+        }
         O2 = window.owletO2(prefs);
         DISPLAY = {
           o2: prefs.o2_display === 'smoothed' ? 'smoothed' : 'raw',

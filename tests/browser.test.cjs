@@ -48,6 +48,58 @@ test('Today boots with an empty readings response', async t => {
   assert.equal(document.getElementById('statusLine').textContent, 'No readings in the last hour.');
 });
 
+test('Today updates its refresh cadence, stale vitals and chart gaps after a poll interval change', async t => {
+  const now = Date.UTC(2026, 0, 15, 12);
+  const account = { id: 1, poll_interval_seconds: 5, dashboard_preferences: {} };
+  const readings = [285, 280, 130, 125].map(age => ({
+    recorded_at: new Date(now - age * 1000).toISOString(),
+    heart_rate: 110,
+    oxygen_saturation: 97,
+  }));
+  const { window, document, requests, advance } = await loadPage(t, 'today', {
+    now,
+    api(request) {
+      if (request.url.pathname === '/api/accounts') return { json: { accounts: [account] } };
+      if (request.method === 'PATCH' && request.url.pathname === '/api/accounts/1') {
+        account.poll_interval_seconds = JSON.parse(request.body).poll_interval_seconds;
+        return { json: { account } };
+      }
+      if (request.url.pathname === '/api/readings') return { json: readings };
+      return bootApi(request);
+    },
+  });
+  const refreshes = () => requests.filter(({ url }) =>
+    url.pathname === '/api/readings' && url.searchParams.get('hours') === '1').length;
+  const stale = () => document.getElementById('card-o2').classList.contains('stale');
+  const traceCount = () => document.querySelectorAll('#o2G polyline').length;
+  const interval = document.getElementById('pollIntervalSetting');
+  async function setIntervalPref(seconds) {
+    interval.value = String(seconds);
+    interval.dispatchEvent(new window.Event('change', { bubbles: true }));
+    await advance(0);
+  }
+
+  const bootRefreshes = refreshes();
+  await advance(5_000);
+  assert.equal(refreshes(), bootRefreshes + 1);
+  assert.equal(stale(), true);
+  assert.equal(traceCount(), 2);
+
+  await setIntervalPref(60);
+  assert.equal(stale(), false);
+  assert.equal(traceCount(), 1);
+  await advance(59_999);
+  assert.equal(refreshes(), bootRefreshes + 1);
+  await advance(1);
+  assert.equal(refreshes(), bootRefreshes + 2);
+
+  await setIntervalPref(5);
+  assert.equal(stale(), true);
+  assert.equal(traceCount(), 2);
+  await advance(5_000);
+  assert.equal(refreshes(), bootRefreshes + 3);
+});
+
 test('Tonight boots with an empty rollup response', async t => {
   const { document, requests } = await loadPage(t, 'tonight', { api: bootApi });
   assert.ok(requests.some(({ url }) => url.pathname === '/api/rollups'));
