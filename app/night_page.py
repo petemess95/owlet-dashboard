@@ -17,7 +17,7 @@ NIGHT_BODY = """<div class="night-nav" role="group" aria-label="Choose a night">
     <p class="lede" id="lede"></p>
     <div id="content"></div>"""
 
-NIGHT_SCRIPTS = '<script src="/static/pages/night.js"></script>'
+NIGHT_SCRIPTS = '<script src="/insights.js"></script><script src="/static/pages/night.js"></script>'
 
 
 def render_night_page() -> str:

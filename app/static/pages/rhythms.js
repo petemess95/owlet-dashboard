@@ -170,14 +170,6 @@
       if (weeks <= 16) return ` At ${weeks} weeks ${baby()} is right in the 6–16 week window when the body clock switches on and night sleep consolidates fastest.`;
       return ` At ${months} month${months === 1 ? '' : 's'}, a consolidated night is typical — steadier and higher is better.`;
     }
-    function nightWindowFrom(prefs) {
-      const toMin = (value, fallback) => {
-        const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(value || '');
-        return m ? Number(m[1]) * 60 + Number(m[2]) : fallback;
-      };
-      const win = { start: toMin(prefs.night_start, 19 * 60), end: toMin(prefs.night_end, 7 * 60) };
-      return win.start > win.end ? win : { start: 19 * 60, end: 7 * 60 }; // night must cross midnight
-    }
     function nightOf(t) {
       const d = new Date(t);
       const mins = d.getHours() * 60 + d.getMinutes();
@@ -740,7 +732,7 @@
         O2 = window.owletO2(prefs);
         deviceName = prefs.baby_name || null;
         BABY = deviceName;
-        NIGHT = nightWindowFrom(prefs);
+        NIGHT = window.OwletInsights.nightWindowFrom(prefs);
         BIRTH = prefs.birth_date || null;
         FEEDS = prefs.feed_tracking !== false;
       } catch (error) {

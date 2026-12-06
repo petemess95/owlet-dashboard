@@ -894,14 +894,6 @@
 
     // ---- the user's night window (default 7 PM -> 7 AM) --------------------
     let NIGHT = { start: 19 * 60, end: 7 * 60 };
-    function nightWindowFrom(prefs) {
-      const toMin = (value, fallback) => {
-        const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(value || '');
-        return m ? Number(m[1]) * 60 + Number(m[2]) : fallback;
-      };
-      const win = { start: toMin(prefs.night_start, 19 * 60), end: toMin(prefs.night_end, 7 * 60) };
-      return win.start > win.end ? win : { start: 19 * 60, end: 7 * 60 }; // night must cross midnight
-    }
     const clockOfMins = mins => {
       let h = Math.floor(mins / 60) % 24; const m = String(mins % 60).padStart(2, '0');
       const ap = h >= 12 ? 'PM' : 'AM'; h = h % 12 || 12;
@@ -2001,7 +1993,7 @@
         const prefs = (account && account.dashboard_preferences) || {};
         if (prefs.baby_name) deviceName = prefs.baby_name;
         O2 = window.owletO2(prefs);
-        NIGHT = nightWindowFrom(prefs);
+        NIGHT = I.nightWindowFrom(prefs);
         DISPLAY = {
           o2: prefs.o2_display === 'smoothed' ? 'smoothed' : 'raw',
           move: prefs.movement_source === 'bucket' ? 'bucket' : 'raw'
