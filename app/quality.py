@@ -6,6 +6,22 @@ from typing import Any
 from app.models import OwletReading, real_time_vitals
 
 
+def reading_in_period(
+    reading: OwletReading,
+    start: datetime,
+    end: datetime,
+    *,
+    include_end: bool = True,
+) -> bool:
+    if include_end:
+        return start <= reading.recorded_at <= end
+    return start <= reading.recorded_at < end
+
+
+def reading_in_any_period(reading: OwletReading, intervals: list[tuple[datetime, datetime]]) -> bool:
+    return any(reading_in_period(reading, start, end) for start, end in intervals)
+
+
 def is_offline_reading(reading: OwletReading) -> bool:
     """Return true when the sock/device is not producing physiological readings.
 
