@@ -50,7 +50,6 @@ from app.dashboard import render_dashboard
 from app.night_page import render_night_page
 from app.now_page import render_now_page
 from app.owlet_client import OwletClient
-from app.oxygen_challenges import parse_time
 from app.poller import Poller, build_account_poller, create_account_poller, create_owlet_poller
 from app.pwa import MANIFEST, SERVICE_WORKER_JS
 from app.quality import is_offline_reading
@@ -58,6 +57,7 @@ from app.ratelimit import RateLimiter
 from app.rhythms_page import render_rhythms_page
 from app.security import hash_password
 from app.store import ReadingStore
+from app.timeutil import parse_time
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)

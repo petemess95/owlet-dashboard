@@ -5,6 +5,14 @@ import pytest
 
 from app.models import OwletReading, normalize_reading
 from app.store import ReadingStore
+from app.timeutil import parse_time
+
+
+@pytest.mark.parametrize("value", ["2026-12-01T03:00:00", "2026-11-30T22:00:00-05:00"])
+def test_parse_time_normalizes_to_utc(value):
+    parsed = parse_time(value)
+    assert parsed == datetime(2026, 12, 1, 3, tzinfo=UTC)
+    assert parsed.tzinfo is UTC
 
 
 @pytest.mark.asyncio

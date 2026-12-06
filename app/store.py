@@ -12,9 +12,10 @@ import aiosqlite
 from app.analytics import duration_cap
 from app.models import OwletReading, newest_status_timestamp, raw_alert_mask_has, raw_flag_active
 from app.notifications import NotificationEvent, extract_notifications
-from app.oxygen_challenges import challenge_analysis, parse_time, reading_in_any_period
-from app.quality import FrozenVitalsDetector, is_offline_reading
+from app.oxygen_challenges import challenge_analysis
+from app.quality import FrozenVitalsDetector, is_offline_reading, reading_in_any_period
 from app.security import protect_secret, unprotect_secret
+from app.timeutil import parse_time
 
 logger = logging.getLogger(__name__)
 

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
 from app.analytics import (
@@ -12,38 +12,10 @@ from app.analytics import (
     iter_device_intervals,
 )
 from app.models import OwletReading
-from app.quality import is_offline_reading
+from app.quality import is_offline_reading, reading_in_period
+from app.timeutil import parse_time
 
 CRITICAL_OXYGEN_SAMPLE_THRESHOLD = 88
-
-
-def parse_time(value: str | datetime) -> datetime:
-    """Parse a challenge time into an aware UTC datetime. A naive value is
-    taken as UTC, so stored legacy values can't raise naive/aware TypeErrors."""
-    moment = value if isinstance(value, datetime) else datetime.fromisoformat(value.replace("Z", "+00:00"))
-    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
-
-
-def serialize_time(value: str | datetime | None) -> str | None:
-    if value is None:
-        return None
-    return parse_time(value).isoformat()
-
-
-def reading_in_period(
-    reading: OwletReading,
-    start: datetime,
-    end: datetime,
-    *,
-    include_end: bool = True,
-) -> bool:
-    if include_end:
-        return start <= reading.recorded_at <= end
-    return start <= reading.recorded_at < end
-
-
-def reading_in_any_period(reading: OwletReading, intervals: list[tuple[datetime, datetime]]) -> bool:
-    return any(reading_in_period(reading, start, end) for start, end in intervals)
 
 
 def period_summary(
