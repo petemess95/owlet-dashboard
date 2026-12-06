@@ -2422,6 +2422,7 @@ dependencies = [
 name = "owlet-dashboard-desktop"
 version = "0.2.2"
 dependencies = [
+ "serde",
  "serde_json",
  "tauri",
  "tauri-build",
