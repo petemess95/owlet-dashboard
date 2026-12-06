@@ -10,6 +10,7 @@ import re
 import time
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from pathlib import Path as FilePath
 from tempfile import NamedTemporaryFile
 from typing import Literal
@@ -58,7 +59,12 @@ from app.config import Settings
 from app.night_page import render_night_page
 from app.now_page import render_now_page
 from app.owlet_client import OwletClient
-from app.poller import Poller, build_account_poller, create_account_poller, create_owlet_poller
+from app.poller import (
+    CollectorRegistry,
+    build_account_poller,
+    create_account_poller,
+    create_owlet_poller,
+)
 from app.pwa import MANIFEST, SERVICE_WORKER_JS
 from app.quality import is_offline_reading
 from app.ratelimit import RateLimiter
@@ -163,32 +169,13 @@ def create_app(
     store = store or ReadingStore(settings.database_path)
     auth_store = auth_store or AuthStore(settings.database_path)
     alert_monitor = AlertMonitor()
-    state: dict[str, object] = {"store": store}
+    collectors = CollectorRegistry()
     rollup_cache: dict[tuple, tuple[float, dict]] = {}
     account_lock = asyncio.Lock()
-
-    async def _stop_all_pollers() -> None:
-        live = state.get("pollers")
-        pollers = list(live) if isinstance(live, list) else []
-        state["pollers"] = []
-        for poller in pollers:
-            await poller.stop()
-        live_clients = state.get("clients")
-        clients = list(live_clients) if isinstance(live_clients, list) else []
-        state["clients"] = []
-        for client in clients:
-            try:
-                await client.close()
-            except Exception:
-                logger.exception("Could not close an Owlet client")
-        alert_monitor.clear_all_silence()
 
     async def _start_local_pollers() -> None:
         if not start_poller:
             return
-        pollers: list[Poller] = state.setdefault("pollers", [])  # type: ignore[assignment]
-        clients: list[OwletClient] = state.setdefault("clients", [])  # type: ignore[assignment]
-        running_ids = {p.account_id for p in pollers}
         accounts = await store.list_accounts()
         token_accounts = [
             account
@@ -198,7 +185,7 @@ def create_app(
         ]
         if token_accounts:
             for account in token_accounts:
-                if int(account["id"]) in running_ids:
+                if collectors.get(int(account["id"])) is not None:
                     continue
                 try:
                     poller, client = await create_account_poller(
@@ -210,13 +197,10 @@ def create_app(
                         alert_monitor=alert_monitor,
                         password=account.get("owlet_password"),
                     )
-                    poller.client = client
-                    poller.start()
-                    pollers.append(poller)
-                    clients.append(client)
+                    collectors.start(poller, client)
                 except Exception:
                     logger.exception("Could not start Owlet poller for account_id=%s", account.get("id"))
-        elif settings.has_owlet_credentials and not pollers:
+        elif settings.has_owlet_credentials and not collectors:
             try:
                 # Bind to the stored account with this email; never take over
                 # another account. Create one only when none matches.
@@ -253,13 +237,10 @@ def create_app(
                     account_id=default_account_id,
                     alert_monitor=alert_monitor,
                 )
-                poller.client = client
-                poller.start()
-                pollers.append(poller)
-                clients.append(client)
+                collectors.start(poller, client)
             except Exception:
                 logger.exception("Could not start Owlet poller")
-        elif not pollers:
+        elif not collectors:
             logger.warning("No Owlet token account or OWLET_EMAIL/OWLET_PASSWORD set; dashboard will show stored data only")
 
     @asynccontextmanager
@@ -287,10 +268,12 @@ def create_app(
                 pass
             except Exception:
                 logger.exception("Deferred backfill task ended with an error")
-            await _stop_all_pollers()
+            await collectors.stop_all()
+            alert_monitor.clear_all_silence()
 
     app = FastAPI(title="Owlet History Server", lifespan=lifespan)
-    app.state.owlet_state = state
+    app.state.owlet_state = {"store": store}
+    app.state.collectors = collectors
     app.state.alert_monitor = alert_monitor
     app.state.settings = settings
     app.state.auth_store = auth_store
@@ -438,7 +421,7 @@ def create_app(
     async def health(request: Request) -> dict[str, object]:
         payload = {
             "ok": True,
-            "collecting": bool(state.get("pollers")),
+            "collecting": bool(collectors),
             "has_credentials": settings.has_owlet_credentials,
             "desktop_mode": settings.desktop_mode,
             "version": _app_version(),
@@ -488,9 +471,7 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Account not found") from exc
         if poll_interval is not None:
-            for poller in state.get("pollers", []):  # type: ignore[union-attr]
-                if poller.account_id == account_id:
-                    poller.interval_seconds = poll_interval
+            collectors.set_interval(account_id, poll_interval)
         return {"account": _public_account(account)}
 
     async def _scope(user: dict, account: int | None) -> list[int]:
@@ -500,21 +481,6 @@ def create_app(
         if account not in owned:
             raise HTTPException(status_code=404, detail="Not found")
         return [account]
-
-    async def _stop_account_pollers(account_id: int) -> None:
-        live = state.setdefault("pollers", [])  # type: ignore[union-attr]
-        clients = state.setdefault("clients", [])  # type: ignore[union-attr]
-        for poller in [p for p in live if p.account_id == account_id]:
-            await poller.stop()
-            live.remove(poller)
-            client = poller.client
-            if client is not None:
-                if client in clients:
-                    clients.remove(client)
-                try:
-                    await client.close()
-                except Exception:
-                    logger.exception("Could not close the Owlet client for account_id=%s", account_id)
 
     async def _link_owlet_account(payload: dict[str, object], user: dict) -> dict:
         if not app.state.rate_limiter.allow(
@@ -574,13 +540,8 @@ def create_app(
                     )
                 account_id = int(account["id"])
                 if start_poller:
-                    # Exactly one poller per account: stop any already running for
-                    # this account (e.g. started on boot) before attaching the new client.
-                    await _stop_account_pollers(account_id)
-                    live = state.setdefault("pollers", [])  # type: ignore[union-attr]
-                    # Already connected above; the connect callback lets the
-                    # poller rediscover socks later (a failing or new sock).
-                    poller = build_account_poller(
+                    build_poller = partial(
+                        build_account_poller,
                         store,
                         client,
                         account_id,
@@ -588,9 +549,7 @@ def create_app(
                         alert_monitor=alert_monitor,
                         connected=True,
                     )
-                    poller.start()
-                    live.append(poller)
-                    state.setdefault("clients", []).append(client)  # type: ignore[union-attr]
+                    await collectors.replace(account_id, build_poller, client)
                     client = None
             return account
         except HTTPException:
@@ -622,7 +581,7 @@ def create_app(
         typed confirmation."""
         async with account_lock:
             await _scope(user, account_id)  # 404s unless the user owns it
-            await _stop_account_pollers(account_id)
+            await collectors.stop(account_id)
             deleted = await store.delete_account(account_id, user_id=user["id"])
             if not deleted:
                 raise HTTPException(status_code=404, detail="Not found")
@@ -638,7 +597,7 @@ def create_app(
         same login reactivates this account with its data intact."""
         async with account_lock:
             await _scope(user, account_id)  # 404s unless the user owns it
-            await _stop_account_pollers(account_id)
+            await collectors.stop(account_id)
             updated = await store.disconnect_account(account_id, user_id=user["id"])
             if not updated:
                 raise HTTPException(status_code=404, detail="Not found")
@@ -800,27 +759,22 @@ def create_app(
         else the configured default. A multi-account scope takes the slowest
         account's cap: a documented approximation, generous only to the
         faster accounts and never zeroing the slow one's intervals."""
+        interval = collectors.max_interval(ids)
+        if interval is not None:
+            return duration_cap(interval)
+        try:
+            accounts = await store.list_accounts()
+        except Exception:
+            logger.exception("Could not read poll intervals; using the default cap")
+            accounts = []
         wanted = None if ids is None else set(ids)
         intervals = [
-            int(interval)
-            for p in state.get("pollers", [])  # type: ignore[union-attr]
-            if (wanted is None or p.account_id in wanted)
-            and isinstance((interval := p.interval_seconds), int)
+            interval
+            for a in accounts
+            if (wanted is None or int(a["id"]) in wanted)
+            and isinstance((interval := a.get("poll_interval_seconds")), int)
             and interval > 0
         ]
-        if not intervals:
-            try:
-                accounts = await store.list_accounts()
-            except Exception:
-                logger.exception("Could not read poll intervals; using the default cap")
-                accounts = []
-            intervals = [
-                int(interval)
-                for a in accounts
-                if (wanted is None or int(a["id"]) in wanted)
-                and isinstance((interval := a.get("poll_interval_seconds")), int)
-                and interval > 0
-            ]
         return duration_cap(max(intervals, default=settings.poll_interval_seconds))
 
     async def _o2_thresholds_for(user: dict, ids: list[int]) -> tuple[int, int]:
@@ -1022,46 +976,11 @@ def create_app(
             logger.exception("Could not read snooze preference; using default")
             return SNOOZE_SECONDS
 
-    def _collector_summary(ids: list[int]) -> tuple[bool, str]:
-        """(collecting, collector_status) for the caller's own accounts only."""
-        wanted = set(ids)
-        mine = [
-            p
-            for p in state.get("pollers", [])  # type: ignore[union-attr]
-            if p.account_id in wanted
-        ]
-        if not mine:
-            return False, "none"
-        statuses = {
-            "retrying"
-            if (p._task is not None and p._task.done())
-            else p.status
-            for p in mine
-        }
-        for worst in ("needs_signin", "retrying", "starting"):
-            if worst in statuses:
-                return True, worst
-        return True, "ok"
-
-    def _recording_fault(ids: list[int]) -> bool:
-        wanted = set(ids)
-        return any(
-            bool(p.recording_fault)
-            for p in state.get("pollers", [])  # type: ignore[union-attr]
-            if p.account_id in wanted
-        )
-
     async def _poll_interval_seconds(user: dict, ids: list[int]) -> int | None:
+        live_interval = collectors.max_interval(ids)
+        if live_interval is not None:
+            return live_interval
         wanted = set(ids)
-        poller_intervals = [
-            int(interval)
-            for p in state.get("pollers", [])  # type: ignore[union-attr]
-            if p.account_id in wanted
-            and isinstance((interval := p.interval_seconds), int)
-            and interval > 0
-        ]
-        if poller_intervals:
-            return max(poller_intervals)
         accounts = await store.list_accounts(user_id=user["id"])
         account_intervals = [
             int(interval)
@@ -1075,13 +994,13 @@ def create_app(
     @app.get("/api/alert-state")
     async def alert_state(user: dict = Depends(require_user)):
         ids = await _scope(user, None)
-        collecting, collector_status = _collector_summary(ids)
+        collecting, collector_status = collectors.summary(ids)
         payload = alert_monitor.state(
             user["id"], ids, collecting, monotonic_now(),
             snooze_seconds=await _snooze_seconds_for(user, ids),
         )
         payload["collector_status"] = collector_status
-        payload["recording_fault"] = _recording_fault(ids)
+        payload["recording_fault"] = collectors.recording_fault(ids)
         payload["poll_interval_seconds"] = await _poll_interval_seconds(user, ids)
         return payload
 
@@ -1116,10 +1035,9 @@ def create_app(
     def _account_interval(account_id: int, account: dict | None = None) -> int:
         """One account's poll interval: its live poller, else the stored
         setting, else the configured default."""
-        for p in state.get("pollers", []):  # type: ignore[union-attr]
-            interval = p.interval_seconds
-            if p.account_id == account_id and isinstance(interval, int) and interval > 0:
-                return interval
+        collector = collectors.get(account_id)
+        if collector is not None and (interval := collector.effective_interval) is not None:
+            return interval
         stored = (account or {}).get("poll_interval_seconds")
         if isinstance(stored, int) and stored > 0:
             return stored
@@ -1188,7 +1106,7 @@ def create_app(
 
         # Read-only: same call /api/alert-state makes on every poll.
         alert = alert_monitor.state(
-            user["id"], ids, _collector_summary(ids)[0], monotonic_now(),
+            user["id"], ids, collectors.summary(ids)[0], monotonic_now(),
             snooze_seconds=await _snooze_seconds_for(user, ids),
         )
         chosen: tuple[int, str] | None = None
@@ -1274,13 +1192,13 @@ def create_app(
         now = monotonic_now()
         alert_monitor.set_test(user["id"], body.level, body.seconds, now)
         ids = await _scope(user, None)
-        collecting, collector_status = _collector_summary(ids)
+        collecting, collector_status = collectors.summary(ids)
         payload = alert_monitor.state(
             user["id"], ids, collecting, now,
             snooze_seconds=await _snooze_seconds_for(user, ids),
         )
         payload["collector_status"] = collector_status
-        payload["recording_fault"] = _recording_fault(ids)
+        payload["recording_fault"] = collectors.recording_fault(ids)
         payload["poll_interval_seconds"] = await _poll_interval_seconds(user, ids)
         return payload
 
