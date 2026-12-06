@@ -10,10 +10,8 @@ from typing import Any
 
 import aiosqlite
 
-from app.analytics import duration_cap
 from app.models import OwletReading, newest_status_timestamp, raw_alert_mask_has, raw_flag_active
 from app.notifications import NotificationEvent, extract_notifications
-from app.oxygen_challenges import challenge_analysis
 from app.quality import FrozenVitalsDetector, is_offline_reading, reading_in_any_period
 from app.security import protect_secret, unprotect_secret
 from app.timeutil import parse_time
@@ -264,11 +262,15 @@ class ReadingStore:
                 """
             )
             await self._ensure_account_schema(db)
+            closed_challenges = await self._close_open_challenges(db)
+            await self._ensure_challenge_times_utc(db)
             if run_backfills:
                 await self._ensure_notification_backfill(db)
                 await self._ensure_frozen_vitals_backfill(db)
             await db.commit()
         self._schema_ready = True
+        if closed_challenges:
+            logger.info("Closed %d open oxygen challenges", closed_challenges)
 
     async def run_deferred_backfills(self) -> None:
         """Run non-blocking schema data backfills after startup begins serving."""
@@ -290,7 +292,6 @@ class ReadingStore:
         await self._ensure_care_event_columns(db)
         await self._ensure_notifications_account_schema(db, default_account_id)
         await self._ensure_challenges_account_schema(db, default_account_id)
-        await self._ensure_challenge_times_utc(db)
         await db.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_readings_account_device_time_unique "
             "ON readings(account_id, device_serial, recorded_at)"
@@ -473,6 +474,22 @@ class ReadingStore:
             return
         await db.execute("ALTER TABLE oxygen_challenges ADD COLUMN account_id INTEGER")
         await db.execute("UPDATE oxygen_challenges SET account_id = ? WHERE account_id IS NULL", (default_account_id,))
+
+    async def _close_open_challenges(self, db: aiosqlite.Connection) -> int:
+        """Pin each legacy open period at the latest stored reading for its account."""
+        cursor = await db.execute(
+            """
+            UPDATE oxygen_challenges
+            SET end_time = COALESCE(
+                (SELECT MAX(recorded_at) FROM readings
+                 WHERE readings.account_id = oxygen_challenges.account_id),
+                ?
+            )
+            WHERE end_time IS NULL OR end_time = ''
+            """,
+            (datetime.now(UTC).isoformat(),),
+        )
+        return cursor.rowcount
 
     async def _ensure_challenge_times_utc(self, db: aiosqlite.Connection) -> None:
         """Rewrite challenge times stored with another offset (or none) to UTC.
@@ -1360,84 +1377,6 @@ class ReadingStore:
             for row in rows
         ]
 
-    async def create_oxygen_challenge(
-        self,
-        start_time: str | datetime,
-        end_time: str | datetime | None = None,
-        label: str = "Oxygen challenge",
-        notes: str = "",
-        account_id: int | None = None,
-    ) -> dict[str, Any]:
-        await self.init()
-        if not account_id:
-            raise ValueError("account_id is required")
-        start = _utc_iso(start_time)
-        end = _utc_iso(end_time) if end_time else None
-        async with self._connect() as db:
-            cursor = await db.execute(
-                """
-                INSERT INTO oxygen_challenges (account_id, start_time, end_time, label, notes, updated_at)
-                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-                """,
-                (account_id, start, end, label or "Oxygen challenge", notes or ""),
-            )
-            await db.commit()
-            challenge_id = int(cursor.lastrowid)
-        return await self.get_oxygen_challenge(challenge_id)
-
-    async def update_oxygen_challenge(
-        self,
-        challenge_id: int,
-        *,
-        start_time: str | datetime | None = None,
-        end_time: str | datetime | None = None,
-        label: str | None = None,
-        notes: str | None = None,
-        clear_end_time: bool = False,
-    ) -> dict[str, Any]:
-        await self.init()
-        current = await self._get_oxygen_challenge_row(challenge_id)
-        if not current:
-            raise KeyError(challenge_id)
-        start = _utc_iso(start_time) if start_time else current[2]
-        end = None if clear_end_time else (_utc_iso(end_time) if end_time else current[3])
-        async with self._connect() as db:
-            await db.execute(
-                """
-                UPDATE oxygen_challenges
-                SET start_time = ?, end_time = ?, label = ?, notes = ?, updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
-                """,
-                (
-                    start,
-                    end,
-                    label if label is not None else current[4],
-                    notes if notes is not None else current[5],
-                    challenge_id,
-                ),
-            )
-            await db.commit()
-        return await self.get_oxygen_challenge(challenge_id)
-
-    async def delete_oxygen_challenge(
-        self,
-        challenge_id: int,
-        account_ids: list[int] | None = None,
-    ) -> int:
-        await self.init()
-        where = "WHERE id = ?"
-        params: list[Any] = [challenge_id]
-        if account_ids is not None:
-            if not account_ids:
-                return 0
-            placeholders = ",".join("?" for _ in account_ids)
-            where += f" AND account_id IN ({placeholders})"
-            params.extend(account_ids)
-        async with self._connect() as db:
-            cursor = await db.execute(f"DELETE FROM oxygen_challenges {where}", params)
-            await db.commit()
-            return cursor.rowcount or 0
-
     async def insert_custom_notification(
         self,
         *,
@@ -1563,75 +1502,6 @@ class ReadingStore:
             "duration_min": row[8] if len(row) > 8 else None,
         }
 
-    async def get_oxygen_challenges(
-        self,
-        hours: int | None = 24,
-        limit: int = 100,
-        offset: int = 0,
-        device_serial: str | None = None,
-        account_id: int | None = None,
-        account_ids: list[int] | None = None,
-    ) -> dict[str, Any]:
-        await self.init()
-        if account_ids is not None and not account_ids:
-            return {"items": [], "total": 0, "limit": limit, "offset": offset}
-        rows, total = await self._oxygen_challenge_rows(
-            hours=hours, limit=limit, offset=offset, account_id=account_id, account_ids=account_ids
-        )
-        analysis_hours = None if hours is None else min(24 * 365, max(int(hours) * 2, int(hours) + 24))
-        readings = await self.get_analysis_readings(
-            hours=analysis_hours,
-            limit=100_000,
-            device_serial=device_serial,
-            account_id=account_id,
-            account_ids=account_ids,
-        )
-        latest = readings[-1].recorded_at if readings else None
-        caps = await self._duration_caps({int(row[1]) for row in rows})
-        items = [
-            challenge_analysis(
-                self._row_to_challenge(row), readings, latest, max_gap_seconds=caps[int(row[1])]
-            )
-            for row in rows
-        ]
-        return {"items": items, "total": total, "limit": limit, "offset": offset}
-
-    async def get_oxygen_challenge(
-        self,
-        challenge_id: int,
-        account_id: int | None = None,
-        account_ids: list[int] | None = None,
-    ) -> dict[str, Any]:
-        await self.init()
-        row = await self._get_oxygen_challenge_row(
-            challenge_id, account_id=account_id, account_ids=account_ids
-        )
-        if not row:
-            raise KeyError(challenge_id)
-        challenge_account_id = int(row[1])
-        readings = await self.get_readings(hours=None, limit=100_000, account_id=challenge_account_id)
-        latest = readings[-1].recorded_at if readings else None
-        caps = await self._duration_caps({challenge_account_id})
-        payload = challenge_analysis(
-            self._row_to_challenge(row), readings, latest,
-            max_gap_seconds=caps[challenge_account_id],
-        )
-        start = parse_time(payload["start_time"])
-        end = parse_time(payload["effective_end_time"])
-        duration = end - start
-        prior_start = start - duration
-        payload["readings"] = [
-            reading.model_dump(mode="json", exclude={"raw"})
-            for reading in readings
-            if start <= reading.recorded_at <= end
-        ]
-        payload["prior_readings"] = [
-            reading.model_dump(mode="json", exclude={"raw"})
-            for reading in readings
-            if prior_start <= reading.recorded_at <= start
-        ]
-        return payload
-
     async def exclude_challenge_readings(
         self,
         readings: list[OwletReading],
@@ -1655,16 +1525,14 @@ class ReadingStore:
         await self.init()
         if account_ids is not None and not account_ids:
             return []
-        latest = await self._latest_timestamp(account_id=account_id, account_ids=account_ids)
-        fallback_end = parse_time(latest) if latest else datetime.now(UTC)
-        where = ""
+        where = "WHERE end_time IS NOT NULL AND end_time <> ''"
         params: list[Any] = []
         if account_id is not None:
-            where = "WHERE account_id = ?"
+            where += " AND account_id = ?"
             params = [account_id]
         elif account_ids is not None:
             placeholders = ",".join("?" for _ in account_ids)
-            where = f"WHERE account_id IN ({placeholders})"
+            where += f" AND account_id IN ({placeholders})"
             params = list(account_ids)
         async with self._connect() as db:
             cursor = await db.execute(
@@ -1672,76 +1540,7 @@ class ReadingStore:
                 params,
             )
             rows = await cursor.fetchall()
-        return [(parse_time(row[0]), parse_time(row[1]) if row[1] else fallback_end) for row in rows]
-
-    async def _oxygen_challenge_rows(
-        self,
-        hours: int | None = 24,
-        limit: int = 100,
-        offset: int = 0,
-        account_id: int | None = None,
-        account_ids: list[int] | None = None,
-    ) -> tuple[list[tuple[Any, ...]], int]:
-        if account_ids is not None and not account_ids:
-            return [], 0
-        latest = await self._latest_timestamp(account_id=account_id, account_ids=account_ids)
-        where_parts: list[str] = []
-        params: list[Any] = []
-        if account_id is not None:
-            where_parts.append("account_id = ?")
-            params.append(account_id)
-        elif account_ids is not None:
-            placeholders = ",".join("?" for _ in account_ids)
-            where_parts.append(f"account_id IN ({placeholders})")
-            params.extend(account_ids)
-        if latest and hours is not None:
-            cutoff = parse_time(latest) - timedelta(hours=int(hours))
-            where_parts.append("(end_time IS NULL OR end_time >= ?)")
-            params.append(cutoff.isoformat())
-        where = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
-        async with self._connect() as db:
-            count_cursor = await db.execute(f"SELECT COUNT(*) FROM oxygen_challenges {where}", params)
-            count_row = await count_cursor.fetchone()
-            cursor = await db.execute(
-                f"""
-                SELECT id, account_id, start_time, end_time, label, notes, created_at, updated_at
-                FROM oxygen_challenges
-                {where}
-                ORDER BY start_time DESC, id DESC
-                LIMIT ? OFFSET ?
-                """,
-                [*params, limit, offset],
-            )
-            rows = await cursor.fetchall()
-        return rows, int(count_row[0] or 0)
-
-    async def _get_oxygen_challenge_row(
-        self,
-        challenge_id: int,
-        account_id: int | None = None,
-        account_ids: list[int] | None = None,
-    ) -> tuple[Any, ...] | None:
-        if account_ids is not None and not account_ids:
-            return None
-        where = "WHERE id = ?"
-        params: list[Any] = [challenge_id]
-        if account_id is not None:
-            where += " AND account_id = ?"
-            params.append(account_id)
-        elif account_ids is not None:
-            placeholders = ",".join("?" for _ in account_ids)
-            where += f" AND account_id IN ({placeholders})"
-            params.extend(account_ids)
-        async with self._connect() as db:
-            cursor = await db.execute(
-                f"""
-                SELECT id, account_id, start_time, end_time, label, notes, created_at, updated_at
-                FROM oxygen_challenges
-                {where}
-                """,
-                params,
-            )
-            return await cursor.fetchone()
+        return [(parse_time(start), parse_time(end)) for start, end in rows]
 
     async def get_notifications(
         self,
@@ -2096,33 +1895,6 @@ class ReadingStore:
             sleep_state=row[9],
             details=json.loads(row[10]) if row[10] else {},
         )
-
-    async def _duration_caps(self, account_ids: set[int]) -> dict[int, int]:
-        """Per-account duration cap from each account's poll interval; an
-        account with no stored interval gets the 5 s-default fallback."""
-        intervals: dict[int, int | None] = {}
-        if account_ids:
-            marks = ",".join("?" for _ in account_ids)
-            async with self._connect() as db:
-                cursor = await db.execute(
-                    f"SELECT id, poll_interval_seconds FROM accounts WHERE id IN ({marks})",
-                    list(account_ids),
-                )
-                for row in await cursor.fetchall():
-                    intervals[int(row[0])] = None if row[1] is None else int(row[1])
-        return {aid: duration_cap(intervals.get(aid)) for aid in account_ids}
-
-    def _row_to_challenge(self, row: tuple[Any, ...]) -> dict[str, Any]:
-        return {
-            "id": row[0],
-            "account_id": row[1],
-            "start_time": row[2],
-            "end_time": row[3],
-            "label": row[4],
-            "notes": row[5],
-            "created_at": row[6],
-            "updated_at": row[7],
-        }
 
 
 def _deep_merge_preferences(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:

@@ -2,6 +2,7 @@ import asyncio
 import json
 from datetime import UTC, datetime, timedelta, timezone
 
+import aiosqlite
 import pytest
 
 from app.auth_store import AuthStore
@@ -247,187 +248,31 @@ async def test_account_preferences_ignore_nonfinite_numbers_and_booleans(app_bun
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("payload", "detail"), [
-    ({}, "start_time is required"),
-    ({"start_time": None}, "start_time is required"),
-    ({"start_time": ""}, "start_time is required"),
-    ({"start_time": "   "}, "start_time is required"),
-    ({"start_time": "not a date"}, "Invalid start_time"),
-    ({"start_time": "2026-07-02T10:00:00Z", "end_time": "not a date"}, "Invalid end_time"),
-    ({"start_time": "2026-07-02T10:00:00Z", "end_time": "   "}, "end_time is required"),
-    (
-        {"start_time": "2026-07-02T10:00:00Z", "end_time": "2026-07-02T09:00:00Z"},
-        "end_time must not be before start_time",
-    ),
-])
-async def test_create_oxygen_challenge_rejects_invalid_times(app_bundle, payload, detail):
+@pytest.mark.parametrize("has_challenge", [True, False], ids=["legacy-closed", "no-challenges"])
+async def test_historical_challenge_statistics(app_bundle, has_challenge):
     app, store, auth = app_bundle
     user, session = await make_user(auth, "owner@example.test")
-    await store.create_account(email="sock@example.test", user_id=user["id"])
+    account_id = (await store.create_account(email="sock@example.test", user_id=user["id"]))["id"]
+    await _seed_reading(store, "2026-07-02T00:00:00Z", spo2=97, account_id=account_id)
+    await _seed_reading(store, "2026-07-02T01:00:00Z", spo2=89, account_id=account_id)
+    await _seed_reading(store, "2026-07-02T02:00:00Z", spo2=99, account_id=account_id)
+    if has_challenge:
+        async with aiosqlite.connect(store.db_path) as db:
+            await db.execute(
+                "INSERT INTO oxygen_challenges (account_id, start_time, end_time) VALUES (?, ?, ?)",
+                (account_id, "2026-07-02T00:30:00+00:00", "2026-07-02T01:30:00+00:00"),
+            )
+            await db.commit()
 
     with client_for(app, session) as client:
-        response = client.post("/api/oxygen-challenges", json=payload)
-        assert response.status_code == 400
-        assert response.json()["detail"] == detail
-        assert client.get("/api/oxygen-challenges").json()["total"] == 0
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("payload", "detail"), [
-    ({"start_time": "not a date"}, "Invalid start_time"),
-    ({"end_time": "not a date"}, "Invalid end_time"),
-    ({"start_time": "   "}, "start_time is required"),
-    ({"end_time": "   "}, "end_time is required"),
-    ({"end_time": "2026-07-02T09:00:00Z"}, "end_time must not be before start_time"),
-    ({"start_time": "2026-07-02T12:00:00Z"}, "end_time must not be before start_time"),
-])
-async def test_update_oxygen_challenge_rejects_invalid_effective_times(app_bundle, payload, detail):
-    app, store, auth = app_bundle
-    user, session = await make_user(auth, "owner@example.test")
-    account = await store.create_account(email="sock@example.test", user_id=user["id"])
-    challenge = await store.create_oxygen_challenge(
-        start_time="2026-07-02T10:00:00Z", end_time="2026-07-02T11:00:00Z",
-        account_id=account["id"],
-    )
-
-    with client_for(app, session) as client:
-        path = f"/api/oxygen-challenges/{challenge['id']}"
-        response = client.patch(path, json=payload)
-        assert response.status_code == 400
-        assert response.json()["detail"] == detail
-        saved = client.get(path).json()
-        assert saved["start_time"] == challenge["start_time"]
-        assert saved["end_time"] == challenge["end_time"]
-        assert client.patch("/api/oxygen-challenges/999999", json=payload).status_code == 404
-
-
-@pytest.mark.asyncio
-async def test_oxygen_challenge_caps_text_and_allows_valid_time_updates(app_bundle):
-    app, store, auth = app_bundle
-    user, session = await make_user(auth, "owner@example.test")
-    await store.create_account(email="sock@example.test", user_id=user["id"])
-
-    with client_for(app, session) as client:
-        response = client.post("/api/oxygen-challenges", json={
-            "start_time": "2026-07-02T10:00:00+02:00",
-            "end_time": "2026-07-02T09:00:00Z",
-            "label": "L" * 100_000,
-            "notes": "N" * 100_000,
-        })
-        assert response.status_code == 200
-        created = response.json()
-        path = f"/api/oxygen-challenges/{created['id']}"
-        saved = client.get(path).json()
-        assert saved["label"] == "L" * 120
-        assert saved["notes"] == "N" * 2000
-        assert saved["start_time"] == "2026-07-02T08:00:00+00:00"   # stored in UTC
-
-        response = client.patch(path, json={
-            "start_time": "2026-07-02T12:00:00Z", "end_time": None,
-            "label": "l" * 100_000, "notes": "n" * 100_000,
-        })
-        assert response.status_code == 200
-        saved = client.get(path).json()
-        assert saved["label"] == "l" * 120
-        assert saved["notes"] == "n" * 2000
-        assert saved["end_time"] is None
-        assert saved["start_time"] == "2026-07-02T12:00:00+00:00"
-
-        # A zero-length challenge is valid.
-        assert client.patch(path, json={"end_time": saved["start_time"]}).status_code == 200
-        assert client.patch(path, json={"label": "Renamed"}).status_code == 200
-        assert client.get(path).json()["notes"] == "n" * 2000
-
-
-@pytest.mark.asyncio
-async def test_oxygen_challenges_are_stored_and_excluded_from_normal_stats(tmp_path):
-    db_path = tmp_path / "owlet.sqlite3"
-    store = ReadingStore(db_path)
-    await store.init()
-    await _seed_reading(store, "2026-07-02T00:00:00Z", hr=120, spo2=98, sleep_state=8, skin_temp=31)
-    await _seed_reading(store, "2026-07-02T00:30:00Z", hr=122, spo2=97, sleep_state=8, skin_temp=32)
-    await _seed_reading(store, "2026-07-02T01:00:00Z", hr=150, spo2=90, sleep_state=15, skin_temp=40)
-    await _seed_reading(store, "2026-07-02T01:30:00Z", hr=155, spo2=89, sleep_state=15, skin_temp=41)
-    await _seed_reading(store, "2026-07-02T02:00:00Z", hr=126, spo2=97, sleep_state=1, skin_temp=33)
-    auth = AuthStore(store.db_path)
-    user, session = await make_user(auth, "owner@example.test")
-    app = create_app(store=store, settings=_test_settings(), start_poller=False, auth_store=auth)
-
-    with client_for(app, session) as client:
-        created = client.post(
-            "/api/oxygen-challenges",
-            json={
-                "start_time": "2026-07-02T01:00:00+00:00",
-                "end_time": "2026-07-02T01:30:00+00:00",
-                "label": "Nap off oxygen",
-            },
-        ).json()
         summary = client.get("/api/summary?hours=24").json()
         insights = client.get("/api/insights?hours=24").json()
-        detail = client.get(f"/api/oxygen-challenges/{created['id']}").json()
-        updated = client.patch(
-            f"/api/oxygen-challenges/{created['id']}",
-            json={
-                "start_time": "2026-07-02T00:55:00+00:00",
-                "end_time": "2026-07-02T01:35:00+00:00",
-                "label": "Edited oxygen challenge",
-                "notes": "Adjusted start/stop times",
-            },
-        ).json()
-        active_again = client.patch(
-            f"/api/oxygen-challenges/{created['id']}",
-            json={"end_time": None},
-        ).json()
-        deleted = client.delete(f"/api/oxygen-challenges/{created['id']}").json()
-        after_delete = client.get("/api/oxygen-challenges?hours=24").json()
+        rollups = client.get("/api/rollups?hours=24&bucket=hour").json()["rollups"]
 
-    assert created["label"] == "Nap off oxygen"
-    assert summary["challenge_count"] == 2
-    assert summary["oxygen_saturation"]["min"] == 97
-    assert summary["skin_temperature"]["avg"] == 32
-    assert summary["skin_temperature"]["max"] == 33
-    assert insights["breathing"]["low_oxygen_samples"] == 0
-    assert detail["summary"]["avg_oxygen_saturation"] == 89.5
-    assert detail["summary"]["low_oxygen_samples"] == 2
-    assert detail["comparison"]["avg_oxygen_delta"] == -7.5
-    assert len(detail["readings"]) == 2
-    assert updated["label"] == "Edited oxygen challenge"
-    assert updated["notes"] == "Adjusted start/stop times"
-    assert updated["start_time"].startswith("2026-07-02T00:55:00")
-    assert updated["end_time"].startswith("2026-07-02T01:35:00")
-    assert active_again["end_time"] is None
-    assert active_again["active"] is True
-    assert deleted == {"ok": True}
-    assert after_delete["total"] == 0
-
-
-@pytest.mark.asyncio
-async def test_oxygen_challenge_list_summaries_honor_device_filter(tmp_path):
-    db_path = tmp_path / "owlet.sqlite3"
-    store = ReadingStore(db_path)
-    await store.init()
-    await _seed_reading(store, "2026-07-02T01:00:00Z", hr=120, spo2=90, device_serial="AC123")
-    await _seed_reading(store, "2026-07-02T01:30:00Z", hr=122, spo2=92, device_serial="AC123")
-    await _seed_reading(store, "2026-07-02T01:00:00Z", hr=150, spo2=70, device_serial="AC999")
-    await _seed_reading(store, "2026-07-02T01:30:00Z", hr=152, spo2=72, device_serial="AC999")
-    auth = AuthStore(store.db_path)
-    user, session = await make_user(auth, "owner@example.test")
-    app = create_app(store=store, settings=_test_settings(), start_poller=False, auth_store=auth)
-
-    with client_for(app, session) as client:
-        client.post(
-            "/api/oxygen-challenges",
-            json={
-                "start_time": "2026-07-02T01:00:00+00:00",
-                "end_time": "2026-07-02T01:30:00+00:00",
-                "label": "Device-specific challenge",
-            },
-        )
-        ac123 = client.get("/api/oxygen-challenges?hours=24&device=AC123").json()
-        ac999 = client.get("/api/oxygen-challenges?hours=24&device=AC999").json()
-
-    assert ac123["items"][0]["summary"]["avg_oxygen_saturation"] == 91
-    assert ac999["items"][0]["summary"]["avg_oxygen_saturation"] == 71
+    assert summary["challenge_count"] == int(has_challenge)
+    assert summary["oxygen_saturation"]["avg"] == (98 if has_challenge else 95)
+    assert insights["breathing"]["low_oxygen_samples"] == int(not has_challenge)
+    assert min(bucket["min_oxygen_saturation"] for bucket in rollups) == (97 if has_challenge else 89)
 
 
 @pytest.mark.asyncio
@@ -2500,8 +2345,6 @@ async def _utc_setup(tmp_path):
 
 @pytest.mark.asyncio
 async def test_challenge_with_naive_time_does_not_500(tmp_path):
-    import aiosqlite
-
     store, account_id, session, app = await _utc_setup(tmp_path)
     await _seed_reading(store, "2026-07-02T08:00:00Z", spo2=95)
     # A legacy row written before times were normalized: naive, no offset.
@@ -2514,7 +2357,7 @@ async def test_challenge_with_naive_time_does_not_500(tmp_path):
         await db.commit()
 
     with client_for(app, session) as client:
-        for path in ("/api/summary", "/api/insights", "/api/rollups", "/api/oxygen-challenges"):
+        for path in ("/api/summary", "/api/insights", "/api/rollups"):
             assert client.get(path).status_code == 200, path
 
     # The next start-up migrates it to UTC, idempotently.
@@ -2528,21 +2371,20 @@ async def test_challenge_with_naive_time_does_not_500(tmp_path):
 
 @pytest.mark.asyncio
 async def test_challenge_with_offset_time_selects_correct_readings(tmp_path):
-    store, account_id, session, app = await _utc_setup(tmp_path)
+    store, account_id, _, _ = await _utc_setup(tmp_path)
     for minute in (0, 10, 20):                    # 08:00-08:20 UTC
         await _seed_reading(store, f"2026-07-02T08:{minute:02d}:00Z", spo2=95)
     await _seed_reading(store, "2026-07-02T10:10:00Z", spo2=97)   # outside it
 
-    with client_for(app, session) as client:
-        # 10:00-10:30 at +02:00 is 08:00-08:30 UTC.
-        created = client.post(
-            "/api/oxygen-challenges",
-            json={"start_time": "2026-07-02T10:00:00+02:00", "end_time": "2026-07-02T10:30:00+02:00"},
-        ).json()
-        assert created["start_time"] == "2026-07-02T08:00:00+00:00"
-        detail = client.get(f"/api/oxygen-challenges/{created['id']}").json()
+    # 10:00-10:30 at +02:00 is 08:00-08:30 UTC.
+    async with aiosqlite.connect(store.db_path) as db:
+        await db.execute(
+            "INSERT INTO oxygen_challenges (account_id, start_time, end_time) VALUES (?, ?, ?)",
+            (account_id, "2026-07-02T10:00:00+02:00", "2026-07-02T10:30:00+02:00"),
+        )
+        await db.commit()
 
-    assert detail["summary"]["total_samples"] == 3
+    store = ReadingStore(store.db_path)
     excluded = await store.exclude_challenge_readings(
         await store.get_analysis_readings(hours=None, account_ids=[account_id]),
         account_ids=[account_id],
