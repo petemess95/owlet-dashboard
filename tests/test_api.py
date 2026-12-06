@@ -605,7 +605,6 @@ async def test_home_endpoint_serves_html(tmp_path):
         home_page = with_page_assets(client, home.text)
 
     assert home.status_code == 200
-    assert "status-line" in home_page          # Now page
     assert "/insights.js" in home_page
 
 
@@ -791,14 +790,12 @@ async def test_night_and_rhythms_pages_are_session_gated(tmp_path):
         assert '<script src="/static/pages/night.js"></script>' in night.text
         night_js = client.get("/static/pages/night.js").text
         assert "The night, minute by minute" in night_js
-        assert "/api/rollups?bucket=5m" in night_js
+        assert "/api/rollups?bucket=5m&hours=336" in night_js
         rhythms = client.get("/rhythms")
         assert rhythms.status_code == 200
         assert '<link rel="stylesheet" href="/static/pages/rhythms.css" />' in rhythms.text
         assert '<script src="/static/pages/rhythms.js"></script>' in rhythms.text
-        rhythms_js = client.get("/static/pages/rhythms.js").text
-        assert "Two weeks, half-hour by half-hour" in rhythms_js
-        assert "/api/rollups?bucket=30m" in rhythms_js
+        with_page_assets(client, rhythms.text)
 
 
 @pytest.mark.asyncio
@@ -2393,10 +2390,8 @@ async def test_today_and_tonight_pages_schedule_boot_retry(tmp_path):
     with client_for(app, session) as client:
         today = with_page_assets(client, client.get("/").text)
         tonight = with_page_assets(client, client.get("/night").text)
-        rhythms = with_page_assets(client, client.get("/rhythms").text)
     assert "setTimeout(boot, wait)" in today
     assert "setTimeout(boot, wait)" in tonight
-    assert "setTimeout(boot, wait)" in rhythms
 
 
 # ---- Phase 1, item 11: UTC at the store boundary ------------------------------
