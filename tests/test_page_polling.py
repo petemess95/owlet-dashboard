@@ -12,6 +12,7 @@ PAGES = Path(__file__).resolve().parent.parent / "app" / "static" / "pages"
 NOW = (PAGES / "now.js").read_text(encoding="utf-8")
 NIGHT = (PAGES / "night.js").read_text(encoding="utf-8")
 SHELL = (PAGES / "shell.js").read_text(encoding="utf-8")
+RUNTIME = (PAGES / "runtime.js").read_text(encoding="utf-8")
 
 
 def test_focus_modal_uses_the_configured_warn_threshold():
@@ -22,13 +23,15 @@ def test_focus_modal_uses_the_configured_warn_threshold():
 
 
 def test_fetch_helpers_reject_errors_and_redirect_on_401():
-    for src in (NOW, NIGHT, SHELL):
+    for page in (NOW, NIGHT, SHELL):
+        assert "window.owletRuntime" in page
+        src = page + RUNTIME
         assert "status === 401" in src and "location.assign('/login')" in src
         assert "if (!res.ok)" in src or "if (!r.ok)" in src
 
 
 def test_live_refreshes_use_the_checked_helpers():
-    refresh = NOW[NOW.index("async function refresh()"):NOW.index("let bootRetryMs")]
+    refresh = NOW[NOW.index("async function refresh()"):NOW.index("let refreshTimer")]
     assert "fetchJson(`/api/readings?hours=1" in refresh
     assert "fetchJson(`/api/widget?hours=24" in refresh
     assert "r.json()" not in refresh

@@ -256,11 +256,7 @@ def test_pages_scope_requests_to_selected_account_and_device(page_name):
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const [shellPath, insightsPath, pagePath] = process.argv.slice(1);
-const shell = fs.readFileSync(shellPath, 'utf8');
-const helpers = ['owletActiveAccount', 'owletScopeParams'].map(name =>
-  shell.match(new RegExp('  window\\.' + name + ' = function \\([^]*?\\n  \\};'))[0]
-).join('\n');
+const [runtimePath, insightsPath, pagePath] = process.argv.slice(1);
 const urls = [];
 const node = { addEventListener() {}, querySelectorAll() { return []; },
   classList: { add() {}, remove() {}, toggle() {} }, style: {} };
@@ -277,7 +273,7 @@ const ctx = {
     return new Promise(() => {});
   },
 };
-vm.runInNewContext(helpers, ctx);
+vm.runInNewContext(fs.readFileSync(runtimePath, 'utf8'), ctx);
 vm.runInNewContext(fs.readFileSync(insightsPath, 'utf8'), ctx);
 vm.runInNewContext(fs.readFileSync(pagePath, 'utf8'), ctx);
 setImmediate(() => {
@@ -292,7 +288,7 @@ setImmediate(() => {
 });
 """
     result = subprocess.run(
-        [NODE, "-e", harness, str(PAGES / "shell.js"),
+        [NODE, "-e", harness, str(PAGES / "runtime.js"),
          str(PAGES.parent / "insights.js"), str(PAGES / f"{page_name}.js")],
         capture_output=True, text=True, timeout=60,
     )

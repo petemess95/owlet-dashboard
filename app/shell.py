@@ -27,6 +27,7 @@ THEME_RESOLVER = """<script>
 })();
 </script>"""
 
+RUNTIME_JS = '<script src="/static/pages/runtime.js"></script>'
 SHELL_JS = '<script src="/static/pages/shell.js"></script>'
 
 
@@ -688,6 +689,7 @@ def render_shell(
   </div>
   <div id="toastRack" class="toast-rack" aria-live="polite"></div>
   {DESKTOP_SETTINGS_JS}
+  {RUNTIME_JS}
   {SHELL_JS}
   {scripts}
 </body>

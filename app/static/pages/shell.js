@@ -1,26 +1,13 @@
 
 (function () {
+  var runtime = window.owletRuntime;
+  var fetchOk = runtime.fetchJson;
   // ---- oxygen severity tiers, shared by every page ------------------------
   // One resolver so the card tint, the charts, the heatmap, the night report
   // and the copy can never disagree about what "low" means. Amber below warn,
   // red below critical; critical is clamped under warn so the tiers can't
   // invert. Defaults match what the app shipped with (90 / 86).
   window.OWLET_O2_DEFAULTS = { warn: 90, critical: 86, min: 70, max: 99 };
-  window.owletActiveAccount = function (accounts) {
-    var list = Array.isArray(accounts) ? accounts : [];
-    var stored = localStorage.getItem('owletSelectedAccountId');
-    if (stored) {
-      var found = list.find(function (a) { return String(a.id) === String(stored); });
-      if (found) return found;
-    }
-    return list[0] || null;
-  };
-  window.owletScopeParams = function (accountId, deviceSerial) {
-    var parts = [];
-    if (accountId != null && accountId !== '') parts.push('account=' + encodeURIComponent(String(accountId)));
-    if (deviceSerial) parts.push('device=' + encodeURIComponent(String(deviceSerial)));
-    return parts.length ? '&' + parts.join('&') : '';
-  };
   window.owletO2 = function (prefs) {
     var d = window.OWLET_O2_DEFAULTS;
     prefs = prefs || {};
@@ -53,15 +40,11 @@
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function () {
     applyTheme(currentSetting());
   });
-  function persistThemePreference(next, accountId) {
+  function persistThemePreference(next, account) {
     // keepalive: applyTheme() reloads chart pages immediately, and without it
     // the PATCH gets cancelled mid-flight — the server preference never
     // updates and the shell syncs the old theme right back after reload.
-    return fetch('/api/accounts/' + accountId, {
-      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ dashboard_preferences: { theme: next } }),
-      keepalive: true
-    }).catch(function () {});
+    return runtime.patchAccount(account, { dashboard_preferences: { theme: next } }, true);
   }
   document.querySelectorAll('[data-theme-set]').forEach(function (button) {
     button.addEventListener('click', function () {
@@ -69,12 +52,11 @@
       localStorage.setItem('owletTheme', next);
       var account = shellSelectedAccount();
       if (account) {
-        persistThemePreference(next, account.id);
+        persistThemePreference(next, account);
         applyTheme(next);
       } else {
-        fetch('/api/accounts').then(function (r) { return r.json(); }).then(function (data) {
-          var found = (data.accounts || [])[0];
-          if (found) return persistThemePreference(next, found.id);
+        runtime.loadAccounts().then(function () {
+          return persistThemePreference(next, shellSelectedAccount());
         }).catch(function () {}).then(function () { applyTheme(next); });
       }
     });
@@ -120,7 +102,7 @@
       show(window.__OWLET_APP_VERSION__, 'Desktop app');
     } else {
       // Hosted / PWA: fall back to the server's reported package version.
-      fetch('/api/health').then(function (r) { return r.json(); }).then(function (h) {
+      fetchOk('/api/health').then(function (h) {
         if (h && h.version) show(h.version, 'Server');
       }).catch(function () {});
     }
@@ -143,7 +125,7 @@
     // re-fetch until a value actually lands — a latched empty field would
     // make every save look like an email change
     if (!input || input.dataset.saved) return;
-    fetch('/api/me').then(function (r) { return r.json(); }).then(function (data) {
+    fetchOk('/api/me').then(function (data) {
       if (data.email) {
         input.dataset.saved = data.email;
         if (document.activeElement !== input && !input.value) input.value = data.email;
@@ -165,14 +147,13 @@
     if (!wantsEmail && !wantsPassword) { say('Nothing to change — edit the email or set a new password first.', true); return; }
     if (!current) { say('Enter your current password to confirm the change.', true); return; }
     var post = function (url, body) {
-      return fetch(url, {
+      return fetchOk(url, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
-      }).then(function (r) {
-        return r.json().catch(function () { return {}; }).then(function (data) {
-          if (!r.ok) throw new Error(data.detail || ('Failed (' + r.status + ')'));
-          return data;
-        });
+      }).catch(async function (error) {
+        if (!error.response) throw error;
+        var data = await error.response.json().catch(function () { return {}; });
+        throw new Error(data.detail || ('Failed (' + error.response.status + ')'));
       });
     };
     var steps = Promise.resolve();
@@ -190,7 +171,7 @@
       say(wantsPassword
         ? 'Saved. Other devices were signed out — use the new password there.'
         : 'Saved. Use the new email next time you sign in.', false);
-      loadShellAccounts();
+      loadShellAccounts(true);
     }).catch(function (error) {
       say(error.message, true);
     }).then(function () { byId('saveSignin').disabled = false; });
@@ -299,7 +280,7 @@
   function loadDevicePanel() {
     if (devicePanelLoaded) return;
     devicePanelLoaded = true;
-    fetch('/api/device-info').then(function (r) { return r.json(); }).then(function (data) {
+    fetchOk('/api/device-info').then(function (data) {
       var facts = byId('deviceFacts');
       if (!facts) return;
       var info = data.info;
@@ -327,7 +308,7 @@
         return '<div class="dev-row"><span>' + row[0] + '</span><b>' + escapeHtml(String(row[1])) + '</b></div>';
       }).join('');
     }).catch(function () {});
-    fetch('/api/rollups?bucket=5m&hours=192&limit=100000' + shellScopeQuery()).then(function (r) { return r.json(); })
+    fetchOk('/api/rollups?bucket=5m&hours=192&limit=100000' + shellScopeQuery())
       .then(function (data) {
         sigRollups = (data.rollups || []).filter(function (row) { return row.avg_signal_strength != null; });
         renderSignalDay();
@@ -378,47 +359,24 @@
     sigDayOffset = Math.max(0, sigDayOffset - 1); renderSignalDay();
   });
 
-  var shellAccounts = [];
-  var shellDevices = [];
-  var shellContextLoaded = false;
   function shellSelectedAccount() {
-    var select = byId('accountSelect');
-    var id = select && select.value;
-    if (id) {
-      var bySelect = shellAccounts.find(function (a) { return String(a.id) === String(id); });
-      if (bySelect) return bySelect;
-    }
-    return window.owletActiveAccount(shellAccounts);
-  }
-  function shellSelectedDevice(account) {
-    if (!account) return null;
-    var matching = shellDevices.filter(function (d) { return String(d.account_id) === String(account.id); });
-    if (!matching.length) return null;
-    var stored = localStorage.getItem('owletSelectedDeviceSerial');
-    if (stored) {
-      var found = matching.find(function (d) { return d.serial === stored; });
-      if (found) return found;
-    }
-    return matching[0];
+    return runtime.shellContext().account;
   }
   function shellScopeQuery() {
-    var account = shellSelectedAccount();
-    var dev = shellSelectedDevice(account);
-    return window.owletScopeParams(account && account.id, dev && dev.serial);
+    return runtime.scopeQuery({ shell: true });
   }
   function updateReadingsExport() {
     var range = byId('readingsExportRange');
     var link = byId('readingsExportLink');
     if (!range || !link) return;
-    var account = shellSelectedAccount();
-    var dev = shellSelectedDevice(account);
+    var dev = runtime.shellContext().device;
     range.disabled = !dev;
     link.setAttribute('aria-disabled', String(!dev));
     if (!dev) {
       link.removeAttribute('href');
       return;
     }
-    var scope = window.owletScopeParams(account.id, dev.serial);
+    var scope = shellScopeQuery();
     var query = range.value ? 'hours=' + range.value + scope : scope.slice(1);
     link.href = '/api/readings.csv?' + query;
   }
@@ -441,10 +399,11 @@
     el.textContent = 'At this setting a low-oxygen alert can take up to ' + label + ' to appear.';
     el.hidden = false;
   }
-  function renderShellMenu(devices) {
+  function renderShellMenu() {
     updateReadingsExport();
-    var account = shellSelectedAccount();
-    var device = shellSelectedDevice(account) || (devices || [])[0];
+    var context = runtime.shellContext();
+    var account = context.account;
+    var device = context.device || context.devices[0];
     var name = account ? (account.display_name || account.email || 'Owlet profile') : 'Owlet profile';
     var babyName = account && account.dashboard_preferences && account.dashboard_preferences.baby_name;
     var deviceName = babyName || (device ? (device.baby_name || device.name || 'Owlet sock') : 'Owlet sock');
@@ -490,16 +449,9 @@
       if (timezonesReady) tzSelect.value = prefs.timezone || '';
     }
   }
-  function loadShellAccounts() {
-    return Promise.all([
-      fetchOk('/api/accounts'),
-      fetchOk('/api/devices')
-    ]).then(function (results) {
-      shellAccounts = results[0].accounts || [];
-      shellDevices = results[1].devices || [];
-      shellContextLoaded = true;
-      var account = window.owletActiveAccount(shellAccounts);
-      if (account && account.poll_interval_seconds) pollInterval = account.poll_interval_seconds;
+  function loadShellAccounts(reload) {
+    return runtime.loadShellContext(reload).then(function (context) {
+      var account = context.account;
       // DST shifts and travel would silently skew the server-side prep report,
       // so keep the stored offset current whenever a report time is set.
       var accountPrefs = (account && account.dashboard_preferences) || {};
@@ -511,45 +463,31 @@
       if (saved && saved !== currentSetting()) { localStorage.setItem('owletTheme', saved); applyTheme(saved); }
       var select = byId('accountSelect');
       if (select) {
-        select.innerHTML = shellAccounts.map(function (a) {
+        select.innerHTML = context.accounts.map(function (a) {
           return '<option value="' + escapeHtml(a.id) + '">' + escapeHtml(a.display_name || a.email) + '</option>';
         }).join('');
         if (account) select.value = String(account.id);
         if (!select.dataset.owletScopedBound) {
           select.dataset.owletScopedBound = '1';
           select.addEventListener('change', function () {
-            localStorage.setItem('owletSelectedAccountId', select.value);
-            localStorage.removeItem('owletSelectedDeviceSerial');
+            runtime.selectAccount(select.value);
+            renderShellMenu();
             window.location.reload();
           });
         }
       }
-      renderShellMenu(shellDevices);
-    }).catch(function () {});
+      renderShellMenu();
+      return true;
+    }).catch(function () { return false; });
   }
   function patchSelectedAccount(body) {
-    var account = shellSelectedAccount();
-    if (!account) return Promise.resolve(null);
-    return fetch('/api/accounts/' + account.id, {
-      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
-    }).then(function (r) { return r.ok ? r.json() : null; }).then(function (data) {
-      var saved = data && data.account;
-      if (!saved || String(saved.id) !== String(account.id)) return null;
-      var index = shellAccounts.findIndex(function (a) { return String(a.id) === String(saved.id); });
-      if (index >= 0) shellAccounts[index] = saved;
-      var selected = shellSelectedAccount();
-      if (!selected || String(selected.id) !== String(saved.id)) return null;
-      document.dispatchEvent(new CustomEvent('owlet:prefs-changed', { detail: saved }));
-      return saved;
-    }).catch(function () { return null; });
+    return runtime.patchAccount(shellSelectedAccount(), body);
   }
   if (byId('pollIntervalSetting')) byId('pollIntervalSetting').addEventListener('change', function (event) {
     var input = event.target;
     var requested = input.value;
     updatePollIntervalWarning(requested);
-    patchSelectedAccount({ poll_interval_seconds: Number(requested) }).then(function (account) {
-      if (account && account.poll_interval_seconds) pollInterval = account.poll_interval_seconds;
+    patchSelectedAccount({ poll_interval_seconds: Number(requested) }).then(function () {
       if (input.value !== requested) return;
       var selected = shellSelectedAccount();
       input.value = String((selected && selected.poll_interval_seconds) || 5);
@@ -558,7 +496,7 @@
   });
   if (byId('babyNameSetting')) byId('babyNameSetting').addEventListener('change', function (event) {
     patchSelectedAccount({ dashboard_preferences: { baby_name: event.target.value.trim() } })
-      .then(function () { loadShellAccounts(); });
+      .then(renderShellMenu);
   });
   function babyAgeText(iso) {
     var birth = new Date(iso + 'T00:00:00');
@@ -574,7 +512,7 @@
   }
   if (byId('birthDateSetting')) byId('birthDateSetting').addEventListener('change', function (event) {
     patchSelectedAccount({ dashboard_preferences: { birth_date: event.target.value || null } })
-      .then(function () { loadShellAccounts(); });
+      .then(renderShellMenu);
   });
   // The desktop app exposes Tauri's invoke bridge (withGlobalTauri); a plain
   // browser has none, so we fall back to the web Notification API there.
@@ -748,9 +686,6 @@
       tz_offset_minutes: -new Date().getTimezoneOffset()
     } });
   });
-  if (byId('accountSelect')) byId('accountSelect').addEventListener('change', function () {
-    renderShellMenu([]);
-  });
   if (byId('addAccount')) byId('addAccount').addEventListener('click', function () {
     var email = prompt('Owlet email');
     if (!email) return;
@@ -758,12 +693,9 @@
     if (!password) return;
     var region = prompt('Owlet region', 'world') || 'world';
     var displayName = prompt('Display name', email) || email;
-    fetch('/api/accounts', {
+    fetchOk('/api/accounts', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email: email, password: password, region: region, display_name: displayName })
-    }).then(function (r) {
-      if (!r.ok) throw new Error(String(r.status));
-      return r.json();
     }).then(function (data) {
       var event = new CustomEvent('owlet:account-added', { detail: data.account || null, cancelable: true });
       var handled = !document.dispatchEvent(event);
@@ -786,12 +718,11 @@
     }
     var btn = byId('unlinkAccount');
     btn.disabled = true; btn.textContent = 'Unlinking…';
-    fetch('/api/accounts/' + account.id, { method: 'DELETE' })
-      .then(function (r) { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+    fetchOk('/api/accounts/' + account.id, { method: 'DELETE' })
       .then(function () {
         // no accounts left -> home bounces to onboarding; otherwise refresh
-        return fetch('/api/accounts').then(function (r) { return r.json(); }).then(function (data) {
-          if (!(data.accounts || []).length) { window.location.href = '/'; return; }
+        return runtime.loadAccounts(true).then(function (accounts) {
+          if (!accounts.length) { window.location.href = '/'; return; }
           window.location.reload();
         });
       })
@@ -890,7 +821,7 @@
             }).join('')
           : '<div class="bell-empty">Nothing yet — alerts from the sock land here.</div>';
         // Opening the panel is reading it.
-        if (unreadCount > 0) fetch('/api/notifications/read', { method: 'POST' }).catch(function () {});
+        if (unreadCount > 0) fetchOk('/api/notifications/read', { method: 'POST' }).catch(function () {});
         unreadCount = 0;
         paintBell();
       })
@@ -942,8 +873,7 @@
     battButton.setAttribute('aria-expanded', 'true');
     loadBattWear(battWearGroup);
     byId('battBody').innerHTML = '<div class="bell-empty">Reading the last few hours…</div>';
-    fetch('/api/rollups?bucket=5m&hours=6&limit=200' + shellScopeQuery())
-      .then(function (r) { return r.json(); })
+    fetchOk('/api/rollups?bucket=5m&hours=6&limit=200' + shellScopeQuery())
       .then(function (data) {
         var series = (data.rollups || [])
           .map(function (row) { return { t: Date.parse(row.bucket_start), y: row.avg_battery }; })
@@ -1039,8 +969,7 @@
     var hours = group === 'day' ? 336 : group === 'week' ? 2016 : 4380;
     if (battWearCache[group]) { renderBattWear(battWearCache[group], group); return; }
     byId('battWear').innerHTML = '<div class="bell-empty">Reading history…</div>';
-    fetch('/api/rollups?bucket=30m&hours=' + hours + '&limit=100000' + shellScopeQuery())
-      .then(function (r) { return r.json(); })
+    fetchOk('/api/rollups?bucket=30m&hours=' + hours + '&limit=100000' + shellScopeQuery())
       .then(function (data) {
         battWearCache[group] = data.rollups || [];
         if (battWearGroup === group) renderBattWear(battWearCache[group], group);
@@ -1182,8 +1111,7 @@
     var iso = when.toISOString();
     byId('focusCharts').innerHTML = '<div class="focus-empty">Loading…</div>';
     var requested = focusState;
-    fetch('/api/readings/window?around=' + encodeURIComponent(iso) + '&span=' + focusState.span + shellScopeQuery())
-      .then(function (r) { return r.json(); })
+    fetchOk('/api/readings/window?around=' + encodeURIComponent(iso) + '&span=' + focusState.span + shellScopeQuery())
       .then(function (rows) {
         if (focusState !== requested) return;   // closed or changed meanwhile
         focusState.rows = rows || [];
@@ -1289,12 +1217,13 @@
   }
 
   // ---- living dot: freshness of the newest reading ----
-  var pollInterval = 5;
+  function shellPollInterval() {
+    return shellSelectedAccount()?.poll_interval_seconds || 5;
+  }
   var lastReadingAt = null;
   var sockReporting = true;
   var freshnessFailed = false;
-  var freshnessRequest = 0;
-  var settledFreshnessRequest = 0;
+  var beginFreshness = runtime.refreshGate(shellScopeQuery);
   // Dot colours live in theme.css (--live-*); read at paint time so a theme
   // switch is picked up on the next tick. Hex tokens only; fallback = old literal.
   function liveRgb(name, fb) {
@@ -1317,7 +1246,7 @@
       dot.title = 'No readings yet';
       return;
     }
-    var totalMs = pollInterval * 1000;
+    var totalMs = shellPollInterval() * 1000;
     var age = Date.now() - lastReadingAt;
     var intervals = age / totalMs;
     var mix = function (from, to, fade) { return Math.round(from + (to - from) * fade); };
@@ -1347,6 +1276,7 @@
       status.innerHTML = '<span class="status-dot offline"></span>Could not refresh readings';
       return;
     }
+    var pollInterval = shellPollInterval();
     var fresh = lastReadingAt !== null && (Date.now() - lastReadingAt) < pollInterval * 3000;
     var dotClass = lastReadingAt === null ? '' : (fresh ? (sockReporting ? 'good' : 'warn') : 'offline');
     var label = lastReadingAt === null
@@ -1358,23 +1288,12 @@
     if (desktopMode && fresh) label += ' — only while this PC is awake';
     status.innerHTML = '<span class="status-dot ' + dotClass + '"></span>' + label;
   }
-  // JSON from url, or a rejection on any non-2xx so callers keep their last
-  // good data. A 401 means the session ended: go sign in again.
-  function fetchOk(url, init) {
-    return fetch(url, init).then(function (r) {
-      if (r.status === 401) { window.location.assign('/login'); throw new Error('HTTP 401'); }
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      return r.json();
-    });
-  }
   function pollFreshness() {
-    var scope = shellScopeQuery();
-    var request = ++freshnessRequest;
+    var request = beginFreshness();
     fetchOk('/api/widget?hours=1' + shellScopeQuery()).then(function (widget) {
-      if (scope !== shellScopeQuery()) return;
+      if (!request.inScope()) return;
       maybeToast(widget);
-      if (request < settledFreshnessRequest) return;
-      settledFreshnessRequest = request;
+      if (!request.settle()) return;
       freshnessFailed = false;
       if (widget.updated_at) lastReadingAt = Date.parse(widget.updated_at);
       sockReporting = widget.sock_reporting !== false;
@@ -1387,21 +1306,22 @@
       paintDot();
       paintStatus();
     }).catch(function () {
-      if (scope !== shellScopeQuery() || request < settledFreshnessRequest) return;
-      settledFreshnessRequest = request;
+      if (!request.settle()) return;
       freshnessFailed = true;
       paintDot();
       paintStatus();
     });
   }
+  var shellContextLoaded = false;
   var loadingShellContext;
   var focusParams = new URLSearchParams(window.location.search);
   function pollWithContext() {
     if (shellContextLoaded) return pollFreshness();
     if (loadingShellContext) return;
-    loadingShellContext = loadShellAccounts().then(function () {
+    loadingShellContext = loadShellAccounts().then(function (loaded) {
       loadingShellContext = null;
-      if (!shellContextLoaded) return;
+      if (!loaded) return;
+      shellContextLoaded = true;
       if (byId('focusBackdrop') && focusParams.has('focus')) openFocusFromParams(focusParams);
       pollFreshness();
     });
@@ -1412,7 +1332,7 @@
 
   // ---- desktop-mode notice: collection stops when this PC sleeps ----------
   var desktopMode = false;
-  fetch('/api/health').then(function (r) { return r.json(); }).then(function (health) {
+  fetchOk('/api/health').then(function (health) {
     desktopMode = !!health.desktop_mode;
     if (!desktopMode) return;
     // The local app uses the implicit desktop account instead of a web session.
@@ -1431,8 +1351,7 @@
         if (!confirm('Log out of ' + label + '? Collection stops, but all of your '
           + 'history is kept — sign back in anytime to pick up where you left off.')) return;
         logoutBtn.disabled = true; logoutBtn.textContent = 'Logging out…';
-        fetch('/api/accounts/' + account.id + '/disconnect', { method: 'POST' })
-          .then(function (r) { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+        fetchOk('/api/accounts/' + account.id + '/disconnect', { method: 'POST' })
           .then(function () { window.location.href = '/'; })
           .catch(function () {
             logoutBtn.disabled = false; logoutBtn.textContent = 'Log out';
