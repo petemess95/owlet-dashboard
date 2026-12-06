@@ -6,6 +6,8 @@
     let rollups = [];
     let deviceName = 'your little one';
     let nightOffset = 0; // 0 = most recent night
+    let refreshFailed = false;
+    let refreshRequest = 0, settledRefreshRequest = 0;
 
     const el = id => document.getElementById(id);
     const esc = text => String(text ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -497,16 +499,22 @@
       return nightOffset === 0 ? `${slept} last night` : slept;
     }
 
+    function renderNightStatus(win) {
+      const label = win.start.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' });
+      const status = nightOffset === 0 && refreshFailed ? ' · refresh failed, showing last known data'
+        : win.inProgress ? ' · still collecting' : '';
+      el('nightSub').textContent = label + status;
+    }
+
     function render() {
       const win = nightWindow(nightOffset);
       const buckets = bucketsIn(win);
       const stats = nightStats(buckets, win);
       const dips = dipEvents(buckets);
       const enough = !!stats.coveredSec && stats.coveredSec >= 1800;
-      const label = win.start.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' });
       if (shownOffset !== nightOffset) { selectedDip = null; shownOffset = nightOffset; }
       el('nightKicker').textContent = nightOffset === 0 ? (win.inProgress ? 'Tonight' : 'Last night') : 'The night of';
-      el('nightSub').textContent = `${label}${win.inProgress ? ' · still collecting' : ''}`;
+      renderNightStatus(win);
       el('nightTitle').innerHTML = headline(stats, win, enough);
       el('lede').innerHTML = narrative(stats, dips, win.inProgress);
       el('nextNight').disabled = nightOffset === 0;
@@ -600,8 +608,17 @@
       el('nextNight').addEventListener('click', () => { nightOffset = Math.max(0, nightOffset - 1); render(); });
       setInterval(async () => {   // keep "still collecting" nights fresh
         if (nightOffset !== 0 || document.hidden) return;
+        const request = ++refreshRequest;
         const data = await fetchJson(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQ}`).catch(() => null);
-        if (data) { rollups = data.rollups || rollups; render(); }
+        if (request < settledRefreshRequest) return;
+        settledRefreshRequest = request;
+        refreshFailed = !data;
+        if (data) {
+          rollups = data.rollups || rollups;
+          render();
+        } else {
+          renderNightStatus(nightWindow(nightOffset));
+        }
       }, 300000);
     }
     boot();

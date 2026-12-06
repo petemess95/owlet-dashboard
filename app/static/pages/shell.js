@@ -380,6 +380,7 @@
 
   var shellAccounts = [];
   var shellDevices = [];
+  var shellContextLoaded = false;
   function shellSelectedAccount() {
     var select = byId('accountSelect');
     var id = select && select.value;
@@ -491,14 +492,12 @@
   }
   function loadShellAccounts() {
     return Promise.all([
-      fetch('/api/accounts').then(function (r) {
-        if (r.status === 401) { window.location.href = '/login'; throw new Error('unauthenticated'); }
-        return r.json();
-      }),
-      fetch('/api/devices').then(function (r) { return r.json(); })
+      fetchOk('/api/accounts'),
+      fetchOk('/api/devices')
     ]).then(function (results) {
       shellAccounts = results[0].accounts || [];
       shellDevices = results[1].devices || [];
+      shellContextLoaded = true;
       var account = window.owletActiveAccount(shellAccounts);
       if (account && account.poll_interval_seconds) pollInterval = account.poll_interval_seconds;
       // DST shifts and travel would silently skew the server-side prep report,
@@ -534,19 +533,27 @@
     return fetch('/api/accounts/' + account.id, {
       method: 'PATCH', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
-    }).then(function (r) { return r.json(); }).then(function (data) {
-      if (data.account) {
-        var index = shellAccounts.findIndex(function (a) { return String(a.id) === String(data.account.id); });
-        if (index >= 0) shellAccounts[index] = data.account;
-      }
-      document.dispatchEvent(new CustomEvent('owlet:prefs-changed', { detail: data.account || null }));
-      return data.account;
+    }).then(function (r) { return r.ok ? r.json() : null; }).then(function (data) {
+      var saved = data && data.account;
+      if (!saved || String(saved.id) !== String(account.id)) return null;
+      var index = shellAccounts.findIndex(function (a) { return String(a.id) === String(saved.id); });
+      if (index >= 0) shellAccounts[index] = saved;
+      var selected = shellSelectedAccount();
+      if (!selected || String(selected.id) !== String(saved.id)) return null;
+      document.dispatchEvent(new CustomEvent('owlet:prefs-changed', { detail: saved }));
+      return saved;
     }).catch(function () { return null; });
   }
   if (byId('pollIntervalSetting')) byId('pollIntervalSetting').addEventListener('change', function (event) {
-    updatePollIntervalWarning(event.target.value);
-    patchSelectedAccount({ poll_interval_seconds: Number(event.target.value) }).then(function (account) {
+    var input = event.target;
+    var requested = input.value;
+    updatePollIntervalWarning(requested);
+    patchSelectedAccount({ poll_interval_seconds: Number(requested) }).then(function (account) {
       if (account && account.poll_interval_seconds) pollInterval = account.poll_interval_seconds;
+      if (input.value !== requested) return;
+      var selected = shellSelectedAccount();
+      input.value = String((selected && selected.poll_interval_seconds) || 5);
+      updatePollIntervalWarning(input.value);
     });
   });
   if (byId('babyNameSetting')) byId('babyNameSetting').addEventListener('change', function (event) {
@@ -1285,6 +1292,9 @@
   var pollInterval = 5;
   var lastReadingAt = null;
   var sockReporting = true;
+  var freshnessFailed = false;
+  var freshnessRequest = 0;
+  var settledFreshnessRequest = 0;
   // Dot colours live in theme.css (--live-*); read at paint time so a theme
   // switch is picked up on the next tick. Hex tokens only; fallback = old literal.
   function liveRgb(name, fb) {
@@ -1296,6 +1306,12 @@
   function paintDot() {
     var dot = document.getElementById('shellDot');
     if (!dot) return;
+    if (freshnessFailed) {
+      dot.style.backgroundColor = 'rgb(' + liveRgb('--live-stale', 'ef4444').join(',') + ')';
+      dot.title = lastReadingAt === null ? 'Could not refresh readings'
+        : 'Could not refresh readings · showing last known data';
+      return;
+    }
     if (lastReadingAt === null) {
       dot.style.backgroundColor = '';
       dot.title = 'No readings yet';
@@ -1327,6 +1343,10 @@
   function paintStatus() {
     var status = byId('status');
     if (!status) return;
+    if (freshnessFailed) {
+      status.innerHTML = '<span class="status-dot offline"></span>Could not refresh readings';
+      return;
+    }
     var fresh = lastReadingAt !== null && (Date.now() - lastReadingAt) < pollInterval * 3000;
     var dotClass = lastReadingAt === null ? '' : (fresh ? (sockReporting ? 'good' : 'warn') : 'offline');
     var label = lastReadingAt === null
@@ -1348,7 +1368,14 @@
     });
   }
   function pollFreshness() {
+    var scope = shellScopeQuery();
+    var request = ++freshnessRequest;
     fetchOk('/api/widget?hours=1' + shellScopeQuery()).then(function (widget) {
+      if (scope !== shellScopeQuery()) return;
+      maybeToast(widget);
+      if (request < settledFreshnessRequest) return;
+      settledFreshnessRequest = request;
+      freshnessFailed = false;
       if (widget.updated_at) lastReadingAt = Date.parse(widget.updated_at);
       sockReporting = widget.sock_reporting !== false;
       if (typeof widget.battery === 'number') { battLevel = widget.battery; paintBattery(); }
@@ -1357,18 +1384,30 @@
         unreadCount = widget.unread_notifications;
         paintBell();
       }
-      maybeToast(widget);
       paintDot();
       paintStatus();
-    }).catch(function () {});
+    }).catch(function () {
+      if (scope !== shellScopeQuery() || request < settledFreshnessRequest) return;
+      settledFreshnessRequest = request;
+      freshnessFailed = true;
+      paintDot();
+      paintStatus();
+    });
   }
-  var accountsReady = loadShellAccounts();
+  var loadingShellContext;
   var focusParams = new URLSearchParams(window.location.search);
-  if (byId('focusBackdrop') && focusParams.has('focus')) {
-    accountsReady.then(function () { openFocusFromParams(focusParams); });
+  function pollWithContext() {
+    if (shellContextLoaded) return pollFreshness();
+    if (loadingShellContext) return;
+    loadingShellContext = loadShellAccounts().then(function () {
+      loadingShellContext = null;
+      if (!shellContextLoaded) return;
+      if (byId('focusBackdrop') && focusParams.has('focus')) openFocusFromParams(focusParams);
+      pollFreshness();
+    });
   }
-  pollFreshness();
-  setInterval(pollFreshness, 10000);
+  pollWithContext();
+  setInterval(pollWithContext, 10000);
   setInterval(paintDot, 1000);
 
   // ---- desktop-mode notice: collection stops when this PC sleeps ----------

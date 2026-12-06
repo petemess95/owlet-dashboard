@@ -1928,13 +1928,17 @@
     })();
 
     let lastWidget = null;
+    let refreshRequest = 0, settledRefreshRequest = 0;
     async function refresh() {
+      const request = ++refreshRequest;
       try {
         const q = scopeQuery();
         const [readings, widget] = await Promise.all([
           fetchJson(`/api/readings?hours=1&limit=2000${q}`),
           fetchJson(`/api/widget?hours=24${q}`)
         ]);
+        if (request < settledRefreshRequest) return;
+        settledRefreshRequest = request;
         fetchFailing = false;
         liveReadings = readings;
         lastWidget = widget;
@@ -1943,6 +1947,8 @@
         // a panned window stays frozen; live windows track the newest data
         if (!gesture && !momentumRaf && viewEnd == null) renderCharts();
       } catch (error) {
+        if (request < settledRefreshRequest) return;
+        settledRefreshRequest = request;
         // The fetch failed. Keep the last readings, but re-judge them against
         // the clock so old numbers turn into "last known" instead of looking live,
         // and mark the header "not live" until a fetch succeeds again.
