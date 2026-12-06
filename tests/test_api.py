@@ -2387,15 +2387,16 @@ async def test_today_and_tonight_pages_schedule_boot_retry(tmp_path):
     auth = AuthStore(store.db_path)
     await store.init()
     await auth.init()
-    _, session = await make_user(auth, "retry@example.test")
+    user, session = await make_user(auth, "retry@example.test")
+    await store.create_account(email="sock@example.test", user_id=user["id"])
     app = create_app(store=store, settings=_test_settings(), start_poller=False, auth_store=auth)
     with client_for(app, session) as client:
-        now_js = client.get("/static/pages/now.js").text
-        night_js = client.get("/static/pages/night.js").text
-        rhythms_js = client.get("/static/pages/rhythms.js").text
-    assert "setTimeout(boot, wait)" in now_js
-    assert "setTimeout(boot, wait)" in night_js
-    assert "setTimeout(boot, wait)" in rhythms_js
+        today = with_page_assets(client, client.get("/").text)
+        tonight = with_page_assets(client, client.get("/night").text)
+        rhythms = with_page_assets(client, client.get("/rhythms").text)
+    assert "setTimeout(boot, wait)" in today
+    assert "setTimeout(boot, wait)" in tonight
+    assert "setTimeout(boot, wait)" in rhythms
 
 
 # ---- Phase 1, item 11: UTC at the store boundary ------------------------------

@@ -1,4 +1,5 @@
 
+    const { fetchJson, scopeQuery, startReport } = window.owletRuntime;
     const BUCKET_MIN = 30;
     const BUCKET_SEC = BUCKET_MIN * 60;
     const COLS = 48;
@@ -653,71 +654,33 @@
       return section(heading, caveat + `<div class="tiles">${tiles.join('')}</div>`);
     }
 
-    let bootRetryMs = 5000, bootTimer = null;
-    async function fetchJson(url) {
-      const res = await fetch(url);
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      return res.json();
-    }
-
-    // The device list decides which sock's rollups to fetch. Never fall back
-    // to an unscoped request: on a two-sock account that mixes both socks.
-    async function fetchDevices(url) {
-      let wait = 500;
-      for (let attempt = 1; ; attempt++) {
-        try { return await fetchJson(url); }
-        catch (error) {
-          if (attempt >= 3) { const e = new Error('devices'); e.devices = true; throw e; }
-          await new Promise(resolve => setTimeout(resolve, wait));
-          wait *= 2;
-        }
-      }
-    }
-
     async function boot() {
-      let rollups = [], rollups5 = [], careEvents = [], deviceName = null;
-      try {
-        const accounts = await fetchJson('/api/accounts');
-        const list = accounts.accounts || [];
-        const account = window.owletActiveAccount(list);
-        const accountId = account ? account.id : null;
-        const devUrl = accountId != null
-          ? `/api/devices?account=${encodeURIComponent(String(accountId))}`
-          : '/api/devices';
-        const devices = await fetchDevices(devUrl);
-        const devList = devices.devices || [];
-        const storedSerial = localStorage.getItem('owletSelectedDeviceSerial');
-        const chosenDev = (storedSerial && devList.find(d => d.serial === storedSerial)) || devList[0];
-        const deviceSerial = chosenDev ? chosenDev.serial : null;
-        const scopeQ = window.owletScopeParams(accountId, deviceSerial);
-        const accQ = window.owletScopeParams(accountId, null);
+      const { rollups, rollups5, careEvents, deviceName } = await startReport(async ({ account }) => {
+        const scopeQ = scopeQuery();
+        const accQ = scopeQuery({ withDevice: false });
         const [r30, r5, ev] = await Promise.all([
           fetchJson(`/api/rollups?bucket=30m&hours=336&limit=100000${scopeQ}`),
-          fetch(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQ}`).then(r => r.json()).catch(() => ({})),
-          fetch(`/api/events?hours=336&limit=2000${accQ}`).then(r => r.json()).catch(() => ({}))
+          fetchJson(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQ}`).catch(() => ({})),
+          fetchJson(`/api/events?hours=336&limit=2000${accQ}`).catch(() => ({}))
         ]);
-        rollups = r30.rollups || [];
-        rollups5 = r5.rollups || [];
-        careEvents = (ev.events || []).map(e => ({ ...e, t: Date.parse(e.at) }));
         const prefs = (account && account.dashboard_preferences) || {};
         O2 = window.owletO2(prefs);
-        deviceName = prefs.baby_name || null;
+        const deviceName = prefs.baby_name || null;
         BABY = deviceName;
         NIGHT = window.OwletInsights.nightWindowFrom(prefs);
         BIRTH = prefs.birth_date || null;
         FEEDS = prefs.feed_tracking !== false;
-      } catch (error) {
+        return {
+          rollups: r30.rollups || [],
+          rollups5: r5.rollups || [],
+          careEvents: (ev.events || []).map(e => ({ ...e, t: Date.parse(e.at) })),
+          deviceName
+        };
+      }, error => {
         el('content').innerHTML = error && error.devices
           ? '<div class="empty">Couldn’t load devices. Retrying…</div>'
           : '<div class="empty">Could not load readings — is the collector running? Retrying…</div>';
-        if (bootTimer) clearTimeout(bootTimer);
-        const wait = bootRetryMs;
-        bootRetryMs = Math.min(30000, bootRetryMs * 2);
-        bootTimer = setTimeout(boot, wait);
-        return;
-      }
-      bootRetryMs = 5000;
-      bootTimer = null;
+      }, 3);
       el('title').innerHTML = deviceName ? `The shape of <em>${esc(deviceName)}’s</em> days` : 'The shape of the days';
       const days = dayGrid(rollups);
       if (!days.length) {

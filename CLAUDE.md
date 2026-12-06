@@ -29,6 +29,7 @@ Python strings of HTML; each page's CSS/JS lives in `app/static/pages/`. Branch 
 | UTC timestamp parsing | `app/timeutil.py` (`parse_time`) |
 | Stats / trends / insights | `app/analytics.py`; client side `app/static/insights.js` |
 | Nav bar, tabs, theme, **Settings UI** (incl. "This PC" settings) | js `app/static/pages/shell.js`, "This PC" js `shell-desktop-settings.js`, css `shell-settings.css`; html in `app/shell.py` (`TABS`, `THEME_RESOLVER`, `DESKTOP_SETTINGS_TEMPLATE`, `render_shell`) |
+| Browser account/device context, checked requests and retry handling | `app/static/pages/runtime.js` (`owletRuntime`) |
 | Today page (`/`) | css `app/static/pages/now.css`, js `app/static/pages/now.js`; html in `app/now_page.py` (`NOW_BODY`) |
 | Tonight page (`/night`) | css `app/static/pages/night.css`, js `app/static/pages/night.js`; html in `app/night_page.py` (`NIGHT_BODY`) |
 | Page CSS/JS files (`app/static/pages/*.{css,js}`) | served by `page_asset` in `app/main.py` at `/static/pages/<name>` (public, `no-cache`) |

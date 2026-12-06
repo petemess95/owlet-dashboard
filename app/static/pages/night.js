@@ -1,4 +1,5 @@
 
+    const { fetchJson, refreshGate, scopeQuery, startReport } = window.owletRuntime;
     const BUCKET_MIN = 5;
     const BUCKET_SEC = BUCKET_MIN * 60;
     // Oxygen severity tiers from the account's settings (defaults until loaded).
@@ -7,7 +8,7 @@
     let deviceName = 'your little one';
     let nightOffset = 0; // 0 = most recent night
     let refreshFailed = false;
-    let refreshRequest = 0, settledRefreshRequest = 0;
+    const beginNightRefresh = refreshGate(scopeQuery);
 
     const el = id => document.getElementById(id);
     const esc = text => String(text ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -540,78 +541,30 @@
       if (again) again.focus({ preventScroll: true });
     }
 
-    let bootRetryMs = 5000, bootTimer = null, booted = false;
-    // Throws on any non-2xx so callers keep their last good data; a 401
-    // means the session ended, so go sign in again instead of showing stale numbers.
-    async function fetchJson(url) {
-      const res = await fetch(url);
-      if (res.status === 401) { window.location.assign('/login'); throw new Error('HTTP 401'); }
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      return res.json();
-    }
-
-    // The device list decides which sock's rollups to fetch. Never fall back
-    // to an unscoped request: on a two-sock account that mixes both socks.
-    async function fetchDevices(url) {
-      let wait = 500;
-      for (let attempt = 1; ; attempt++) {
-        try { return await fetchJson(url); }
-        catch (error) {
-          if (attempt >= 3) { const e = new Error('devices'); e.devices = true; throw e; }
-          await new Promise(resolve => setTimeout(resolve, wait));
-          wait *= 2;
-        }
-      }
-    }
-
     async function boot() {
-      let scopeQ = '';
-      try {
-        const accounts = await fetchJson('/api/accounts');
-        const list = accounts.accounts || [];
-        const account = window.owletActiveAccount(list);
-        const accountId = account ? account.id : null;
-        const devUrl = accountId != null
-          ? `/api/devices?account=${encodeURIComponent(String(accountId))}`
-          : '/api/devices';
-        const devices = await fetchDevices(devUrl);
-        const devList = devices.devices || [];
-        const storedSerial = localStorage.getItem('owletSelectedDeviceSerial');
-        const chosenDev = (storedSerial && devList.find(d => d.serial === storedSerial)) || devList[0];
-        const deviceSerial = chosenDev ? chosenDev.serial : null;
-        scopeQ = window.owletScopeParams(accountId, deviceSerial);
-        const rollupData = await fetchJson(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQ}`);
+      await startReport(async ({ account }) => {
+        const rollupData = await fetchJson(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQuery()}`);
         rollups = rollupData.rollups || [];
         const prefs = (account && account.dashboard_preferences) || {};
-        if (prefs.baby_name) deviceName = prefs.baby_name;
+        deviceName = prefs.baby_name || 'your little one';
         O2 = window.owletO2(prefs);
         NIGHT = window.OwletInsights.nightWindowFrom(prefs);
-      } catch (error) {
+      }, error => {
         el('nightSub').textContent = 'could not load — retrying';
         el('lede').textContent = error && error.devices
           ? 'Couldn’t load devices. Retrying…'
           : 'Could not load readings — is the collector running? Retrying…';
-        if (bootTimer) clearTimeout(bootTimer);
-        const wait = bootRetryMs;
-        bootRetryMs = Math.min(30000, bootRetryMs * 2);
-        bootTimer = setTimeout(boot, wait);
-        return;
-      }
-      bootRetryMs = 5000;
-      bootTimer = null;
+      }, 3);
       render();
-      if (booted) return;
-      booted = true;
       el('content').addEventListener('click', onDipClick);
       window.addEventListener('resize', layoutMarks);
       el('prevNight').addEventListener('click', () => { nightOffset = Math.min(6, nightOffset + 1); render(); });
       el('nextNight').addEventListener('click', () => { nightOffset = Math.max(0, nightOffset - 1); render(); });
       setInterval(async () => {   // keep "still collecting" nights fresh
         if (nightOffset !== 0 || document.hidden) return;
-        const request = ++refreshRequest;
-        const data = await fetchJson(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQ}`).catch(() => null);
-        if (request < settledRefreshRequest) return;
-        settledRefreshRequest = request;
+        const request = beginNightRefresh();
+        const data = await fetchJson(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQuery()}`).catch(() => null);
+        if (!request.settle()) return;
         refreshFailed = !data;
         if (data) {
           rollups = data.rollups || rollups;

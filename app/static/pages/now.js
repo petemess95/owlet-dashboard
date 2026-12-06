@@ -1,5 +1,6 @@
 
     const I = window.OwletInsights;
+    const { fetchJson, refreshGate, startReport } = window.owletRuntime;
     const el = id => document.getElementById(id);
     const pad = n => String(n).padStart(2, '0');
     const fmtDur = seconds => {
@@ -15,9 +16,7 @@
     const esc = text => String(text).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
     let pollSeconds = 5;
     let deviceName = 'your little one';
-    let activeAccountId = null;
-    let activeDeviceSerial = null;
-    const scopeQuery = (withDevice = true) => window.owletScopeParams(activeAccountId, withDevice ? activeDeviceSerial : null);
+    const scopeQuery = (withDevice = true) => window.owletRuntime.scopeQuery({ withDevice });
     const capitalized = s => s.charAt(0).toUpperCase() + s.slice(1);
     let rollups = [];
 
@@ -213,7 +212,7 @@
       if (!next || loadingHistory) return;
       loadingHistory = true;
       try {
-        const rows = await fetch(`/api/readings?hours=${next}&limit=40000${scopeQuery()}`).then(r => r.json());
+        const rows = await fetchJson(`/api/readings?hours=${next}&limit=40000${scopeQuery()}`);
         histReadings = rows; loadedHours = next;
         rebuildPoints();
         // Re-render immediately, even mid-drag — pan position derives from
@@ -232,7 +231,7 @@
     }
     async function loadEvents() {
       try {
-        const data = await fetch(`/api/events?hours=336&limit=2000${scopeQuery(false)}`).then(r => r.json());
+        const data = await fetchJson(`/api/events?hours=336&limit=2000${scopeQuery(false)}`);
         careEvents = (data.events || []).map(e => ({ ...e, x: Date.parse(e.at) }));
         computeO2();
         if (!gesture) renderCharts();
@@ -880,7 +879,7 @@
       if (!ids) return;
       event.target.disabled = true;
       for (const id of String(ids).split(',')) {
-        if (id) await fetch('/api/events/' + id, { method: 'DELETE' }).catch(() => {});
+        if (id) await fetchJson('/api/events/' + id, { method: 'DELETE' }).catch(() => {});
       }
       await loadEvents();
       if (sheetRerender) sheetRerender();   // sheet first — it's what the user is looking at
@@ -1118,11 +1117,10 @@
         else if (feedType === 'nursing') payload.duration_min = feedMin;
         else payload.note = (el('feedNote') && el('feedNote').value.trim()) || '';
         try {
-          const response = await fetch('/api/events', {
+          await fetchJson('/api/events', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload),
           });
-          if (!response.ok) throw new Error(String(response.status));
           await loadEvents();
           feedSheet();     // sheet reflects the new feed immediately
           refresh();       // chips/prep card catch up in the background
@@ -1173,11 +1171,10 @@
     async function logO2(kind, note, atMs) {
       const payload = { kind, note: note || '' };
       if (atMs) payload.at = new Date(atMs).toISOString();
-      const response = await fetch('/api/events', {
+      await fetchJson('/api/events', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (!response.ok) throw new Error(String(response.status));
       await loadEvents();
     }
 
@@ -1928,17 +1925,16 @@
     })();
 
     let lastWidget = null;
-    let refreshRequest = 0, settledRefreshRequest = 0;
+    const beginRefresh = refreshGate(scopeQuery);
     async function refresh() {
-      const request = ++refreshRequest;
+      const request = beginRefresh();
       try {
         const q = scopeQuery();
         const [readings, widget] = await Promise.all([
           fetchJson(`/api/readings?hours=1&limit=2000${q}`),
           fetchJson(`/api/widget?hours=24${q}`)
         ]);
-        if (request < settledRefreshRequest) return;
-        settledRefreshRequest = request;
+        if (!request.settle()) return;
         fetchFailing = false;
         liveReadings = readings;
         lastWidget = widget;
@@ -1947,8 +1943,7 @@
         // a panned window stays frozen; live windows track the newest data
         if (!gesture && !momentumRaf && viewEnd == null) renderCharts();
       } catch (error) {
-        if (request < settledRefreshRequest) return;
-        settledRefreshRequest = request;
+        if (!request.settle()) return;
         // The fetch failed. Keep the last readings, but re-judge them against
         // the clock so old numbers turn into "last known" instead of looking live,
         // and mark the header "not live" until a fetch succeeds again.
@@ -1968,30 +1963,8 @@
       refreshTimer = setInterval(refresh, Math.max(5, pollSeconds) * 1000);
     }
 
-    let bootRetryMs = 5000, bootTimer = null, booted = false;
-    // Throws on any non-2xx so callers keep their last good data; a 401
-    // means the session ended, so go sign in again instead of showing stale numbers.
-    async function fetchJson(url) {
-      const res = await fetch(url);
-      if (res.status === 401) { window.location.assign('/login'); throw new Error('HTTP 401'); }
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      return res.json();
-    }
-
     async function boot() {
-      try {
-        const accounts = await fetchJson('/api/accounts');
-        const list = accounts.accounts || [];
-        const account = window.owletActiveAccount(list);
-        activeAccountId = account ? account.id : null;
-        const devUrl = activeAccountId != null
-          ? `/api/devices?account=${encodeURIComponent(String(activeAccountId))}`
-          : '/api/devices';
-        const devices = await fetchJson(devUrl);
-        const devList = devices.devices || [];
-        const storedSerial = localStorage.getItem('owletSelectedDeviceSerial');
-        const chosenDev = (storedSerial && devList.find(d => d.serial === storedSerial)) || devList[0];
-        activeDeviceSerial = chosenDev ? chosenDev.serial : null;
+      await startReport(({ account }) => {
         const prefs = (account && account.dashboard_preferences) || {};
         if (prefs.baby_name) deviceName = prefs.baby_name;
         O2 = window.owletO2(prefs);
@@ -2002,26 +1975,16 @@
         };
         FEEDS_ON = prefs.feed_tracking !== false;
         if (account && account.poll_interval_seconds) pollSeconds = account.poll_interval_seconds;
-      } catch (error) {
+      }, () => {
         el('statusLine').textContent = 'Could not load readings — is the collector running? Retrying…';
         el('hello').className = 'hello is-stale';
         el('liveNote').innerHTML = ICON_WARN + 'Could not load readings';
         el('liveNote').className = 'note warn';
         el('sockSub').textContent = 'Unknown';
-        if (bootTimer) clearTimeout(bootTimer);
-        const wait = bootRetryMs;
-        bootRetryMs = Math.min(30000, bootRetryMs * 2);
-        bootTimer = setTimeout(boot, wait);
-        return;
-      }
-      bootRetryMs = 5000;
-      bootTimer = null;
-      if (booted) return;
-      booted = true;
+      });
       // Rollups (baselines/sessions) can take seconds to compute server-side;
       // render live vitals immediately and fold history in when it arrives.
-      const rollupsReady = fetch(`/api/rollups?bucket=5m&hours=192&limit=100000${scopeQuery()}`)
-        .then(r => r.json())
+      const rollupsReady = fetchJson(`/api/rollups?bucket=5m&hours=192&limit=100000${scopeQuery()}`)
         .then(data => { rollups = data.rollups || []; rollupsLoaded = true; })
         .catch(() => {});
       loadEvents();
@@ -2030,7 +1993,7 @@
       rollupsReady.then(refresh);
       scheduleRefresh();
       setInterval(async () => {  // refresh baselines occasionally
-        const data = await fetch(`/api/rollups?bucket=5m&hours=192&limit=100000${scopeQuery()}`).then(r => r.json()).catch(() => null);
+        const data = await fetchJson(`/api/rollups?bucket=5m&hours=192&limit=100000${scopeQuery()}`).catch(() => null);
         if (data) rollups = data.rollups || rollups;
       }, 5 * 60 * 1000);
       setInterval(loadEvents, 5 * 60 * 1000);
