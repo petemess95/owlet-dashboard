@@ -634,6 +634,18 @@ def render_shell(
               <svg id="sigChart" viewBox="0 0 320 72" preserveAspectRatio="none" aria-label="Signal strength through the day"></svg>
               <div class="dev-sig-axis"><span>12 AM</span><span>6 AM</span><span>12 PM</span><span>6 PM</span><span>12 AM</span></div>
             </div>
+            <div class="set-row">
+              <div class="set-lab"><b><label for="readingsExportRange">Readings export</label></b>
+                <small>Download stored readings for the selected device.</small></div>
+              <div class="ds-ctl">
+                <select id="readingsExportRange" disabled>
+                  <option value="24">Last 24 hours</option>
+                  <option value="168">Last 7 days</option>
+                  <option value="">All time</option>
+                </select>
+                <a id="readingsExportLink" class="ds-btn" aria-disabled="true" download>Export CSV</a>
+              </div>
+            </div>
             <div class="set-danger">
               <div class="set-lab"><b>Unlink this Owlet account</b><small id="unlinkHint">Stops collecting
                 and permanently deletes this account's stored history. Can't be undone.</small></div>

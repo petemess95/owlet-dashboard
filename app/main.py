@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
 import logging
 import math
@@ -15,7 +17,14 @@ from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import Body, Depends, FastAPI, Form, HTTPException, Path, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from pydantic import BaseModel
 
 from app import auth_pages, widget_page
@@ -811,6 +820,42 @@ def create_app(
             else await store.get_analysis_readings(hours=hours, limit=limit, device_serial=device, account_ids=ids)
         )
         return [_reading_response(row, include_raw=include_raw) for row in rows]
+
+    @app.get("/api/readings.csv")
+    async def readings_csv(
+        hours: int | None = Query(default=None, ge=1, le=24 * 365),
+        device: str | None = Query(default=None),
+        account: int | None = Query(default=None, ge=1),
+        user: dict = Depends(require_user),
+    ):
+        ids = await _scope(user, account)
+        now = datetime.now(UTC)
+        since = now - timedelta(hours=hours) if hours is not None else None
+
+        async def csv_chunks():
+            buffer = io.StringIO(newline="")
+            writer = csv.writer(buffer)
+            writer.writerow((
+                "recorded_at", "device_serial", "heart_rate", "oxygen_saturation",
+                "movement", "sleep_state", "battery", "skin_temperature",
+            ))
+            yield buffer.getvalue()
+            async for rows in store.iter_reading_csv_batches(
+                account_ids=ids, device_serial=device, since=since, until=now
+            ):
+                buffer.seek(0)
+                buffer.truncate()
+                writer.writerows(rows)
+                yield buffer.getvalue()
+
+        return StreamingResponse(
+            csv_chunks(),
+            media_type="text/csv",
+            headers={
+                "Content-Disposition": f'attachment; filename="owlet-readings-{now.date()}.csv"',
+                "Cache-Control": "no-store",
+            },
+        )
 
     @app.get("/share/{token}/api/readings")
     async def shared_readings(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -984,6 +985,62 @@ class ReadingStore:
             rows = await cursor.fetchall()
 
         return [self._row_to_reading(row) for row in reversed(rows)]
+
+    async def iter_reading_csv_batches(
+        self,
+        *,
+        account_ids: list[int],
+        device_serial: str | None,
+        since: datetime | None,
+        until: datetime,
+    ) -> AsyncIterator[list[tuple[Any, ...]]]:
+        """Read stored measurements in bounded batches without holding a connection between batches."""
+        if not account_ids:
+            return
+        await self.init()
+        # Bound the export to existing rows even when the collector keeps inserting.
+        async with self._connect() as db:
+            async with db.execute("SELECT MAX(id) FROM readings") as cursor:
+                (max_id,) = await cursor.fetchone()
+        if max_id is None:
+            return
+
+        placeholders = ",".join("?" for _ in account_ids)
+        filters = [f"account_id IN ({placeholders})", "id <= ?"]
+        params: list[Any] = [*account_ids, max_id]
+        if device_serial is not None:
+            filters.append("device_serial = ?")
+            params.append(device_serial)
+        if since is not None:
+            filters.append("recorded_at BETWEEN ? AND ?")
+            params.extend((since.isoformat(), until.isoformat()))
+
+        batch_size = 2000
+        where = " AND ".join(filters)
+        keyset = ""
+        batch_params = [*params, batch_size]
+        while True:
+            async with self._connect() as db:
+                async with db.execute(
+                    f"""
+                    SELECT recorded_at, id, device_serial, heart_rate, oxygen_saturation,
+                           movement, sleep_state, battery, skin_temperature
+                    FROM readings
+                    WHERE {where}{keyset}
+                    ORDER BY recorded_at, id
+                    LIMIT ?
+                    """,
+                    batch_params,
+                ) as cursor:
+                    rows = await cursor.fetchall()
+            if not rows:
+                break
+            latest_timestamp, latest_id, *_ = rows[-1]
+            yield [(timestamp, *values) for timestamp, _id, *values in rows]
+            if len(rows) < batch_size:
+                break
+            keyset = " AND (recorded_at, id) > (?, ?)"
+            batch_params = [*params, latest_timestamp, latest_id, batch_size]
 
     async def latest_reading_device(self, account_ids: list[int]) -> tuple[int, str] | None:
         """(account_id, device_serial) of the newest reading in these accounts."""
