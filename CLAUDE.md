@@ -6,7 +6,7 @@ Python strings of HTML; each page's CSS/JS lives in `app/static/pages/`. Branch 
 
 ## Token rules (read first)
 
-- **Never read whole** `app/static/pages/data.js` (137 KB), `now.js` (107 KB), `shell.js` (72 KB).
+- **Never read whole** `app/static/pages/now.js` (107 KB) or `shell.js` (72 KB).
   Grep for the function/anchor, then `Read` with `offset`/`limit`. `shell.py` (40 KB, mostly HTML)
   likewise; the other page modules are now small.
 - **Skip** `docs/` unless the task names it. `docs/*v0.2*` is the v0.2 build plan/handoff (~100 KB;
@@ -19,7 +19,7 @@ Python strings of HTML; each page's CSS/JS lives in `app/static/pages/`. Branch 
 
 | Want to change | File (anchor to grep) |
 |---|---|
-| HTTP routes, API JSON, share links | `app/main.py` (`create_app`; routes are `@app.get/post(...)` inside it; helpers at bottom) |
+| HTTP routes and API JSON | `app/main.py` (`create_app`; routes are `@app.get/post(...)` inside it; helpers at bottom) |
 | Alert JSON for widget/overlay (`/api/widget`, `/api/alert-state`, snooze/ack/test) | `app/main.py` (`_widget_payload`, `alert_state`) + `app/alerts.py` |
 | Amber/red alert engine, snooze, timing | `app/alerts.py` (`DeviceAlertTracker`, `AlertMonitor`, `resolve_alert_timing`) |
 | Polling Owlet, notifications/events creation | `app/poller.py` (`Poller`); Owlet API adapter only in `app/owlet_client.py` |
@@ -33,10 +33,8 @@ Python strings of HTML; each page's CSS/JS lives in `app/static/pages/`. Branch 
 | Tonight page (`/night`) | css `app/static/pages/night.css`, js `app/static/pages/night.js`; html in `app/night_page.py` (`NIGHT_BODY`) |
 | Page CSS/JS files (`app/static/pages/*.{css,js}`) | served by `page_asset` in `app/main.py` at `/static/pages/<name>` (public, `no-cache`) |
 | Rhythms page (`/rhythms`) | css `app/static/pages/rhythms.css`, js `app/static/pages/rhythms.js`; html in `app/rhythms_page.py` (`RHYTHMS_BODY`) |
-| Data workbench (`/data`, share pages) | css `app/static/pages/data.css`, js `app/static/pages/data.js`; html + inline `API_BASE`/`SHARE_MODE` config in `app/dashboard.py` (`DATA_BODY`, `render_dashboard`) |
 | Always-on-top widget page (`/widget`) | `app/widget_page.py` (`WIDGET_HTML`) |
 | Colours / fonts / PWA | `app/static/theme.css`, `static/fonts`, `app/pwa.py` |
-| Chart.js + zoom/hammer (pinned, vendored) | `app/static/vendor/` (versions in its `README.md`), served by `vendor_asset` in `app/main.py` |
 | Env settings | `app/config.py`, `.env.example` |
 | Shared Python/Rust alert-state fixtures | `tests/test_alert_state_fixtures.py` generates and verifies `tests/fixtures/alert_state/payloads.json` |
 | Browser behavior tests | `tests/browser.test.cjs`; `tests/harness/browser.cjs` (`loadPage`); `tests/harness/render_page.py` (page templates) |
@@ -79,6 +77,6 @@ node --test tests/*.test.cjs                            # includes browser smoke
   no build step, not linted). Check by running the page tests. Tests that assert on page text use
   `with_page_assets()` from `tests/conftest.py` (HTML + every linked page file).
 - Server values a page script needs go in a small inline config `<script>` in Python, never into
-  the static file (see `DATA_BODY`'s `API_BASE`/`SHARE_MODE`). The static files are public.
+  the static file. The static files are public.
 - Everything is account-scoped (`account_id`/`user_id`); keep tenancy tests passing when touching `store.py`.
 - Keep the map current: if you add/move a module or page, update the table above.

@@ -510,10 +510,8 @@
       }
       var saved = account && account.dashboard_preferences && account.dashboard_preferences.theme;
       if (saved && saved !== currentSetting()) { localStorage.setItem('owletTheme', saved); applyTheme(saved); }
-      // Pages with their own account-switching logic (the Data workbench) own
-      // the select's contents; everywhere else the shell fills it.
       var select = byId('accountSelect');
-      if (select && !window.__pageOwnsAccountSelect) {
+      if (select) {
         select.innerHTML = shellAccounts.map(function (a) {
           return '<option value="' + escapeHtml(a.id) + '">' + escapeHtml(a.display_name || a.email) + '</option>';
         }).join('');
@@ -521,7 +519,6 @@
         if (!select.dataset.owletScopedBound) {
           select.dataset.owletScopedBound = '1';
           select.addEventListener('change', function () {
-            if (window.__pageOwnsAccountSelect) return;
             localStorage.setItem('owletSelectedAccountId', select.value);
             localStorage.removeItem('owletSelectedDeviceSerial');
             window.location.reload();
@@ -854,7 +851,7 @@
     return label;
   }
   function focusLink(notification) {
-    return '/data?focus=' + encodeURIComponent(notification.recorded_at) + '&span=30'
+    return '/?focus=' + encodeURIComponent(notification.recorded_at) + '&span=30'
       + '&label=' + encodeURIComponent(notification.title || 'Event');
   }
   function paintBell() {
@@ -1063,7 +1060,7 @@
     });
   }
 
-  // ---- focus modal: fast zoom on one moment; intercepts /data?focus= links ----
+  // ---- focus modal: fast zoom on one moment; opens from /?focus= links ----
   var focusState = null;   // { center: ms, span: minutes, rows: [] }
   function closeFocus() {
     var backdrop = byId('focusBackdrop');
@@ -1176,7 +1173,6 @@
       : 'Around ' + whenText;
     byId('focusReadout').textContent = 'touch the chart to read a moment';
     var iso = when.toISOString();
-    byId('focusDataLink').href = '/data?focus=' + encodeURIComponent(iso) + '&span=' + focusState.span;
     byId('focusCharts').innerHTML = '<div class="focus-empty">Loading…</div>';
     var requested = focusState;
     fetch('/api/readings/window?around=' + encodeURIComponent(iso) + '&span=' + focusState.span + shellScopeQuery())
@@ -1195,6 +1191,13 @@
     byId('focusBackdrop').hidden = false;
     renderFocus();
   }
+  function openFocusFromParams(params) {
+    var center = Date.parse(params.get('focus'));
+    if (!Number.isFinite(center)) return false;
+    var span = Number(params.get('span')) || 45;
+    openFocus(center, Math.min(360, Math.max(15, span)), params.get('label') || '');
+    return true;
+  }
   if (byId('focusBackdrop')) {
     byId('focusClose').addEventListener('click', closeFocus);
     byId('focusBackdrop').addEventListener('click', function (event) {
@@ -1211,19 +1214,14 @@
     });
     byId('focusCharts').addEventListener('pointermove', focusScrub);
     byId('focusCharts').addEventListener('pointerdown', focusScrub);
-    // Any focus deep-link anywhere in the app opens the modal instead of the
-    // full workbench; modified clicks and the modal's own link pass through.
+    // Open the trace in place. Modified clicks can open the URL in a new tab.
     document.addEventListener('click', function (event) {
       if (event.defaultPrevented || event.button !== 0
         || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-      var anchor = event.target.closest && event.target.closest('a[href^="/data?focus="]');
-      if (!anchor || anchor.closest('#focusBackdrop') || anchor.hasAttribute('data-workbench')) return;
-      var url = new URL(anchor.getAttribute('href'), window.location.origin);
-      var center = Date.parse(url.searchParams.get('focus'));
-      if (!Number.isFinite(center)) return;
-      event.preventDefault();
-      var span = Number(url.searchParams.get('span')) || 45;
-      openFocus(center, Math.min(360, Math.max(15, span)), url.searchParams.get('label') || '');
+      var anchor = event.target.closest && event.target.closest('a[href^="/?focus="]');
+      if (!anchor) return;
+      var url = new URL(anchor.href);
+      if (openFocusFromParams(url.searchParams)) event.preventDefault();
     });
   }
   function focusScrub(event) {
@@ -1364,7 +1362,11 @@
       paintStatus();
     }).catch(function () {});
   }
-  loadShellAccounts();
+  var accountsReady = loadShellAccounts();
+  var focusParams = new URLSearchParams(window.location.search);
+  if (byId('focusBackdrop') && focusParams.has('focus')) {
+    accountsReady.then(function () { openFocusFromParams(focusParams); });
+  }
   pollFreshness();
   setInterval(pollFreshness, 10000);
   setInterval(paintDot, 1000);
@@ -1520,7 +1522,7 @@
   // paints instantly too.
   setTimeout(function () {
     if (!('serviceWorker' in navigator) || !navigator.serviceWorker.controller) return;
-    ['/', '/night', '/rhythms', '/data'].forEach(function (path) {
+    ['/', '/night', '/rhythms'].forEach(function (path) {
       if (window.location.pathname !== path) fetch(path, { credentials: 'same-origin' }).catch(function () {});
     });
   }, 2500);

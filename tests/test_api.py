@@ -121,7 +121,10 @@ async def test_account_api_is_public_metadata_only_and_scopes_data(tmp_path):
                 "display_name": "Second profile",
                 "dashboard_preferences": {
                     "chart_visibility": {"heartRate": True},
-                    "chart_settings": {"window": "72", "smoothing": "15", "challenge_bands": False},
+                    "chart_settings": {
+                        "window": "72", "smoothing": "15", "sleep_ballpark": True,
+                        "challenge_bands": False, "sleep_highlight": True,
+                    },
                     "secret": "ignored",
                 },
             },
@@ -133,7 +136,9 @@ async def test_account_api_is_public_metadata_only_and_scopes_data(tmp_path):
     assert second_payload["has_refresh_token"] is True
     assert updated["display_name"] == "Second profile"
     assert updated["dashboard_preferences"]["chart_visibility"] == {"heartRate": True}
-    assert updated["dashboard_preferences"]["chart_settings"]["window"] == "72"
+    assert updated["dashboard_preferences"]["chart_settings"] == {
+        "window": "72", "smoothing": "15", "sleep_ballpark": True,
+    }
     assert "secret" not in updated["dashboard_preferences"]
     assert "refresh_token" not in second_payload
     assert "api_token" not in second_payload
@@ -569,12 +574,11 @@ async def test_api_lists_and_filters_devices(tmp_path):
     await _seed_reading(store, "2026-07-02T01:00:00Z", hr=120, spo2=98, device_serial="AC123")
     await _seed_reading(store, "2026-07-02T02:00:00Z", hr=130, spo2=96, device_serial="AC999")
 
-    token = "test-share-token-123456"
     auth = AuthStore(store.db_path)
     user, session = await make_user(auth, "owner@example.test")
     app = create_app(
         store=store,
-        settings=_test_settings(owlet_share_token=token),
+        settings=_test_settings(),
         start_poller=False,
         auth_store=auth,
     )
@@ -583,20 +587,11 @@ async def test_api_lists_and_filters_devices(tmp_path):
         devices = client.get("/api/devices").json()["devices"]
         readings = client.get("/api/readings?device=AC999").json()
         summary = client.get("/api/summary?device=AC999").json()
-        shared_devices_response = client.get(f"/share/{token}/api/devices")
-        shared_readings = client.get(f"/share/{token}/api/readings?device=AC999").json()
-        shared_summary = client.get(f"/share/{token}/api/summary?device=AC999").json()
-        shared_widget = client.get(f"/share/{token}/api/widget?device=AC999").json()
 
     assert {device["serial"] for device in devices} == {"AC123", "AC999"}
     assert readings[0]["device_serial"] == "AC999"
     assert summary["device_serial"] == "AC999"
     assert summary["count"] == 1
-    assert shared_devices_response.status_code == 200
-    assert {device["serial"] for device in shared_devices_response.json()["devices"]} == {"AC123", "AC999"}
-    assert shared_readings[0]["device_serial"] == "AC999"
-    assert shared_summary["device_serial"] == "AC999"
-    assert shared_widget["heart_rate"] == 130
 
 
 @pytest.mark.asyncio
@@ -684,7 +679,7 @@ async def test_insights_at_default_poll_cap_long_gaps(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_dashboard_endpoint_serves_html(tmp_path):
+async def test_home_endpoint_serves_html(tmp_path):
     store = ReadingStore(tmp_path / "owlet.sqlite3")
     await store.init()
     await store.create_account(email="sock@example.test")  # adopted by the first user below
@@ -693,294 +688,37 @@ async def test_dashboard_endpoint_serves_html(tmp_path):
     app = create_app(store=store, settings=_test_settings(), start_poller=False, auth_store=auth)
 
     with client_for(app, session) as client:
-        response = client.get("/data")
         home = client.get("/")
-        data_page = with_page_assets(client, response.text)
         home_page = with_page_assets(client, home.text)
 
     assert home.status_code == 200
     assert "status-line" in home_page          # Now page
     assert "/insights.js" in home_page
-    assert response.status_code == 200
-    assert "Owlet Dashboard" in data_page
-    assert "/api/readings" in data_page
-    assert "All stored data" in data_page
-    assert '<option selected value="24">24 hours</option>' in data_page
-    assert '<option value="72">3 days</option>' in data_page
-    assert '<option value="168">7 days</option>' in data_page
-    assert '<option value="all">All stored data</option>' in data_page
-    assert 'id="profileMenuToggle"' in data_page
-    assert 'id="profileAvatar"' in data_page
-    assert 'id="profileMenu"' in data_page
-    assert 'id="showCryptoSetting"' not in data_page
-    assert "Crypto widget" not in data_page
-    assert 'id="profileCurrentName"' not in data_page
-    assert "Current profile" not in data_page
-    assert "Switch profile" not in data_page
-    assert "Display preferences" not in data_page
-    assert 'id="deviceSelect"' in data_page
-    assert 'id="accountSelect"' in data_page
-    assert 'id="addAccount"' in data_page
-    assert "Link another Owlet account" in data_page
-    assert "renderProfileMenu" in data_page
-    assert "showCryptoEnabled" not in data_page
-    assert "updateCurrentAccountPreference" in data_page
-    assert "show_crypto" not in data_page
-    assert "el('profileMenuWrap')?.classList.toggle('share-only-hidden', SHARE_MODE);" in data_page
-    assert "cluster.classList.toggle('hidden', SHARE_MODE);" in data_page
-    assert "/api/accounts" in data_page
-    assert "has_refresh_token" not in data_page
-    assert "/api/devices" in data_page
-    assert 'id="smoothing"' in data_page
-    assert '<option selected value="raw">Raw points</option>' in data_page
-    assert '<option value="5">5 min avg</option>' in data_page
-    assert 'id="o2AddMenuToggle"' in data_page
-    assert 'id="menuVisibleChallenge"' in data_page
-    assert 'id="menuNewChallenge"' in data_page
-    assert 'id="profileDeviceName"' in data_page
-    assert '<button id="download" class="icon-button"' in data_page
-    assert 'id="resetZoom"' in data_page
-    assert 'id="resetZoomHeader"' in data_page
-    assert "Reset view" in data_page
-    assert "chartjs-plugin-zoom" in data_page
-    assert "mobile-web-app-capable" in data_page
-    assert 'rel="manifest" href="/manifest.webmanifest"' in data_page
-    assert 'rel="icon" href="/favicon.ico" sizes="any"' in data_page
-    assert 'rel="icon" type="image/svg+xml" href="/logo.svg"' in data_page
-    assert 'rel="icon" type="image/png" sizes="32x32" href="/icon-32.png"' in data_page
-    assert 'rel="apple-touch-icon" sizes="180x180" href="/icon-180.png"' in data_page
-    assert "serviceWorker" in data_page
-    assert "offlineBands" in data_page
-    assert "themeToken('--chart-offline-fill', 'transparent')" in data_page
-    assert "Device offline / sock off" in data_page
-    assert "row?.sock_disconnected" in data_page
-    assert "row?.sock_off" in data_page
-    assert "notificationGlyphs" in data_page
-    assert "oxygenCriticalThreshold" in data_page
-    assert "${critical}% O₂" in data_page
-    assert "notificationHoverPriority" in data_page
-    assert "attachNotificationHover" in data_page
-    assert "function tooltipTitle(items)" in data_page
-    assert "title: tooltipTitle" in data_page
-    assert "label: tooltipLabel" in data_page
-    assert "chartValue(context.parsed.y, '%')" in data_page
-    assert "callback: axisTick" in data_page
-    assert "notificationHit" in data_page
-    assert "hitRadius: 24" in data_page
-    assert "/api/notifications" in data_page
-    assert "Notifications" in data_page
-    assert 'id="dailyInsightsToggle"' in data_page
-    assert 'id="dailyInsightsModal"' in data_page
-    assert 'id="dailyInsightsChart"' in data_page
-    assert "dailyInsightsChart = new Chart" in data_page
-    assert "dailyOxygenAvg" in data_page
-    assert "dailyOxygenSleep" in data_page
-    assert "dailyOxygenWake" in data_page
-    assert "dailyHeartRateAvg" in data_page
-    assert "dailySkinTempAvg" in data_page
-    assert "Skin temp °C" in data_page
-    assert "Temp avg" in data_page
-    assert "Avg skin temp" in data_page
-    assert "renderDailyInsightsChart(periods)" in data_page
-    assert "Daily insights" in data_page
-    assert "Calendar days. Today is in progress" in data_page
-    assert "dailyInsightPeriods" in data_page
-    assert "sleepBucket(row) === 'sleeping'" in data_page
-    assert "sleepBucket(row) === 'waking'" in data_page
-    assert "O₂ sleep" in data_page
-    assert "HR wake" in data_page
-    assert "offline/sock-off and O₂ challenge samples excluded" in data_page
-    assert "/api/crypto" not in data_page
-    assert "cryptoCard" not in data_page
-    assert "btcPrice" not in data_page
-    assert "O₂ trend companion" in data_page
-    assert "How to read the O₂ trend companion" in data_page
-    assert "MACD-style oxygen view" in data_page
-    assert "oxygen challenges stay visible as real readings" in data_page
-    assert "Offline gaps and oxygen challenges are not bridged" not in data_page
-    assert "O₂ avg (%)" in data_page
-    assert "30m − 4h signal" in data_page
-    assert "Blue line:" not in data_page
-    assert "trendLineLabel" not in data_page
-    assert "Raw points O₂ avg" not in data_page
-    assert "Trend signal" in data_page
-    assert "legend: { display: false }" in data_page
-    assert "TREND_MAX_SAMPLE_GAP_MS" in data_page
-    assert "TREND_MAX_SOURCE_POINTS_DESKTOP = 800" in data_page
-    assert "TREND_MAX_SOURCE_POINTS_MOBILE = 420" in data_page
-    assert "trendSourceRows" in data_page
-    assert "rollingOxygenAverage(shortMinutes, trendRows)" in data_page
-    assert "rollingOxygenAverage(longMinutes, trendRows)" in data_page
-    assert "y: null" in data_page
-    assert "spanGaps: false" in data_page
-    assert "Trend gap — offline or missing data." in data_page
-    assert "Trend gap — offline, missing data, or O₂ challenge." not in data_page
-    assert "function rollingOxygenAverage(minutes, rows = readings)" in data_page
-    assert "const offline = isOffline(row) || !Number.isFinite(value)" in data_page
-    assert "addGapMarker(time, inChallenge ? 'challenge' : 'offline')" not in data_page
-    assert "const inChallenge = timeInIntervals(time, challengeWindows)" not in data_page
-    assert "companion-info" in data_page
-    assert "companion-header" not in data_page
-    assert "requestIdleCallback" in data_page
-    assert "hydrateSecondaryData" in data_page
-    assert "renderCharts({ deferTrend: true })" in data_page
-    assert "historyHoursForSelection" in data_page
-    assert "Math.ceil(hours) + HISTORY_PAN_BUFFER_HOURS" in data_page
-    assert "defaultVisibleRange" in data_page
-    assert "extendPointsToVisibleEdges" in data_page
-    assert "readingLineDataset('heartRate', 'Heart rate', 'heart_rate'" in data_page
-    assert 'id="chartLayout"' in data_page
-    assert "gapIntervals" in data_page
-    assert "noDataBands" in data_page
-    assert "rollingAverageForKey" in data_page
-    assert "const value = metricValue(row, key)" in data_page
-    assert "if (isOffline(row) || value === null)" in data_page
-    assert "key === 'skin_temperature' ? null : 0" in data_page
-    assert "reason: key === 'skin_temperature' ? 'missing' : 'offline-zero'" in data_page
-    assert "offset: false" in data_page
-    assert "hr: { type: 'linear', position: 'left', min: 0" in data_page
-    assert "spo2: { type: 'linear', position: 'right', min: 0" in data_page
-    assert "'skinTemperature', 'Skin temp °C', 'skin_temperature'" in data_page
-    assert "metric-grid" not in data_page
-    assert "renderMetricCards" not in data_page
-    assert 'id="metricCards"' not in data_page
-    assert "dataQs" in data_page
-    assert data_page.count("fetchJson(`${API_BASE}/api/readings?${dataQs}`)") == 1
-    assert "refreshInFlight" in data_page
-    assert "if (refreshInFlight && !force) return refreshInFlight" in data_page
-    assert "attachReadingsTableSelection" in data_page
-    assert "selectionAttached" in data_page
-    assert "filtered.map((row, index)" not in data_page
-    assert "TABLE_ROW_LIMIT = 500" in data_page
-    assert "newest ${tableRows.length} of ${filtered.length} loaded" in data_page
-    assert "tableRows.map((row, index)" in data_page
-    assert "HISTORY_PAN_BUFFER_HOURS = 2" in data_page
-    assert "OLDER_HISTORY_CHUNK_HOURS = 24" in data_page
-    assert "function chartPoints(points)" in data_page
-    assert "downsamplePoints" not in data_page
-    assert "CHART_MAX_POINTS" not in data_page
-    assert "bucket.forEach(item" not in data_page
-    assert "offlineTransition" in data_page
-    assert "table.addEventListener('click'" in data_page
-    assert "loadOlderHistoryIfNeeded" in data_page
-    assert "release near the left edge to load more" in data_page
-    assert "oxygenTrendSignal(shortAvg, longAvg)" in data_page
-    assert "sleepPhaseHover" in data_page
-    assert "sleepBands" in data_page
-    assert "stateChartHover" in data_page
-    assert "stateTooltip" in data_page
-    assert "dayBoundaries" in data_page
-    assert "dayBoundaryTimes" in data_page
-    assert "state-day-boundary" in data_page
-    assert "timeTickValues(range)" in data_page
-    assert "sleepStageInfo" in data_page
-    assert "sleepHighlightToggle" in data_page
-    assert "sleepBallparkToggle" in data_page
-    assert "challengeBandsToggle" in data_page
-    assert "Guess sleep windows" in data_page
-    assert "smoothBallparkIntervals" in data_page
-    assert "function rollupBucket()" in data_page
-    assert "return '30m';" in data_page
-    assert "movementSeconds" in data_page
-    assert "awakeLikeSeconds" in data_page
-    assert "subtractIntervals" in data_page
-    assert "setStateStripHoverFromEvent" in data_page
-    assert "attachStateChartHover" in data_page
-    assert "id=\"timePan\"" in data_page
-    assert "panToSliderValue" in data_page
-    assert data_page.index("chart-toolbar") < data_page.index("id=\"vitalsChart\"")
-    assert data_page.index("challengeBandsToggle") < data_page.index("id=\"vitalsChart\"")
-    assert data_page.index("id=\"vitalsChart\"") < data_page.index("id=\"stateStrip\"") < data_page.index("id=\"oxygenTrendChart\"")
-    assert "wheel:" in data_page
-    assert "pinch:" in data_page
-    assert "selector.value = '6'" not in data_page
-    assert "drag: { enabled: !mobile" in data_page
-    assert "pan: { enabled: true" in data_page
-    assert "onPanComplete: ({ chart }) => { syncZoomFrom(chart); loadOlderHistoryIfNeeded().catch(console.error); }" in data_page
-    assert "touch-action: pan-y" in data_page
-    assert "attachMobileDragPan" in data_page
-    assert "panVisibleWindowByPixels" in data_page
-    assert "pointerType === 'touch'" in data_page
-    assert "visibleWindowSnapshot" in data_page
-    assert "refreshedVisibleRange" in data_page
-    assert "sliderAtEnd" in data_page
-    assert "onPanComplete" in data_page
-    assert "O₂ challenges" in data_page
-    assert "O₂ challenge" in data_page
-    assert "O₂ challenges / add" not in data_page
-    assert "O₂+" in data_page
-    assert "Use current graph window" in data_page
-    assert "Enter new times…" in data_page
-    assert "Add new O₂ challenge" in data_page
-    assert "Add one from this popup" in data_page
-    assert "data-add-challenge-empty" in data_page
-    assert "data-visible-challenge-empty" in data_page
-    assert "Use visible chart window" in data_page
-    assert "/api/oxygen-challenges" in data_page
-    assert "challengeBands" in data_page
-    assert "beforeDraw(chart, _args, options)" in data_page
-    assert "const isTrendCompanion = chart.canvas.id === 'oxygenTrendChart'" in data_page
-    assert "themeToken('--chart-challenge-fill-trend', 'transparent')" in data_page
-    assert "ctx.setLineDash(isTrendCompanion ? [7, 5] : [8, 5])" in data_page
-    assert "ctx.strokeRect(left, chartArea.top + 1" in data_page
-    assert "seriesAlpha(SERIES.good, 'f2')" in data_page
-    assert "seriesAlpha(SERIES.bad, 'f2')" in data_page
-    assert "stateStrip" in data_page
-    assert "Challenge data is excluded" in data_page
-    assert "challengeEditForm" in data_page
-    assert "Save edits" in data_page
-    assert "Delete challenge" in data_page
-    assert "closeNotificationsPanel" not in data_page  # bell moved to the shell
-    assert 'id="notificationsToggle"' not in data_page
-    assert 'id="shellBell"' in data_page
-    assert "closeChallengesPanel" in data_page
-    assert "safeRefresh" in data_page
-    assert 'id="refresh"' not in data_page  # refresh lives on the shell's living dot
-    assert 'id="shellDot"' in data_page
-    assert 'class="shell-tabs"' in data_page  # unified top bar
-    assert "initialLoading" in data_page
-    assert "Loading Owlet data" in data_page
-    assert "setInitialLoading('Loading readings and notifications" in data_page
-    assert "hideInitialLoading" in data_page
-    assert "titleStatusDot" in data_page
-    assert "device-label" in data_page
-    assert "mobile-label" in data_page
-    assert "O₂ Ch." in data_page
-    assert "compactDeviceName" in data_page
-    assert "Sock ${digits}" in data_page
-    assert "Auto-refresh in ${secondsUntilRefresh}s" in data_page
-    assert "updateTitleDotProgress" in data_page
-    assert "lastDataAt" in data_page
-    assert "barThickness: isMobileViewport() ? 3 : 4" in data_page
-    assert "minBarLength: 2" in data_page
-    assert '<span class="control-section-title">View</span>' not in data_page
-    assert "refreshNote" not in data_page
-    assert "batteryStatus" not in data_page  # battery lives in the shell top bar now
-    assert 'id="shellBattery"' in data_page
-    assert "latestBattery" not in data_page
-    assert "lowOxygen" not in data_page
-    assert "oxygen-value.good" in data_page
-    assert "function oxygenValueClass" in data_page
-    assert "if (value >= o2.warn) return 'good'" in data_page   # tiers come from settings
-    assert "if (value >= o2.critical) return 'caution'" in data_page
-    assert "return 'danger'" in data_page
-    assert "const visibility = new Map" in data_page
-    assert "readings-grid" in data_page
-    assert "reading-detail-panel" in data_page
-    assert "click any row on the left" in data_page
-    assert "selected-row" in data_page
-    assert "O₂ now + today" in data_page
-    assert "Crypto" not in data_page
-    assert 'id="installApp"' in data_page
-    assert data_page.index("aria-label=\"At a glance\"") < data_page.index("id=\"vitalsChart\"")
-    assert 'id="rollupChart"' not in data_page
-    assert 'id="stateChart"' not in data_page
-    assert data_page.index("Readings table") < data_page.index("Selected reading")
-    assert "O₂ now + today" in data_page
-    assert "Heart rate" in data_page
-    assert data_page.index('id="latestOxygen"') < data_page.index('id="sleepTotal"')
-    assert "sleepTotal" in data_page
-    assert "state-legend" not in data_page
+
+
+def test_legacy_data_page_redirects_to_today(tmp_path):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    app = create_app(store=store, settings=_test_settings(), start_poller=False)
+
+    with client_for(app) as client:
+        response = client.get("/data", follow_redirects=False)
+        assert response.status_code == 303
+        assert response.headers["location"] == "/"
+
+        query = "focus=2026-07-02T01%3A00%3A00%2B00%3A00&span=45&label=Dip%20to%2089%25"
+        response = client.get(f"/data?{query}", follow_redirects=False)
+        assert response.status_code == 303
+        assert response.headers["location"] == f"/?{query}"
+
+
+@pytest.mark.parametrize("suffix", ["", "/api/health", "/api/readings"])
+def test_retired_share_urls_return_404(tmp_path, suffix):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    app = create_app(store=store, settings=_test_settings(), start_poller=False)
+
+    with client_for(app) as client:
+        response = client.get(f"/share/former-token-with-enough-length{suffix}", follow_redirects=False)
+        assert response.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -1008,7 +746,7 @@ async def test_pwa_assets_are_served(tmp_path):
     assert {icon["sizes"] for icon in payload["icons"]} >= {"32x32", "192x192", "512x512"}
     assert worker.status_code == 200
     assert "CACHE_NAME" in worker.text
-    assert "owlet-dashboard-v5" in worker.text
+    assert "owlet-dashboard-v6" in worker.text
     assert "networkFirst" in worker.text     # styles/scripts/navigations must not be served cache-first
     assert "/favicon.ico" in worker.text
     assert "/logo.svg" in worker.text
@@ -1050,7 +788,7 @@ async def test_bundled_fonts_are_served_and_precached(tmp_path):
     assert missing.status_code == 404
     assert licence.status_code == 404
     assert traversal.status_code == 404
-    assert "owlet-dashboard-v5" in worker.text
+    assert "owlet-dashboard-v6" in worker.text
     for name in font_files:
         assert f"/fonts/{name}" in worker.text
 
@@ -1060,7 +798,7 @@ async def test_page_assets_are_public_no_cache_and_strictly_named(tmp_path):
     store = ReadingStore(tmp_path / "owlet.sqlite3")
     app = create_app(store=store, settings=_test_settings(), start_poller=False)
 
-    # No session: share pages and sign-in pages must be able to load these.
+    # The assets can be loaded without a session.
     with client_for(app) as anon:
         css = anon.get("/static/pages/night.css")
         js = anon.get("/static/pages/night.js")
@@ -1085,58 +823,6 @@ async def test_page_assets_are_public_no_cache_and_strictly_named(tmp_path):
     # They change every release: never cache-first in the service worker.
     immutable = worker.split("const IMMUTABLE = [", 1)[1].split("];", 1)[0]
     assert "/static/pages/" not in immutable
-
-
-@pytest.mark.asyncio
-async def test_share_link_serves_read_only_dashboard_and_api_without_basic_auth(tmp_path):
-    store = ReadingStore(tmp_path / "owlet.sqlite3")
-    await store.init()
-    await store.insert_reading(
-        normalize_reading(
-            {
-                "heart_rate": 120,
-                "oxygen_saturation": 98,
-                "last_updated": "2026-07-02T01:00:00Z",
-                "raw": {"secretish": "not exposed"},
-            },
-            "AC123",
-        ),
-        account_id=await _default_account_id(store),
-    )
-    token = "share-token-with-enough-length"
-    settings = _test_settings(
-        owlet_share_token=token,
-    )
-    auth = AuthStore(store.db_path)
-    user, session = await make_user(auth, "owner@example.test")
-    app = create_app(store=store, settings=settings, start_poller=False, auth_store=auth)
-
-    with client_for(app, session) as client:
-        dashboard = client.get(f"/share/{token}")
-        readings = client.get(f"/share/{token}/api/readings?include_raw=true")
-        summary = client.get(f"/share/{token}/api/summary?limit=100000&hours=24")
-        insights = client.get(f"/share/{token}/api/insights?limit=100000&hours=24")
-        rollups = client.get(f"/share/{token}/api/rollups?limit=100000&bucket=hour&hours=24")
-        wrong = client.get("/share/wrong-token-with-enough-length")
-    with client_for(app) as anonymous:
-        normal_api = anonymous.get("/api/readings")
-        # No session: share viewers must be able to load the page's CSS/JS.
-        share_page = with_page_assets(anonymous, dashboard.text)
-
-    assert dashboard.status_code == 200
-    assert f'const API_BASE = "/share/{token}";' in dashboard.text
-    assert "Shared read-only view" in share_page
-    assert 'rel="manifest"' not in share_page
-    assert "serviceWorker.register" in share_page
-    assert readings.status_code == 200
-    assert readings.json()[0]["heart_rate"] == 120
-    assert "raw" not in readings.json()[0]
-    assert summary.status_code == 200
-    assert insights.status_code == 200
-    assert rollups.status_code == 200
-    assert rollups.json()["bucket"] == "hour"
-    assert wrong.status_code == 404
-    assert normal_api.status_code == 401
 
 
 @pytest.mark.asyncio
@@ -2666,21 +2352,6 @@ async def test_widget_sleep_internal_error_is_null_with_the_rest_intact(tmp_path
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad_token", ["change-me-to-a-long-random-token", "too-short-token"])
-async def test_placeholder_and_short_share_tokens_are_rejected(tmp_path, bad_token):
-    store = ReadingStore(tmp_path / "owlet.sqlite3")
-    auth = AuthStore(store.db_path)
-    await store.init()
-    await auth.init()
-    settings = _test_settings(owlet_share_token=bad_token)
-    assert settings.share_enabled is False
-    app = create_app(store=store, settings=settings, start_poller=False, auth_store=auth)
-    with client_for(app) as client:
-        assert client.get(f"/share/{bad_token}").status_code == 404
-        assert client.get(f"/share/{bad_token}/api/health").status_code == 404
-
-
-@pytest.mark.asyncio
 async def test_custom_alert_ignores_stale_cloud_reading(tmp_path):
     from app.poller import Poller
 
@@ -3038,91 +2709,3 @@ async def test_env_credentials_do_not_collect_for_ambiguous_or_disconnected_matc
     assert env_pollers == []
     assert len(await store.list_accounts()) == (2 if case == "duplicate" else 1)
     assert "OWLET_EMAIL" in caplog.text
-
-
-# Final release P0-9: chart libraries are vendored and served locally.
-
-@pytest.mark.asyncio
-async def test_data_and_share_pages_load_vendored_chart_libraries_without_a_session(tmp_path):
-    import re
-    from pathlib import Path
-
-    store = ReadingStore(tmp_path / "owlet.sqlite3")
-    await store.init()
-    token = "share-token-with-enough-length"
-    auth = AuthStore(store.db_path)
-    user, session = await make_user(auth, "owner@example.test")
-    await store.create_account(email="sock@owlet.test", user_id=user["id"])
-    app = create_app(store=store, settings=_test_settings(owlet_share_token=token), start_poller=False, auth_store=auth)
-    vendor = Path("app/static/vendor")
-    with client_for(app, session) as client:
-        pages = [client.get("/data").text, client.get(f"/share/{token}").text]
-    with client_for(app) as anonymous:
-        for html in pages:
-            assert "cdn.jsdelivr.net" not in html
-            srcs = re.findall(r'<script src="(/static/vendor/[^"]+)"', html)
-            assert srcs == [
-                "/static/vendor/chart.umd.min.js",
-                "/static/vendor/hammer.min.js",
-                "/static/vendor/chartjs-plugin-zoom.min.js",
-            ]
-            for src in srcs:
-                response = anonymous.get(src)
-                assert response.status_code == 200
-                assert response.headers["content-type"].startswith("application/javascript")
-                assert response.content == (vendor / src.rsplit("/", 1)[1]).read_bytes()
-                assert b"MIT" in response.content[:400]  # licence banner kept
-        for missing in ("README.md", "LICENSE-chart.js.md", "nope.js", "..%2F..%2Fmain.py"):
-            assert anonymous.get(f"/static/vendor/{missing}").status_code == 404
-
-
-# Final release P0-10: the share page runs data.js without shell.js.
-
-_O2_CHECK = r"""
-const vm = require('node:vm');
-const fs = require('node:fs');
-const [dataPath, shellPath] = process.argv.slice(1);
-const data = fs.readFileSync(dataPath, 'utf8');
-const shell = fs.readFileSync(shellPath, 'utf8');
-const firstUse = data.indexOf('window.owletO2(');
-const fallback = data.match(/^[\s\S]*?\nif \(!window\.owletO2\) \{\n[\s\S]*?\n\}\n/);
-if (!fallback || fallback[0].length > firstUse) throw new Error('no owletO2 fallback before first use');
-const shellDefs = shell.match(/  window\.OWLET_O2_DEFAULTS = [^\n]*\n/)[0] +
-  shell.match(/  window\.owletO2 = function \(prefs\) \{[\s\S]*?\n  \};\n/)[0];
-const run = (code) => { const window = {}; vm.runInNewContext(code, { window }); return window.owletO2; };
-const mine = run(fallback[0]), theirs = run(shellDefs);
-for (const prefs of [null, {}, { o2_warn_threshold: 93, o2_critical_threshold: 88 },
-  { o2_warn_threshold: 92, o2_critical_threshold: 95 }, { o2_warn_threshold: 'x', o2_critical_threshold: 50 }]) {
-  const a = JSON.stringify(mine(prefs)), b = JSON.stringify(theirs(prefs));
-  if (a !== b) throw new Error(`differs for ${JSON.stringify(prefs)}: ${a} vs ${b}`);
-}
-console.log(JSON.stringify(mine(null)));
-"""
-
-
-@pytest.mark.asyncio
-async def test_share_page_has_owlet_o2_without_shell_js(tmp_path):
-    import shutil
-    import subprocess
-    from pathlib import Path
-
-    store = ReadingStore(tmp_path / "owlet.sqlite3")
-    await store.init()
-    token = "share-token-with-enough-length"
-    auth = AuthStore(store.db_path)
-    app = create_app(store=store, settings=_test_settings(owlet_share_token=token), start_poller=False, auth_store=auth)
-    with client_for(app) as anonymous:
-        html = anonymous.get(f"/share/{token}").text
-    assert "/static/pages/data.js" in html and "/static/pages/shell.js" not in html
-
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node is not installed")
-    pages = Path("app/static/pages")
-    result = subprocess.run(
-        [node, "-e", _O2_CHECK, str(pages / "data.js"), str(pages / "shell.js")],
-        capture_output=True, text=True, timeout=60,
-    )
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == '{"warn":90,"critical":86}'
-

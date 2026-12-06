@@ -95,7 +95,7 @@
         const cells = day.cells.map((row, col) => {
           const focus = encodeURIComponent(new Date(day.date.getTime() + col * BUCKET_SEC * 1000).toISOString());
           const label = labelOf ? `&label=${encodeURIComponent(labelOf(day, col, row))}` : '';
-          return `<td class="cell"><a href="/data?focus=${focus}&span=120${label}" style="display:block;height:100%"><i style="background:${colorOf(row)}" title="${titleOf(day, col, row)}"></i></a></td>`;
+          return `<td class="cell"><a href="/?focus=${focus}&span=120${label}" style="display:block;height:100%"><i style="background:${colorOf(row)}" title="${titleOf(day, col, row)}"></i></a></td>`;
         }).join('');
         const label = day.date.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
         return `<tr><td class="day">${label}</td>${cells}</tr>` + ribbonRow(day, ivs);

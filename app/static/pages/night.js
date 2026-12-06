@@ -240,7 +240,7 @@
         : `No oxygen dips below ${O2.warn}%.`;
       return `<section class="timeline-card card" aria-labelledby="tlTitle">
         <div class="card-head"><h2 class="card-title" id="tlTitle">The night, minute by minute</h2>
-          <a href="/data?focus=${nightFocus}&span=${nightSpan}" data-workbench>Raw trace →</a></div>
+          <a href="/?focus=${nightFocus}&span=${nightSpan}">Raw trace →</a></div>
         <div class="tl-well">
           <p class="sr-only">Timeline from ${fmtClock(win.start)} to ${fmtClock(win.end)}: oxygen above, sleep stages below. ${dipSummary}</p>
           <p class="tl-readout" id="tlReadout"></p>
@@ -420,7 +420,7 @@
             <span class="ev-on">● on the timeline</span>
             <span class="depth"><span aria-hidden="true">${dipGlyph(dip)}</span> ${low}%</span>
           </button>
-          <a class="ev-trace" href="/data?focus=${encodeURIComponent(focus)}&span=45&label=${label}"
+          <a class="ev-trace" href="/?focus=${encodeURIComponent(focus)}&span=45&label=${label}"
             title="Open the raw trace around this dip"
             aria-label="Open the raw trace around the ${fmtClock(dip.start)} dip">Trace →</a></li>`;
       }).join('');
