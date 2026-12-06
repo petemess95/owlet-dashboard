@@ -1,8 +1,8 @@
-use serde_json::Value;
 use tauri::menu::{CheckMenuItem, MenuBuilder, MenuItem, PredefinedMenuItem, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager};
 
+use crate::alert_loop::{AlertState, DeviceAlertState};
 use crate::commands::{do_acknowledge, do_show_main, do_snooze, do_test_alert, do_toggle_widget};
 use crate::Shell;
 
@@ -18,37 +18,37 @@ pub(crate) fn set_tooltip(app: &AppHandle, text: &str) {
     });
 }
 
-pub(crate) fn tooltip_for(state: &Value, dev: Option<&Value>) -> String {
-    let active = state["active_level"].as_str().unwrap_or("none");
-    if state["snoozed"].as_bool() == Some(true) {
+pub(crate) fn tooltip_for(state: &AlertState, dev: Option<&DeviceAlertState>) -> String {
+    let active = state.active_level.as_deref().unwrap_or("none");
+    if state.snoozed == Some(true) {
         return "Owlet \u{2014} alert snoozed".into();
     }
-    if state["acknowledged"].as_bool() == Some(true) && active == "none" {
+    if state.acknowledged == Some(true) && active == "none" {
         return "Owlet \u{2014} alert acknowledged".into();
     }
-    if let Some(message) = state["message"].as_str() {
+    if let Some(message) = state.message.as_deref() {
         return format!("Owlet \u{2014} {message}");
     }
     if active == "red" {
-        let pct = dev.and_then(|d| d["spo2"].as_i64()).map(|v| format!(" {v}%")).unwrap_or_default();
+        let pct = dev.and_then(|d| d.spo2).map(|v| format!(" {v}%")).unwrap_or_default();
         return format!("Owlet \u{2014} RED ALERT{pct}");
     }
-    if state["signal_lost"].as_bool() == Some(true) {
+    if state.signal_lost == Some(true) {
         return "Owlet \u{2014} Signal lost".into();
     }
-    let spo2 = dev.and_then(|d| d["spo2"].as_i64());
+    let spo2 = dev.and_then(|d| d.spo2);
     let pct = spo2.map(|v| format!(" {v}%")).unwrap_or_default();
     if active == "amber" {
         return format!("Owlet \u{2014} Low oxygen{pct}");
     }
-    if state["collecting"].as_bool() == Some(false) {
+    if state.collecting == Some(false) {
         return "Owlet Dashboard (No Owlet account linked)".into();
     }
     match dev {
-        Some(d) if d["stale"].as_bool() == Some(true) => "Owlet \u{2014} no recent data".into(),
-        Some(d) if d["sock_reporting"].as_bool() == Some(false) => "Owlet \u{2014} sock off".into(),
+        Some(d) if d.stale == Some(true) => "Owlet \u{2014} no recent data".into(),
+        Some(d) if d.sock_reporting == Some(false) => "Owlet \u{2014} sock off".into(),
         Some(d) => {
-            let hr = d["heart_rate"].as_i64().map(|v| format!(" \u{00b7} HR {v}")).unwrap_or_default();
+            let hr = d.heart_rate.map(|v| format!(" \u{00b7} HR {v}")).unwrap_or_default();
             format!("Owlet \u{2014} SpO\u{2082}{pct}{hr}")
         }
         None => "Owlet Dashboard".into(),
@@ -59,14 +59,14 @@ pub(crate) fn tooltip_for(state: &Value, dev: Option<&Value>) -> String {
 /// plain "Owlet Dashboard") a fault in the armed verdict replaces it. Every
 /// alert, snooze, message, signal-lost, not-collecting and stale/sock-off
 /// line is kept as is. Tooltips stay under 127 characters.
-pub(crate) fn armed_tooltip(state: &Value, dev: Option<&Value>, fault: Option<&str>) -> String {
-    let normal = state["snoozed"].as_bool() != Some(true)
-        && state["acknowledged"].as_bool() != Some(true)
-        && state["message"].as_str().is_none()
-        && !matches!(state["active_level"].as_str(), Some("red" | "amber"))
-        && state["signal_lost"].as_bool() != Some(true)
-        && state["collecting"].as_bool() != Some(false)
-        && !dev.is_some_and(|d| d["stale"].as_bool() == Some(true) || d["sock_reporting"].as_bool() == Some(false));
+pub(crate) fn armed_tooltip(state: &AlertState, dev: Option<&DeviceAlertState>, fault: Option<&str>) -> String {
+    let normal = state.snoozed != Some(true)
+        && state.acknowledged != Some(true)
+        && state.message.is_none()
+        && !matches!(state.active_level.as_deref(), Some("red" | "amber"))
+        && state.signal_lost != Some(true)
+        && state.collecting != Some(false)
+        && !dev.is_some_and(|d| d.stale == Some(true) || d.sock_reporting == Some(false));
     let text = match fault {
         Some(f) if normal => format!("Owlet \u{2014} Not armed: {f}"),
         _ => tooltip_for(state, dev),
@@ -219,15 +219,15 @@ mod tests {
 
     #[test]
     fn tooltip_describes_an_unlinked_account() {
-        let state = json!({ "collecting": false });
+        let state = AlertState::from_json(&json!({ "collecting": false }));
         assert_eq!(tooltip_for(&state, None), "Owlet Dashboard (No Owlet account linked)");
     }
 
     #[test]
     fn armed_fault_replaces_only_the_normal_line() {
         let fault = Some("Windows is muted");
-        let normal = json!({ "active_level": "none", "collecting": true });
-        let dev = json!({ "spo2": 97, "heart_rate": 120 });
+        let normal = AlertState::from_json(&json!({ "active_level": "none", "collecting": true }));
+        let dev = DeviceAlertState::from_json(&json!({ "spo2": 97, "heart_rate": 120 }));
         assert_eq!(armed_tooltip(&normal, Some(&dev), fault), "Owlet \u{2014} Not armed: Windows is muted");
         assert_eq!(armed_tooltip(&normal, None, fault), "Owlet \u{2014} Not armed: Windows is muted");
         assert_eq!(armed_tooltip(&normal, Some(&dev), None), tooltip_for(&normal, Some(&dev)));
@@ -240,13 +240,14 @@ mod tests {
             json!({ "signal_lost": true }),
             json!({ "collecting": false }),
         ] {
+            let state = AlertState::from_json(&state);
             assert_eq!(armed_tooltip(&state, Some(&dev), fault), tooltip_for(&state, Some(&dev)));
         }
         assert_eq!(
-            tooltip_for(&json!({ "acknowledged": true, "active_level": "none" }), Some(&dev)),
+            tooltip_for(&AlertState::from_json(&json!({ "acknowledged": true, "active_level": "none" })), Some(&dev)),
             "Owlet \u{2014} alert acknowledged"
         );
-        let stale = json!({ "stale": true });
+        let stale = DeviceAlertState::from_json(&json!({ "stale": true }));
         assert_eq!(armed_tooltip(&normal, Some(&stale), fault), "Owlet \u{2014} no recent data");
         let long = "x".repeat(300);
         assert!(armed_tooltip(&normal, None, Some(&long)).chars().count() < 127);
