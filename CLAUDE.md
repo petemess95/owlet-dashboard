@@ -38,6 +38,7 @@ Python strings of HTML; each page's CSS/JS lives in `app/static/pages/`. Branch 
 | Colours / fonts / PWA | `app/static/theme.css`, `static/fonts`, `app/pwa.py` |
 | Chart.js + zoom/hammer (pinned, vendored) | `app/static/vendor/` (versions in its `README.md`), served by `vendor_asset` in `app/main.py` |
 | Env settings | `app/config.py`, `.env.example` |
+| Shared Python/Rust alert-state fixtures | `tests/test_alert_state_fixtures.py` generates and verifies `tests/fixtures/alert_state/payloads.json` |
 | Browser behavior tests | `tests/browser.test.cjs`; `tests/harness/browser.cjs` (`loadPage`); `tests/harness/render_page.py` (page templates) |
 
 ### Desktop (`desktop/src-tauri/src/`, Rust)

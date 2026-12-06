@@ -277,6 +277,7 @@ pub(crate) fn payload_for(app: &AppHandle, label: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alert_loop::{AlertState, DeviceAlertState};
     use crate::tray::tooltip_for;
 
     #[test]
@@ -291,7 +292,8 @@ mod tests {
         let payload = overlay_payload(&state, Some(&dev), target);
         assert_eq!(payload["signal_lost"], false);
         assert_eq!(payload["spo2"], 80);
-        assert_eq!(tooltip_for(&state, Some(&dev)), "Owlet \u{2014} RED ALERT 80%");
+        let tooltip = tooltip_for(&AlertState::from_json(&state), Some(&DeviceAlertState::from_json(&dev)));
+        assert_eq!(tooltip, "Owlet \u{2014} RED ALERT 80%");
     }
 
     fn mon(name: &str, x: i32, y: i32) -> MonitorInfo {
