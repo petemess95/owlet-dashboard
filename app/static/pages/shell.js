@@ -218,6 +218,7 @@
       pane.classList.toggle('active', pane.dataset.pane === name);
     });
     localStorage.setItem('owletSettingsPane', name);
+    if (name === 'device') updateReadingsExport();
     if (name === 'desktop' && desktopSettings) desktopSettings.refresh();
   }
   // ---- "This PC" pane (desktop app only) ----
@@ -404,6 +405,25 @@
     var dev = shellSelectedDevice(account);
     return window.owletScopeParams(account && account.id, dev && dev.serial);
   }
+  function updateReadingsExport() {
+    var range = byId('readingsExportRange');
+    var link = byId('readingsExportLink');
+    if (!range || !link) return;
+    var account = shellSelectedAccount();
+    var dev = shellSelectedDevice(account);
+    range.disabled = !dev;
+    link.setAttribute('aria-disabled', String(!dev));
+    if (!dev) {
+      link.removeAttribute('href');
+      return;
+    }
+    var scope = window.owletScopeParams(account.id, dev.serial);
+    var query = range.value ? 'hours=' + range.value + scope : scope.slice(1);
+    link.href = '/api/readings.csv?' + query;
+  }
+  if (byId('readingsExportRange')) {
+    byId('readingsExportRange').addEventListener('change', updateReadingsExport);
+  }
   // Preferences of the account currently in view — feeds the shared oxygen
   // tier resolver so the focus modal matches the page behind it.
   function shellPrefs() {
@@ -421,6 +441,7 @@
     el.hidden = false;
   }
   function renderShellMenu(devices) {
+    updateReadingsExport();
     var account = shellSelectedAccount();
     var device = shellSelectedDevice(account) || (devices || [])[0];
     var name = account ? (account.display_name || account.email || 'Owlet profile') : 'Owlet profile';
