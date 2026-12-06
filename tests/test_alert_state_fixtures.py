@@ -47,10 +47,10 @@ async def test_shared_alert_state_fixtures(app_bundle, monkeypatch):
 
         idle = snapshot()
         collector = SimpleNamespace(
-            account_id=account_id, _task=None, status="starting",
-            recording_fault=False, interval_seconds=5, stop=AsyncMock(),
+            account_id=account_id, status="starting",
+            recording_fault=False, interval_seconds=5, start=lambda: None, stop=AsyncMock(),
         )
-        app.state.owlet_state["pollers"] = [collector]
+        app.state.collectors.start(collector, SimpleNamespace(close=AsyncMock()))
         starting = snapshot()
         collector.status = "ok"
         observe(97)

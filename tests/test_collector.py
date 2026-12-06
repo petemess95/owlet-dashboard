@@ -3,6 +3,7 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -203,9 +204,10 @@ async def test_boot_starts_a_poller_for_needs_reauth_account(tmp_path, monkeypat
     )
     app = create_app(store=store, settings=_settings(), start_poller=True, auth_store=auth)
     with client_for(app, session) as client:
-        pollers = app.state.owlet_state["pollers"]
-        assert [p.account_id for p in pollers] == [account["id"]]
-        assert pollers[0].alert_monitor is app.state.alert_monitor
+        assert len(app.state.collectors) == 1
+        poller = app.state.collectors.get(account["id"]).poller
+        assert poller.account_id == account["id"]
+        assert poller.alert_monitor is app.state.alert_monitor
         body = client.get("/api/alert-state").json()
         assert body["collecting"] is True
         assert body["collector_status"] == "starting"
@@ -225,13 +227,12 @@ async def test_alert_state_collecting_is_per_user(tmp_path):
     await store.create_account(email="bob-sock@x.y", user_id=bob["id"])
     app = create_app(store=store, settings=_settings(), start_poller=False, auth_store=auth)
 
-    async def stop(**kwargs):
-        return None
-
-    app.state.owlet_state.setdefault("pollers", []).append(
+    app.state.collectors.start(
         SimpleNamespace(
-            account_id=alice_acc["id"], interval_seconds=5, status="ok", client=None, stop=stop, _task=None, recording_fault=False
-        )
+            account_id=alice_acc["id"], interval_seconds=5, status="ok",
+            start=lambda: None, stop=AsyncMock(), recording_fault=False,
+        ),
+        SimpleNamespace(close=AsyncMock()),
     )
     with client_for(app, alice_session) as client:
         body = client.get("/api/alert-state").json()
@@ -569,19 +570,12 @@ async def test_alert_state_exposes_recording_fault_per_user(tmp_path):
     await store.create_account(email="bob-sock@x.y", user_id=bob["id"])
     app = create_app(store=store, settings=_settings(), start_poller=False, auth_store=auth)
 
-    async def stop(**kwargs):
-        return None
-
-    app.state.owlet_state.setdefault("pollers", []).append(
+    app.state.collectors.start(
         SimpleNamespace(
-            account_id=alice_acc["id"],
-            interval_seconds=5,
-            status="ok",
-            recording_fault=True,
-            _task=None,
-            client=None,
-            stop=stop,
-        )
+            account_id=alice_acc["id"], interval_seconds=5, status="ok",
+            start=lambda: None, stop=AsyncMock(), recording_fault=True,
+        ),
+        SimpleNamespace(close=AsyncMock()),
     )
     with client_for(app, alice_session) as client:
         assert client.get("/api/alert-state").json()["recording_fault"] is True
@@ -708,8 +702,10 @@ async def test_one_of_two_socks_failing_triggers_rediscovery_and_keeps_healthy_s
             expected=["SOCK-A", "SOCK-B"],
         )
 
-    poller = Poller(store, read_once=read_once, interval_seconds=5, alert_monitor=monitor, account_id=1, connect=connect)
-    poller.client = SimpleNamespace(serials=["SOCK-A", "SOCK-B"])
+    poller = Poller(
+        store, read_once=read_once, interval_seconds=5, alert_monitor=monitor,
+        account_id=1, connect=connect, discovered_serials=lambda: ["SOCK-A", "SOCK-B"],
+    )
     for _ in range(8):
         await poller._poll_once()
     assert calls["connect"] == 1  # once, at the 5th failure in a row
@@ -738,8 +734,10 @@ async def test_rediscovery_drops_a_sock_no_longer_on_the_account():
     async def read_once():
         return PollResult([_fresh("SOCK-A")], {"SOCK-B": OSError("gone")}, list(client.serials))
 
-    poller = Poller(store, read_once=read_once, interval_seconds=5, alert_monitor=monitor, account_id=1, connect=connect)
-    poller.client = client
+    poller = Poller(
+        store, read_once=read_once, interval_seconds=5, alert_monitor=monitor,
+        account_id=1, connect=connect, discovered_serials=lambda: client.serials,
+    )
     for _ in range(5):
         await poller._poll_once()
     assert poller.expected_serials == {"SOCK-A"}

@@ -753,9 +753,9 @@ async def test_poll_interval_preference_updates_account_and_live_poller(tmp_path
         pass
 
     fake_poller = SimpleNamespace(
-        account_id=account["id"], interval_seconds=30, stop=stop, client=None
+        account_id=account["id"], interval_seconds=30, start=lambda: None, stop=stop
     )
-    app.state.owlet_state.setdefault("pollers", []).append(fake_poller)
+    app.state.collectors.start(fake_poller, SimpleNamespace(close=AsyncMock()))
 
     with client_for(app, session) as client:
         updated = client.patch(
@@ -1017,20 +1017,23 @@ async def test_relink_keeps_saved_poll_interval(tmp_path, fake_owlet_clients):
         first = client.post("/api/accounts", json=login)
         assert first.status_code == 200
         account_id = first.json()["account"]["id"]
-        first_poller = app.state.owlet_state["pollers"][0]
+        registry = app.state.collectors
+        first_poller = registry.get(account_id).poller
         updated = client.patch(f"/api/accounts/{account_id}", json={"poll_interval_seconds": 10})
         assert updated.status_code == 200
         relinked = client.post("/api/accounts", json=login)
         assert relinked.status_code == 200
         assert relinked.json()["account"]["id"] == account_id
-        pollers = app.state.owlet_state["pollers"]
-        assert len(pollers) == 1
-        assert pollers[0].interval_seconds == 10
-        assert first_poller._task.done()
+        assert len(registry) == 1
+        replacement = registry.get(account_id)
+        assert replacement.poller is not first_poller
+        assert replacement.effective_interval == 10
+        assert not first_poller.is_running
         assert fake_owlet_clients[0].closed is True
-        assert app.state.owlet_state["clients"] == [fake_owlet_clients[1]]
+        assert replacement.client is fake_owlet_clients[1]
 
-    assert pollers[0]._task.done()
+    assert not replacement.poller.is_running
+    assert not registry
     assert all(c.closed and c.close_calls == 1 for c in fake_owlet_clients)
 
 
@@ -1043,7 +1046,7 @@ async def test_linked_account_poller_can_rediscover(tmp_path, fake_owlet_clients
     with client_for(app, session) as client:
         linked = client.post("/api/accounts", json={"email": "sock@owlet.test", "password": "pw"})
         assert linked.status_code == 200
-        poller = app.state.owlet_state["pollers"][0]
+        poller = app.state.collectors.get(linked.json()["account"]["id"]).poller
         assert poller.connect is not None
         assert poller._connected is True  # already connected while linking
 
@@ -1082,9 +1085,10 @@ async def test_desktop_upgrade_clears_remote_choice_and_starts_collecting(
         assert "location.replace" not in home.text
         assert json.loads(config.read_text(encoding="utf-8")) == unrelated
         assert client.get("/api/alert-state").json()["collecting"] is True
-        poller, = app.state.owlet_state["pollers"]
+        assert len(app.state.collectors) == 1
+        poller = app.state.collectors.get(account["id"]).poller
         assert poller.account_id == account["id"]
-        assert not poller._task.done()
+        assert poller.is_running
 
 
 def test_desktop_logout_keeps_the_other_collector_and_its_alerts(tmp_path, fake_owlet_clients):
@@ -1097,12 +1101,18 @@ def test_desktop_logout_keeps_the_other_collector_and_its_alerts(tmp_path, fake_
         assert first.status_code == second.status_code == 200
         first_id = first.json()["account"]["id"]
         second_id = second.json()["account"]["id"]
-        first_poller, second_poller = app.state.owlet_state["pollers"]
+        registry = app.state.collectors
+        first_poller = registry.get(first_id).poller
+        second_poller = registry.get(second_id).poller
 
         assert client.post(f"/api/accounts/{first_id}/disconnect").json() == {"ok": True}
-        assert first_poller._task.done()
-        assert app.state.owlet_state["pollers"] == [second_poller]
-        assert not second_poller._task.done()
+        assert not first_poller.is_running
+        assert len(registry) == 1
+        assert registry.get(first_id) is None
+        assert registry.get(second_id).poller is second_poller
+        assert second_poller.is_running
+        assert fake_owlet_clients[0].closed is True
+        assert fake_owlet_clients[1].closed is False
         assert [a["id"] for a in client.get("/api/accounts").json()["accounts"]] == [second_id]
         assert "/static/pages/now.js" in client.get("/").text
 
@@ -1138,10 +1148,11 @@ async def test_desktop_relink_after_disconnect_restores_password_and_region(tmp_
         assert linked.status_code == 200
         account_id = linked.json()["account"]["id"]
         assert (await store.get_account(account_id))["owlet_password"] == "pw"
-        first_poller, = app.state.owlet_state["pollers"]
-        assert not first_poller._task.done()
+        assert len(app.state.collectors) == 1
+        first_poller = app.state.collectors.get(account_id).poller
+        assert first_poller.is_running
         assert client.post(f"/api/accounts/{account_id}/disconnect").status_code == 200
-        assert first_poller._task.done()
+        assert not first_poller.is_running
         assert client.get("/api/alert-state").json()["collecting"] is False
         assert (await store.get_account(account_id))["owlet_password"] is None
         relinked = client.post(
@@ -1149,9 +1160,10 @@ async def test_desktop_relink_after_disconnect_restores_password_and_region(tmp_
         )
         assert relinked.status_code == 200
         assert relinked.json()["account"]["id"] == account_id
-        restarted, = app.state.owlet_state["pollers"]
+        assert len(app.state.collectors) == 1
+        restarted = app.state.collectors.get(account_id).poller
         assert restarted is not first_poller and restarted.account_id == account_id
-        assert not restarted._task.done()
+        assert restarted.is_running
         assert client.get("/api/alert-state").json()["collecting"] is True
 
     account = await store.get_account(account_id)
@@ -1197,16 +1209,15 @@ async def test_unlink_closes_the_owlet_client(tmp_path, fake_owlet_clients, disc
         linked = client.post("/api/accounts", json={"email": "sock@owlet.test", "password": "pw"})
         assert linked.status_code == 200
         account_id = linked.json()["account"]["id"]
-        poller = app.state.owlet_state["pollers"][0]
+        poller = app.state.collectors.get(account_id).poller
         if disconnect:
             removed = client.post(f"/api/accounts/{account_id}/disconnect")
         else:
             removed = client.delete(f"/api/accounts/{account_id}")
         assert removed.status_code == 200
-        assert poller._task.done()
+        assert not poller.is_running
         assert fake_owlet_clients[0].closed is True
-        assert app.state.owlet_state["pollers"] == []
-        assert app.state.owlet_state["clients"] == []
+        assert not app.state.collectors
 
     assert fake_owlet_clients[0].close_calls == 1
 
@@ -1218,20 +1229,73 @@ async def test_shutdown_stops_pollers_and_closes_clients(tmp_path, fake_owlet_cl
     auth = AuthStore(store.db_path)
     user, session = await make_user(auth, "owner@example.test")
     if linked_at_boot:
-        await store.create_account(email="sock@owlet.test", refresh_token="ref", user_id=user["id"])
+        account = await store.create_account(
+            email="sock@owlet.test", refresh_token="ref", user_id=user["id"],
+        )
     app = create_app(store=store, settings=_test_settings(), start_poller=True, auth_store=auth)
 
     with client_for(app, session) as client:
         if not linked_at_boot:
             linked = client.post("/api/accounts", json={"email": "sock@owlet.test", "password": "pw"})
             assert linked.status_code == 200
-        poller, = app.state.owlet_state["pollers"]
-        assert poller.client is fake_owlet_clients[0]
+            account = linked.json()["account"]
+        assert len(app.state.collectors) == 1
+        entry = app.state.collectors.get(account["id"])
+        poller = entry.poller
+        assert entry.client is fake_owlet_clients[0]
         assert fake_owlet_clients[0].closed is False
-        assert not poller._task.done()
+        assert poller.is_running
 
-    assert poller._task.done()
+    assert not poller.is_running
     assert fake_owlet_clients[0].closed is True
+    assert fake_owlet_clients[0].close_calls == 1
+    assert not app.state.collectors
+
+
+@pytest.mark.asyncio
+async def test_shutdown_closes_client_after_bounded_poller_drain(tmp_path, fake_owlet_clients, monkeypatch):
+    from app import poller as poller_module
+
+    read_started = asyncio.Event()
+    cancellation_seen = asyncio.Event()
+    client_closed = asyncio.Event()
+    read_finished = asyncio.Event()
+    original_close = poller_module.OwletClient.close
+
+    async def read_once(self):
+        read_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancellation_seen.set()
+            await client_closed.wait()
+            raise
+        finally:
+            read_finished.set()
+
+    async def close(self):
+        assert cancellation_seen.is_set()
+        assert not read_finished.is_set()
+        await original_close(self)
+        client_closed.set()
+
+    monkeypatch.setattr(poller_module.OwletClient, "read_once", read_once)
+    monkeypatch.setattr(poller_module.OwletClient, "close", close)
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    account = await store.create_account(email="sock@owlet.test", refresh_token="ref")
+    app = create_app(store=store, settings=_test_settings())
+
+    try:
+        async with asyncio.timeout(6):
+            async with app.router.lifespan_context(app):
+                await read_started.wait()
+                assert app.state.collectors.get(account["id"]).poller.is_running
+            await read_finished.wait()
+    finally:
+        client_closed.set()
+
+    assert not app.state.collectors
     assert fake_owlet_clients[0].close_calls == 1
 
 
@@ -2521,8 +2585,6 @@ def env_pollers(monkeypatch):
         def __init__(self, account_id):
             self.account_id = account_id
             self.status = "ok"
-            self._task = None
-            self.client = None
             self.interval_seconds = 30
             self.recording_fault = False
 
