@@ -1353,20 +1353,9 @@
   fetch('/api/health').then(function (r) { return r.json(); }).then(function (health) {
     desktopMode = !!health.desktop_mode;
     if (!desktopMode) return;
-    // No login in desktop mode, so signing out, installing the app, and
-    // credential settings are meaningless — hide them rather than offer a
-    // door to nowhere. Give the profile menu a real exit instead: a way back
-    // to the launcher to switch servers or re-pick local collection.
+    // The local app uses the implicit desktop account instead of a web session.
     document.querySelectorAll('.pp-signout').forEach(function (el) { el.hidden = true; });
     document.querySelectorAll('.pp-install').forEach(function (el) { el.hidden = true; });
-    var switchBtn = document.getElementById('switchServer');
-    if (switchBtn) {
-      switchBtn.hidden = false;
-      switchBtn.addEventListener('click', function () {
-        // the launcher is always served by the local sidecar, even in remote mode
-        window.location.href = 'http://127.0.0.1:8877/desktop';
-      });
-    }
     // Log out = disconnect the Owlet login but keep the history. There's no
     // online session here, so this is the local equivalent of signing out;
     // re-linking the same login later restores everything.
@@ -1382,10 +1371,7 @@
         logoutBtn.disabled = true; logoutBtn.textContent = 'Logging out…';
         fetch('/api/accounts/' + account.id + '/disconnect', { method: 'POST' })
           .then(function (r) { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
-          // Reset the local/remote choice so we land on the launcher, not the
-          // local link page — logging out should let you re-pick how to connect.
-          .then(function () { return fetch('/desktop/reset', { method: 'POST' }).catch(function () {}); })
-          .then(function () { window.location.href = 'http://127.0.0.1:8877/desktop'; })
+          .then(function () { window.location.href = '/'; })
           .catch(function () {
             logoutBtn.disabled = false; logoutBtn.textContent = 'Log out';
             alert('Could not log out — try again.');
@@ -1471,7 +1457,7 @@
       var problems = (Array.isArray(state.problems) ? state.problems : []).filter(function (p) {
         return p && typeof p.text === 'string' && p.text;
       });
-      // not_collecting (sock off, no account linked, viewing a remote server)
+      // not_collecting (sock off, charging, no account linked)
       // is "not monitoring", not a fault. Anything else is a fault and wins.
       var faults = problems.filter(function (p) { return p.code !== 'not_collecting'; });
       var all = problems.map(function (p) { return p.text; }).join(' · ');

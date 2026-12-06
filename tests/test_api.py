@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -1450,6 +1451,78 @@ async def test_linked_account_poller_can_rediscover(tmp_path, fake_owlet_clients
         assert poller._connected is True  # already connected while linking
 
 
+@pytest.mark.parametrize("legacy_choice", [
+    {"backend": "https://dashboard.example"},
+    {"mode": "remote"},
+    {"mode": "remote", "backend": "javascript:alert(1)"},
+])
+@pytest.mark.asyncio
+async def test_desktop_upgrade_clears_remote_choice_and_starts_collecting(
+    tmp_path, fake_owlet_clients, legacy_choice,
+):
+    db_path = tmp_path / "owlet.sqlite3"
+    config = tmp_path / "desktop-config.json"
+    unrelated = {"future_setting": {"example": True}}
+    config.write_text(json.dumps({**legacy_choice, **unrelated}), encoding="utf-8")
+    store = ReadingStore(db_path)
+    await store.init()
+    auth = AuthStore(db_path)
+    user, _ = await make_user(auth, "admin")
+    account = await store.create_account(
+        email="sock@owlet.test", user_id=user["id"], owlet_password="pw",
+    )
+    app = create_app(
+        store=store, settings=_test_settings(desktop_mode=True, database_path=db_path),
+        auth_store=auth,
+    )
+
+    with client_for(app) as client:
+        home = client.get("/", follow_redirects=False)
+        assert home.status_code == 200
+        assert "/static/pages/now.js" in home.text
+        if "backend" in legacy_choice:
+            assert legacy_choice["backend"] not in home.text
+        assert "location.replace" not in home.text
+        assert json.loads(config.read_text(encoding="utf-8")) == unrelated
+        assert client.get("/api/alert-state").json()["collecting"] is True
+        poller, = app.state.owlet_state["pollers"]
+        assert poller.account_id == account["id"]
+        assert not poller._task.done()
+
+
+def test_desktop_logout_keeps_the_other_collector_and_its_alerts(tmp_path, fake_owlet_clients):
+    db_path = tmp_path / "owlet.sqlite3"
+    app = create_app(settings=_test_settings(desktop_mode=True, database_path=db_path))
+
+    with client_for(app) as client:
+        first = client.post("/api/accounts", json={"email": "first@owlet.test", "password": "pw"})
+        second = client.post("/api/accounts", json={"email": "second@owlet.test", "password": "pw"})
+        assert first.status_code == second.status_code == 200
+        first_id = first.json()["account"]["id"]
+        second_id = second.json()["account"]["id"]
+        first_poller, second_poller = app.state.owlet_state["pollers"]
+
+        assert client.post(f"/api/accounts/{first_id}/disconnect").json() == {"ok": True}
+        assert first_poller._task.done()
+        assert app.state.owlet_state["pollers"] == [second_poller]
+        assert not second_poller._task.done()
+        assert [a["id"] for a in client.get("/api/accounts").json()["accounts"]] == [second_id]
+        assert "/static/pages/now.js" in client.get("/").text
+
+        # The surviving poller processes new samples through production storage and alert code.
+        now = datetime.now(UTC)
+        for recorded_at in (now - timedelta(seconds=1), now):
+            client.portal.call(second_poller._process_reading, OwletReading(
+                device_serial="SOCK-B", recorded_at=recorded_at, oxygen_saturation=80, heart_rate=120,
+            ))
+        assert len(client.get("/api/readings", params={"account": second_id}).json()) == 2
+        alert = client.get("/api/alert-state").json()
+        assert alert["collecting"] is True
+        assert alert["active_level"] == "red"
+        assert {device["account_id"] for device in alert["devices"]} == {second_id}
+        assert [device["device_serial"] for device in alert["devices"] if device["level"] == "red"] == ["SOCK-B"]
+
+
 @pytest.mark.asyncio
 async def test_desktop_relink_after_disconnect_restores_password_and_region(tmp_path, fake_owlet_clients):
     db_path = tmp_path / "owlet.sqlite3"
@@ -1458,7 +1531,6 @@ async def test_desktop_relink_after_disconnect_restores_password_and_region(tmp_
     app = create_app(
         store=store,
         settings=_test_settings(desktop_mode=True, database_path=db_path),
-        start_poller=False,
         auth_store=auth,
     )
 
@@ -1469,13 +1541,21 @@ async def test_desktop_relink_after_disconnect_restores_password_and_region(tmp_
         assert linked.status_code == 200
         account_id = linked.json()["account"]["id"]
         assert (await store.get_account(account_id))["owlet_password"] == "pw"
+        first_poller, = app.state.owlet_state["pollers"]
+        assert not first_poller._task.done()
         assert client.post(f"/api/accounts/{account_id}/disconnect").status_code == 200
+        assert first_poller._task.done()
+        assert client.get("/api/alert-state").json()["collecting"] is False
         assert (await store.get_account(account_id))["owlet_password"] is None
         relinked = client.post(
             "/api/accounts", json={"email": "sock@owlet.test", "password": "pw2", "region": "europe"}
         )
         assert relinked.status_code == 200
         assert relinked.json()["account"]["id"] == account_id
+        restarted, = app.state.owlet_state["pollers"]
+        assert restarted is not first_poller and restarted.account_id == account_id
+        assert not restarted._task.done()
+        assert client.get("/api/alert-state").json()["collecting"] is True
 
     account = await store.get_account(account_id)
     assert account["owlet_password"] == "pw2"

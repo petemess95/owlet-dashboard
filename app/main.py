@@ -10,6 +10,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path as FilePath
+from tempfile import NamedTemporaryFile
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -110,39 +111,29 @@ def _app_version() -> str:
         return "dev"
 
 
-def _desktop_config_path(settings: Settings) -> FilePath:
-    return FilePath(settings.database_path).parent / "desktop-config.json"
-
-
-def _read_desktop_config(settings: Settings) -> dict[str, object]:
+def _clear_legacy_desktop_config(settings: Settings) -> None:
+    """Remove the retired server choice while keeping any other stored settings."""
+    path = FilePath(settings.database_path).parent / "desktop-config.json"
     try:
-        return json.loads(_desktop_config_path(settings).read_text(encoding="utf-8"))
+        config = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(config, dict) or not (config.keys() & {"mode", "backend"}):
+            return
+        config.pop("mode", None)
+        config.pop("backend", None)
+        # Write beside the existing file so the replacement is atomic.
+        temporary_path = None
+        try:
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as temporary:
+                temporary_path = FilePath(temporary.name)
+                json.dump(config, temporary)
+            temporary_path.replace(path)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+    except FileNotFoundError:
+        pass
     except (OSError, ValueError):
-        return {}
-
-
-def _write_desktop_config(settings: Settings, data: dict[str, object]) -> None:
-    path = _desktop_config_path(settings)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data), encoding="utf-8")
-
-
-async def _probe_owlet_instance(url: str) -> bool:
-    """Confirm a URL is a reachable Owlet Dashboard before we point the window
-    at it. Server-side (no browser CORS) via stdlib, off the event loop."""
-    import urllib.request
-
-    def _get() -> bool:
-        req = urllib.request.Request(
-            url.rstrip("/") + "/api/health", headers={"User-Agent": "owlet-desktop"}
-        )
-        with urllib.request.urlopen(req, timeout=6) as resp:  # noqa: S310 - user-entered URL
-            return bool(json.loads(resp.read().decode("utf-8")).get("ok"))
-
-    try:
-        return await asyncio.to_thread(_get)
-    except Exception:
-        return False
+        logger.warning("Could not clear the legacy desktop server choice")
 
 
 class AlertTestBody(BaseModel):
@@ -186,9 +177,6 @@ def create_app(
     rollup_cache: dict[tuple, tuple[float, dict]] = {}
     account_lock = asyncio.Lock()
 
-    def is_remote_mode() -> bool:
-        return bool(settings.desktop_mode and _read_desktop_config(settings).get("backend"))
-
     async def _stop_all_pollers() -> None:
         live = state.get("pollers")
         pollers = list(live) if isinstance(live, list) else []
@@ -206,7 +194,7 @@ def create_app(
         ALERTS.clear_all_silence()
 
     async def _start_local_pollers() -> None:
-        if not start_poller or is_remote_mode():
+        if not start_poller:
             return
         pollers: list[Poller] = state.setdefault("pollers", [])  # type: ignore[assignment]
         clients: list[OwletClient] = state.setdefault("clients", [])  # type: ignore[assignment]
@@ -292,8 +280,8 @@ def create_app(
                 "Seeded default login admin/password (SEED_DEFAULT_ADMIN=true). "
                 "Do NOT expose this instance publicly with this flag on."
             )
-        # When the desktop app is pointed at a remote server it's a pure viewer —
-        # a local collector here would just fight the remote for the Owlet token.
+        if settings.desktop_mode:
+            _clear_legacy_desktop_config(settings)
         await _start_local_pollers()
         backfill_task = asyncio.create_task(store.run_deferred_backfills(), name="owlet-backfill")
         try:
@@ -343,17 +331,6 @@ def create_app(
 
     @app.get("/")
     async def home(request: Request):
-        if settings.desktop_mode:
-            cfg = _read_desktop_config(settings)
-            if cfg.get("backend"):
-                backend = str(cfg["backend"])
-                if auth_pages.is_http_url(backend):
-                    return HTMLResponse(auth_pages.desktop_redirect_page(backend))
-                return HTMLResponse(auth_pages.desktop_launcher_page(
-                    error="The saved server address isn't an http(s) URL. Choose again."
-                ))
-            if cfg.get("mode") != "local":  # first run — offer the launcher
-                return HTMLResponse(auth_pages.desktop_launcher_page())
         user = await current_user(request)
         if user is None:
             return RedirectResponse("/login", status_code=303)
@@ -363,53 +340,6 @@ def create_app(
         if not any(a.get("status") != "disconnected" for a in accounts):
             return HTMLResponse(auth_pages.onboarding_page(desktop_mode=settings.desktop_mode))
         return HTMLResponse(render_now_page())
-
-    @app.get("/desktop")
-    async def desktop_launcher(request: Request):
-        if not settings.desktop_mode:
-            return RedirectResponse("/", status_code=303)
-        cfg = _read_desktop_config(settings)
-        backend = cfg.get("backend")
-        return HTMLResponse(
-            auth_pages.desktop_launcher_page(current_backend=str(backend) if backend else None)
-        )
-
-    @app.post("/desktop/use-local")
-    async def desktop_use_local():
-        if not settings.desktop_mode:
-            raise HTTPException(status_code=404, detail="Not found")
-        async with account_lock:
-            _write_desktop_config(settings, {"mode": "local"})
-            await _start_local_pollers()
-        return RedirectResponse("/", status_code=303)
-
-    @app.post("/desktop/reset")
-    async def desktop_reset():
-        """Clear the local/remote choice so the app returns to the launcher —
-        used on logout, so signing out lands on the 'how do you want to use
-        this app?' chooser rather than straight back on the local link page."""
-        if not settings.desktop_mode:
-            raise HTTPException(status_code=404, detail="Not found")
-        async with account_lock:
-            _write_desktop_config(settings, {})
-            await _stop_all_pollers()
-        return {"ok": True}
-
-    @app.post("/desktop/connect")
-    async def desktop_connect(payload: dict[str, object] = JSON_BODY):
-        if not settings.desktop_mode:
-            raise HTTPException(status_code=404, detail="Not found")
-        url = str(payload.get("url") or "").strip().rstrip("/")
-        if not auth_pages.is_http_url(url):
-            raise HTTPException(status_code=400, detail="Enter a full http:// or https:// address")
-        if not await _probe_owlet_instance(url):
-            raise HTTPException(
-                status_code=400, detail="Couldn't reach an Owlet Dashboard at that address"
-            )
-        async with account_lock:
-            _write_desktop_config(settings, {"mode": "remote", "backend": url})
-            await _stop_all_pollers()
-        return {"ok": True, "url": url}
 
     @app.get("/data")
     async def data_workbench(request: Request):
@@ -717,7 +647,7 @@ def create_app(
                         owlet_password=password if settings.desktop_mode else None,
                     )
                 account_id = int(account["id"])
-                if start_poller and not is_remote_mode():
+                if start_poller:
                     # Exactly one poller per account: stop any already running for
                     # this account (e.g. started on boot) before attaching the new client.
                     await _stop_account_pollers(account_id)
@@ -1397,7 +1327,6 @@ def create_app(
         collecting, collector_status = _collector_summary(ids)
         payload = ALERTS.state(
             user["id"], ids, collecting, monotonic_now(),
-            remote_mode=is_remote_mode(),
             snooze_seconds=await _snooze_seconds_for(user, ids),
         )
         payload["collector_status"] = collector_status
@@ -1509,7 +1438,6 @@ def create_app(
         # Read-only: same call /api/alert-state makes on every poll.
         alert = ALERTS.state(
             user["id"], ids, _collector_summary(ids)[0], monotonic_now(),
-            remote_mode=is_remote_mode(),
             snooze_seconds=await _snooze_seconds_for(user, ids),
         )
         chosen: tuple[int, str] | None = None
@@ -1598,7 +1526,6 @@ def create_app(
         collecting, collector_status = _collector_summary(ids)
         payload = ALERTS.state(
             user["id"], ids, collecting, now,
-            remote_mode=is_remote_mode(),
             snooze_seconds=await _snooze_seconds_for(user, ids),
         )
         payload["collector_status"] = collector_status

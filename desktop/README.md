@@ -33,11 +33,8 @@ Nothing leaves your machine.
 > backfill). Gaps are shown honestly in the charts as "collector off" bands.
 > For uninterrupted 24/7 history, run the Docker/server version instead.
 >
-> **Remote server vs. Collect on this PC.** Connecting the desktop app to a live Docker/server
-> instance runs it as a **view-only** window (no local collector and no native PC alerts,
-> widget, or alarm). Standalone **Collect on this PC** mode runs its own collector and enables
-> native PC alerts — do not run it alongside a server instance for the same Owlet login, or the
-> two refresh the same Owlet token and sign each other out, leaving gaps on both sides.
+> Use the server's web dashboard if it already collects from your Owlet login. Running
+> both collectors for one Owlet login can sign them out and leave gaps on both sides.
 
 ## Using the alerts (version 0.2)
 
@@ -191,7 +188,7 @@ shown in words:
 | No data for Nm / No recent data / Signal lost | No new reading for longer than the stale timeout, or the sock lost signal. Check the sock, the base station, the Owlet app and your internet. |
 | Not saving readings | Readings are still arriving for live alerts, but writing to the local SQLite history database failed (disk full or file locked). |
 | Slow polling (up to Nm delay) | Update interval is above 30 seconds, so a two-reading low-oxygen alert can take up to `2 × interval` to fire. Lower **Update every** in Settings → Display for faster alerts. |
-| Not monitoring: No Owlet account linked / Viewing a remote server / Sock off / Charging | Shown in grey, not as a fault: this PC isn't the one watching right now, or the sock isn't reporting. Link an account, or check the sock is on and not charging. |
+| Not monitoring: No Owlet account linked / Sock off / Charging | Shown in grey, not as a fault: this PC isn't the one watching right now, or the sock isn't reporting. Link an account, or check the sock is on and not charging. |
 
 With more than one baby or account, a problem is prefixed with the account name. The
 armed check can only notice a problem on Owlet's side or in your network when data goes

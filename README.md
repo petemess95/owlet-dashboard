@@ -97,15 +97,10 @@ controller snooze).
 ### Option 1: Windows Desktop App
 
 [Download the latest installer](https://github.com/petemess95/owlet-dashboard/releases/latest).
-On first launch, choose how you want to run it:
-
-- **Connect to a live server (Recommended if you run Docker):** Uses the desktop app as a
-  **view-only** window for your always-on server, giving you uninterrupted 24/7 history
-  (view-only — no native PC alerts, widget, or alarm; use **Collect on this PC** for native
-  PC alerts).
-- **Collect on this PC:** Standalone mode with no server required. Records only while the
-  app is open and the PC is awake (sleep leaves permanent gaps), and enables native PC
-  alerts, the desktop widget, and the alarm.
+On first launch, sign in to your Owlet account to start collecting on this PC.
+The app provides native PC alerts, the desktop widget, and the alarm. It records
+while the app is open and the PC is awake. Sleep leaves permanent gaps.
+If your Owlet login already has a Docker collector, use its web dashboard.
 
 > [!IMPORTANT]
 > Run **only one collector per Owlet login**, or the collectors will sign each other out and

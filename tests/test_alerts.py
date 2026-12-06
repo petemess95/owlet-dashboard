@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 from datetime import UTC, datetime, timedelta
 
@@ -723,7 +722,7 @@ DEVICE_KEYS = {
 }
 STATE_KEYS = {
     "generated_at", "collecting", "level", "active_level", "snoozed", "snoozed_until",
-    "snooze_seconds_left", "snooze_seconds", "test", "devices", "signal_lost", "remote_mode",
+    "snooze_seconds_left", "snooze_seconds", "test", "devices", "signal_lost",
     "acknowledged", "acknowledged_until", "ack_seconds_left", "awake_event_id",
     "collector_status", "recording_fault", "poll_interval_seconds",
 }
@@ -871,13 +870,9 @@ def desktop_app(app_bundle, tmp_path):
     return app
 
 
-@pytest.mark.parametrize("desktop,backend,expected", [
-    (True, None, False), (True, "https://dashboard.example", True),
-    (False, "https://dashboard.example", False),
-])
-def test_alert_routes_report_remote_mode_from_desktop_configuration(desktop_app, tmp_path, desktop, backend, expected):
+@pytest.mark.parametrize("desktop", [True, False])
+def test_alert_routes_report_unlinked_state_without_remote_mode(desktop_app, desktop):
     desktop_app.state.settings.desktop_mode = desktop
-    (tmp_path / "desktop-config.json").write_text(json.dumps({"backend": backend}))
     if desktop:
         token = None
     else:
@@ -888,9 +883,10 @@ def test_alert_routes_report_remote_mode_from_desktop_configuration(desktop_app,
         token = asyncio.run(setup())
     with client_for(desktop_app, token) as client:
         s = client.get("/api/alert-state").json()
-        assert s["collecting"] is False and s["remote_mode"] is expected
+        assert s["collecting"] is False
+        assert "remote_mode" not in s
         s = client.post("/api/alert/test", json={"level": "red"}).json()
-        assert s["remote_mode"] is expected
+        assert "remote_mode" not in s
 
 
 @pytest.mark.parametrize("origin,expected", [
@@ -936,7 +932,9 @@ def test_desktop_origin_guard_cannot_snooze_from_another_site(desktop_app, origi
 @pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
 def test_desktop_origin_guard_covers_all_mutations(desktop_app, method):
     with client_for(desktop_app) as client:
-        assert client.request(method, "/desktop/reset", headers={"Origin": "https://evil.example"}).status_code == 403
+        assert client.request(
+            method, "/api/accounts/1/disconnect", headers={"Origin": "https://evil.example"}
+        ).status_code == 403
         assert client.get("/api/alert-state", headers={"Origin": "https://evil.example"}).status_code == 200
 
 
