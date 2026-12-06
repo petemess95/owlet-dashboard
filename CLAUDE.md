@@ -38,6 +38,7 @@ Python strings of HTML; each page's CSS/JS lives in `app/static/pages/`. Branch 
 | Colours / fonts / PWA | `app/static/theme.css`, `static/fonts`, `app/pwa.py` |
 | Chart.js + zoom/hammer (pinned, vendored) | `app/static/vendor/` (versions in its `README.md`), served by `vendor_asset` in `app/main.py` |
 | Env settings | `app/config.py`, `.env.example` |
+| Browser behavior tests | `tests/browser.test.cjs`; `tests/harness/browser.cjs` (`loadPage`); `tests/harness/render_page.py` (page templates) |
 
 ### Desktop (`desktop/src-tauri/src/`, Rust)
 
@@ -54,6 +55,9 @@ Python sidecar entry: `desktop/server_entry.py`; build: `desktop/build-sidecar.p
 `test_auth*.py` · `test_tenancy.py` · `test_settings_page.py` · `test_widget_js.py` runs
 `tests/widget_alerts.test.cjs` (node; extracts the `<script>` from `widget_page.py`/overlay)
 and `tests/night_narrative.test.cjs` (node; loads `night.js` for `nightStats`/`narrative`).
+`tests/browser.test.cjs` boots the shell, Today, Tonight and Rhythms in jsdom with scripted fetch,
+per-page local storage and a fake clock. `loadPage` exposes the DOM, request log and `advance(ms)`.
+The harness uses the checkout's `.venv` Python when available. Set `PYTHON` to use another interpreter.
 Rust tests: `cargo test` in `desktop/src-tauri`.
 
 ## Commands
@@ -63,7 +67,8 @@ Rust tests: `cargo test` in `desktop/src-tauri`.
 .venv/Scripts/python -m pytest -q tests/test_alerts.py   # target one file first
 .venv/Scripts/python -m pytest -q                        # full (445 tests)
 .venv/Scripts/python -m ruff check app tests desktop scripts
-node --test tests/widget_alerts.test.cjs tests/night_narrative.test.cjs
+npm ci --include=dev                                    # once per checkout, using the lockfile
+node --test tests/*.test.cjs                            # includes browser smoke tests
 .venv/Scripts/python -m uvicorn app.main:app --host 127.0.0.1 --port 8888
 ```
 

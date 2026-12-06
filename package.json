@@ -1,0 +1,11 @@
+{
+  "name": "owlet-dashboard-tests",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/*.test.cjs"
+  },
+  "devDependencies": {
+    "@sinonjs/fake-timers": "^14.0.0",
+    "jsdom": "^26.1.0"
+  }
+}
