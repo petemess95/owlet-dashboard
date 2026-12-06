@@ -1,6 +1,7 @@
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 
 import aiosqlite
 import pytest
@@ -365,6 +366,73 @@ async def test_widget_endpoint_returns_compact_status_payload(tmp_path):
     with client_for(app, session) as client:
         offline_payload = client.get("/api/widget?hours=24").json()
     assert offline_payload["sock_reporting"] is False
+
+
+@pytest.mark.asyncio
+async def test_widget_payload_matches_seeded_response_with_one_analysis_load(app_bundle, monkeypatch):
+    app, store, auth = app_bundle
+    user, session = await make_user(auth, "owner@example.test")
+    account_id = (await store.create_account(email="sock@example.test", user_id=user["id"]))["id"]
+
+    for timestamp, oxygen, extra in [
+        ("2025-07-02T00:00:00Z", 89, {"low_oxygen_alert": True}),
+        ("2025-07-02T02:00:00Z", 95, {}),
+        ("2025-07-02T02:05:00Z", 99, {}),
+        ("2025-07-02T02:10:00Z", 88, {"sock_off": True}),
+        ("2025-07-02T02:15:00Z", 85, {"battery_minutes": 51, "signal_strength": -48}),
+    ]:
+        reading = normalize_reading(
+            {"last_updated": timestamp, "oxygen_saturation": oxygen, "heart_rate": 120, "battery": 82, **extra},
+            "AC123",
+        )
+        await store.insert_reading(reading, account_id=account_id)
+
+    async with aiosqlite.connect(store.db_path) as db:
+        await db.execute(
+            "INSERT INTO oxygen_challenges (account_id, start_time, end_time) VALUES (?, ?, ?)",
+            (account_id, "2025-07-02T02:14:00+00:00", "2025-07-02T02:16:00+00:00"),
+        )
+        await db.commit()
+
+    load_readings = AsyncMock(wraps=store.get_analysis_readings)
+    monkeypatch.setattr(store, "get_analysis_readings", load_readings)
+    with client_for(app, session) as client:
+        response = client.get(f"/api/widget?hours=1&device=AC123&account={account_id}")
+
+    assert response.status_code == 200
+    # Captured from /api/widget with these rows before sharing the analysis load.
+    assert response.json() == {
+        "updated_at": "2025-07-02T02:15:00Z",
+        "sock_reporting": True,
+        "window": "1h",
+        "oxygen_now": 85.0,
+        "oxygen_avg": 97.0,
+        "heart_rate": 120.0,
+        "trend": "improving",
+        "trend_sentence": "Average oxygen is trending up by 4.0 points in the recent half of this window.",
+        "battery": 82.0,
+        "battery_minutes": 51.0,
+        "charging": False,
+        "signal_strength": -48.0,
+        "notification_count": 2,
+        "unread_notifications": 2,
+        "latest_notification": {
+            "device_serial": "AC123",
+            "recorded_at": "2025-07-02T02:10:00+00:00",
+            "event_type": "sock_off",
+            "severity": "warning",
+            "title": "Sock off",
+            "message": "Owlet reports that the sock is off.",
+            "heart_rate": 120.0,
+            "oxygen_saturation": 88.0,
+            "battery": 82.0,
+            "sleep_state": None,
+            "details": {"source": "sock_off"},
+            "id": 2,
+            "read_at": None,
+        },
+    }
+    load_readings.assert_awaited_once_with(hours=1, limit=100_000, device_serial="AC123", account_ids=[account_id])
 
 
 @pytest.mark.asyncio
