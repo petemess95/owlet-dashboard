@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -33,6 +34,18 @@ DEFAULT_O2_WARN = 90
 DEFAULT_O2_CRITICAL = 86
 O2_THRESHOLD_MIN = 70
 O2_THRESHOLD_MAX = 99
+
+
+@dataclass(frozen=True)
+class PreparedHistory:
+    """One projected window, with and without challenge rows, and its duration cap."""
+
+    hours: int | None
+    device_serial: str | None
+    account_id: int | None
+    readings: list[OwletReading]
+    statistics_readings: list[OwletReading]
+    max_gap_seconds: int
 
 
 def _coerce_o2(value: Any, fallback: int) -> int:

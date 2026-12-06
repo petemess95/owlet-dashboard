@@ -100,6 +100,38 @@ async def test_store_inserts_and_queries_recent_readings(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_prepared_history_anchors_and_limits_within_scope(tmp_path):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    account = (await store.create_account(email="owner@example.test"))["id"]
+    other = (await store.create_account(email="other@example.test"))["id"]
+    for account_id, serial, timestamp, spo2 in [
+        (account, "AC123", "2025-01-01T00:15:00Z", 91),
+        (account, "AC123", "2025-01-01T00:30:00Z", 92),
+        (account, "AC123", "2025-01-01T01:00:00Z", 93),
+        (account, "AC123", "2025-01-01T01:30:00Z", 94),
+        (account, "B200", "2025-01-01T12:00:00Z", 95),
+        (other, "AC123", "2025-01-01T13:00:00Z", 96),
+    ]:
+        await store.insert_reading(
+            OwletReading(device_serial=serial, recorded_at=timestamp, heart_rate=120, oxygen_saturation=spo2),
+            account_id=account_id,
+        )
+
+    scoped = await store.prepare_history(hours=1, device_serial="AC123", account_ids=[account])
+    assert [row.oxygen_saturation for row in scoped.readings] == [92, 93, 94]
+
+    limited = await store.prepare_history(hours=1, device_serial="AC123", account_ids=[account], limit=2)
+    assert [row.oxygen_saturation for row in limited.readings] == [93, 94]
+    assert [row.oxygen_saturation for row in limited.statistics_readings] == [93, 94]
+
+    unrestricted = await store.prepare_history(hours=1, device_serial="AC123", account_ids=None)
+    assert [row.oxygen_saturation for row in unrestricted.readings] == [96]
+
+    empty = await store.prepare_history(hours=1, device_serial="AC123", account_ids=[])
+    assert empty.readings == empty.statistics_readings == []
+
+
+@pytest.mark.asyncio
 async def test_store_can_return_all_readings_or_recent_window(tmp_path):
     db_path = tmp_path / "owlet.sqlite3"
     store = ReadingStore(db_path)

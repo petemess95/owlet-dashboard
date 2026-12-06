@@ -747,10 +747,13 @@ def create_app(
         user: dict = Depends(require_user),
     ):
         ids = await _scope(user, account)
-        rows = await store.get_analysis_readings(hours=hours, limit=100_000, device_serial=device, account_ids=ids)
-        rows = await store.exclude_challenge_readings(rows, account_ids=ids)
-        cap = await _duration_cap_for(ids)
-        return await asyncio.to_thread(build_insights, rows, max_gap_seconds=cap)
+        history = await store.prepare_history(
+            hours=hours, device_serial=device, account_ids=ids,
+            max_gap_seconds=await _duration_cap_for(ids),
+        )
+        return await asyncio.to_thread(
+            build_insights, history.statistics_readings, max_gap_seconds=history.max_gap_seconds
+        )
 
     async def _duration_cap_for(ids: list[int] | None) -> int:
         """Longest interval one reading may be credited for in this scope.
@@ -810,19 +813,18 @@ def create_app(
         else:
             # 300k covers a gapless 14-day window at the 5s poll cadence — the
             # Rhythms pages ask for 336h and must not lose their oldest days.
-            rows = await store.get_analysis_readings(
-                hours=hours, limit=300_000, device_serial=device, account_ids=ids
+            history = await store.prepare_history(
+                hours=hours, limit=300_000, device_serial=device, account_ids=ids, max_gap_seconds=cap
             )
-            rows = await store.exclude_challenge_readings(rows, account_ids=ids)
             payload = {
                 "bucket": bucket,
                 "rollups": await asyncio.to_thread(
                     build_rollups,
-                    rows,
+                    history.statistics_readings,
                     bucket=bucket,
                     o2_warn=o2_warn,
                     o2_critical=o2_critical,
-                    max_gap_seconds=cap,
+                    max_gap_seconds=history.max_gap_seconds,
                 ),
             }
             rollup_cache[key] = (now_monotonic, payload)
@@ -1216,14 +1218,14 @@ async def _widget_payload(
     account_ids: list[int] | None = None,
     max_gap_seconds: int | None = None,
 ) -> dict[str, object]:
-    readings = await store.get_analysis_readings(hours=hours, limit=100_000, device_serial=device, account_ids=account_ids)
-    analysis_readings = await store.exclude_challenge_readings(readings, account_ids=account_ids)
-    summary = store.summary_from_readings(
-        readings, analysis_readings=analysis_readings, hours=hours, device_serial=device,
-    )
-    insights = build_insights(
-        analysis_readings,
+    history = await store.prepare_history(
+        hours=hours, device_serial=device, account_ids=account_ids,
         max_gap_seconds=max_gap_seconds or duration_cap(None),
+    )
+    readings = history.readings
+    summary = store.summary_from_history(history)
+    insights = build_insights(
+        history.statistics_readings, max_gap_seconds=history.max_gap_seconds
     )
     # Fixed week-wide window: the unread badge and toast source must not
     # shrink with the caller's vitals window (the shell polls with hours=1).
