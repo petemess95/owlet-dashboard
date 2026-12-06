@@ -1306,6 +1306,24 @@ class ReadingStore:
         analysis_readings = await self.exclude_challenge_readings(
             readings, account_id=account_id, account_ids=account_ids
         )
+        return self.summary_from_readings(
+            readings,
+            analysis_readings=analysis_readings,
+            hours=hours,
+            device_serial=device_serial,
+            account_id=account_id,
+        )
+
+    @staticmethod
+    def summary_from_readings(
+        readings: list[OwletReading],
+        *,
+        analysis_readings: list[OwletReading],
+        hours: int | None,
+        device_serial: str | None,
+        account_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Summarize the loaded window and its challenge-filtered subset."""
         valid_readings = [reading for reading in analysis_readings if not is_offline_reading(reading)]
         first_recorded_at = readings[0].recorded_at.isoformat() if readings else None
         last_recorded_at = readings[-1].recorded_at.isoformat() if readings else None

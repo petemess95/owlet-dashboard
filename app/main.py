@@ -1294,9 +1294,12 @@ async def _widget_payload(
     max_gap_seconds: int | None = None,
 ) -> dict[str, object]:
     readings = await store.get_analysis_readings(hours=hours, limit=100_000, device_serial=device, account_ids=account_ids)
-    summary = await store.get_summary(hours=hours, device_serial=device, account_ids=account_ids)
+    analysis_readings = await store.exclude_challenge_readings(readings, account_ids=account_ids)
+    summary = store.summary_from_readings(
+        readings, analysis_readings=analysis_readings, hours=hours, device_serial=device,
+    )
     insights = build_insights(
-        await store.exclude_challenge_readings(readings, account_ids=account_ids),
+        analysis_readings,
         max_gap_seconds=max_gap_seconds or duration_cap(None),
     )
     # Fixed week-wide window: the unread badge and toast source must not
