@@ -17,9 +17,7 @@
     let deviceName = 'your little one';
     let activeAccountId = null;
     let activeDeviceSerial = null;
-    const scopeQuery = (withDevice = true) => window.owletScopeParams
-      ? window.owletScopeParams(activeAccountId, withDevice ? activeDeviceSerial : null)
-      : '';
+    const scopeQuery = (withDevice = true) => window.owletScopeParams(activeAccountId, withDevice ? activeDeviceSerial : null);
     const capitalized = s => s.charAt(0).toUpperCase() + s.slice(1);
     let rollups = [];
 
@@ -1984,7 +1982,7 @@
       try {
         const accounts = await fetchJson('/api/accounts');
         const list = accounts.accounts || [];
-        const account = window.owletActiveAccount ? window.owletActiveAccount(list) : list[0];
+        const account = window.owletActiveAccount(list);
         activeAccountId = account ? account.id : null;
         const devUrl = activeAccountId != null
           ? `/api/devices?account=${encodeURIComponent(String(activeAccountId))}`

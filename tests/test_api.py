@@ -1379,6 +1379,7 @@ def fake_owlet_clients(monkeypatch):
         def __init__(self, email=None, password=None, region="world", **kwargs):
             self.closed = False
             self.close_calls = 0
+            self.serials = ["SOCK-A"]
             instances.append(self)
 
         async def connect(self):
@@ -2884,6 +2885,10 @@ def env_pollers(monkeypatch):
         def __init__(self, account_id):
             self.account_id = account_id
             self.status = "ok"
+            self._task = None
+            self.client = None
+            self.interval_seconds = 30
+            self.recording_fault = False
 
         def start(self):
             started.append(self.account_id)

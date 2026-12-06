@@ -210,7 +210,7 @@ def create_app(
             return
         pollers: list[Poller] = state.setdefault("pollers", [])  # type: ignore[assignment]
         clients: list[OwletClient] = state.setdefault("clients", [])  # type: ignore[assignment]
-        running_ids = {getattr(p, "account_id", None) for p in pollers}
+        running_ids = {p.account_id for p in pollers}
         accounts = await store.list_accounts()
         token_accounts = [
             account
@@ -605,7 +605,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="Account not found") from exc
         if poll_interval is not None:
             for poller in state.get("pollers", []):  # type: ignore[union-attr]
-                if getattr(poller, "account_id", None) == account_id:
+                if poller.account_id == account_id:
                     poller.interval_seconds = poll_interval
         return {"account": _public_account(account)}
 
@@ -648,10 +648,10 @@ def create_app(
     async def _stop_account_pollers(account_id: int) -> None:
         live = state.setdefault("pollers", [])  # type: ignore[union-attr]
         clients = state.setdefault("clients", [])  # type: ignore[union-attr]
-        for poller in [p for p in live if getattr(p, "account_id", None) == account_id]:
+        for poller in [p for p in live if p.account_id == account_id]:
             await poller.stop()
             live.remove(poller)
-            client = getattr(poller, "client", None)
+            client = poller.client
             if client is not None:
                 if client in clients:
                     clients.remove(client)
@@ -956,8 +956,8 @@ def create_app(
         intervals = [
             int(interval)
             for p in state.get("pollers", [])  # type: ignore[union-attr]
-            if (wanted is None or getattr(p, "account_id", None) in wanted)
-            and isinstance((interval := getattr(p, "interval_seconds", None)), int)
+            if (wanted is None or p.account_id in wanted)
+            and isinstance((interval := p.interval_seconds), int)
             and interval > 0
         ]
         if not intervals:
@@ -1347,16 +1347,16 @@ def create_app(
         mine = [
             p
             for p in state.get("pollers", [])  # type: ignore[union-attr]
-            if getattr(p, "account_id", None) in wanted
+            if p.account_id in wanted
         ]
         if not mine:
             return False, "none"
         statuses = {
             "retrying"
-            if (getattr(p, "_task", None) is not None and p._task.done())
-            else getattr(p, "status", "ok")
+            if (p._task is not None and p._task.done())
+            else p.status
             for p in mine
-        }  # test fakes have no status
+        }
         for worst in ("needs_signin", "retrying", "starting"):
             if worst in statuses:
                 return True, worst
@@ -1365,9 +1365,9 @@ def create_app(
     def _recording_fault(ids: list[int]) -> bool:
         wanted = set(ids)
         return any(
-            bool(getattr(p, "recording_fault", False))
+            bool(p.recording_fault)
             for p in state.get("pollers", [])  # type: ignore[union-attr]
-            if getattr(p, "account_id", None) in wanted
+            if p.account_id in wanted
         )
 
     async def _poll_interval_seconds(user: dict, ids: list[int]) -> int | None:
@@ -1375,8 +1375,8 @@ def create_app(
         poller_intervals = [
             int(interval)
             for p in state.get("pollers", [])  # type: ignore[union-attr]
-            if getattr(p, "account_id", None) in wanted
-            and isinstance((interval := getattr(p, "interval_seconds", None)), int)
+            if p.account_id in wanted
+            and isinstance((interval := p.interval_seconds), int)
             and interval > 0
         ]
         if poller_intervals:
@@ -1437,8 +1437,8 @@ def create_app(
         """One account's poll interval: its live poller, else the stored
         setting, else the configured default."""
         for p in state.get("pollers", []):  # type: ignore[union-attr]
-            interval = getattr(p, "interval_seconds", None)
-            if getattr(p, "account_id", None) == account_id and isinstance(interval, int) and interval > 0:
+            interval = p.interval_seconds
+            if p.account_id == account_id and isinstance(interval, int) and interval > 0:
                 return interval
         stored = (account or {}).get("poll_interval_seconds")
         if isinstance(stored, int) and stored > 0:

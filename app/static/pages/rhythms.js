@@ -714,7 +714,7 @@
       try {
         const accounts = await fetchJson('/api/accounts');
         const list = accounts.accounts || [];
-        const account = window.owletActiveAccount ? window.owletActiveAccount(list) : list[0];
+        const account = window.owletActiveAccount(list);
         const accountId = account ? account.id : null;
         const devUrl = accountId != null
           ? `/api/devices?account=${encodeURIComponent(String(accountId))}`
@@ -724,8 +724,8 @@
         const storedSerial = localStorage.getItem('owletSelectedDeviceSerial');
         const chosenDev = (storedSerial && devList.find(d => d.serial === storedSerial)) || devList[0];
         const deviceSerial = chosenDev ? chosenDev.serial : null;
-        const scopeQ = window.owletScopeParams ? window.owletScopeParams(accountId, deviceSerial) : '';
-        const accQ = window.owletScopeParams ? window.owletScopeParams(accountId, null) : '';
+        const scopeQ = window.owletScopeParams(accountId, deviceSerial);
+        const accQ = window.owletScopeParams(accountId, null);
         const [r30, r5, ev, ch] = await Promise.all([
           fetchJson(`/api/rollups?bucket=30m&hours=336&limit=100000${scopeQ}`),
           fetch(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQ}`).then(r => r.json()).catch(() => ({})),

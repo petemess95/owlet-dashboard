@@ -580,7 +580,7 @@
       try {
         const accounts = await fetchJson('/api/accounts');
         const list = accounts.accounts || [];
-        const account = window.owletActiveAccount ? window.owletActiveAccount(list) : list[0];
+        const account = window.owletActiveAccount(list);
         const accountId = account ? account.id : null;
         const devUrl = accountId != null
           ? `/api/devices?account=${encodeURIComponent(String(accountId))}`
@@ -590,7 +590,7 @@
         const storedSerial = localStorage.getItem('owletSelectedDeviceSerial');
         const chosenDev = (storedSerial && devList.find(d => d.serial === storedSerial)) || devList[0];
         const deviceSerial = chosenDev ? chosenDev.serial : null;
-        scopeQ = window.owletScopeParams ? window.owletScopeParams(accountId, deviceSerial) : '';
+        scopeQ = window.owletScopeParams(accountId, deviceSerial);
         const rollupData = await fetchJson(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQ}`);
         rollups = rollupData.rollups || [];
         const prefs = (account && account.dashboard_preferences) || {};

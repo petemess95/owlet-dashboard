@@ -16,6 +16,7 @@ from app.alerts import (
     DeviceAlertTracker,
 )
 from app.models import OwletReading, normalize_reading
+from app.owlet_client import PollResult
 from app.poller import Poller
 from tests.conftest import client_for, make_user
 
@@ -644,7 +645,7 @@ def test_collection_survives_alert_engine_failure(monkeypatch):
 
         async def read_once():
             poller._stop.set()
-            return now_reading(0, 80)
+            return PollResult([now_reading(0, 80)])
 
         poller = Poller(Store({}), read_once=read_once, interval_seconds=0, account_id=1)
         poller._maybe_send_readiness = lambda: asyncio.sleep(0)  # type: ignore[method-assign]
@@ -673,7 +674,7 @@ def test_alerts_survive_a_failing_database_write():
     async def read_once():
         nonlocal count
         count += 1
-        return now_reading(count, 80)
+        return PollResult([now_reading(count, 80)])
 
     poller = Poller(Store({}), read_once=read_once, interval_seconds=0, account_id=1)
     poller._maybe_send_readiness = lambda: asyncio.sleep(0)  # type: ignore[method-assign]

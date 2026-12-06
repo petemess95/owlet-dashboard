@@ -311,7 +311,7 @@ fn build_main_window(app: &tauri::App, url: &str, visible: bool) -> tauri::Resul
     let version = app.package_info().version.to_string();
     let inject = format!(
         "window.__OWLET_APP_VERSION__ = {};",
-        serde_json::to_string(&version).unwrap_or_else(|_| "\"\"".into())
+        serde_json::Value::String(version)
     );
     WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.parse().unwrap()))
         .title("Owlet Dashboard")

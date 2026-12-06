@@ -677,3 +677,52 @@ async def test_get_spo2_series_excludes_charging_offline_and_frozen_rows(tmp_pat
         since=now - timedelta(minutes=10),
     )
     assert [spo2 for _, spo2 in series] == [98.0, 97.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_delete", [False, True], ids=["complete", "rollback"])
+async def test_delete_account_removes_all_children_atomically(tmp_path, fail_delete):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    account = await store.create_account(email="delete@example.test", user_id=1)
+    other = await store.create_account(email="keep@example.test", user_id=2)
+    child_values = {
+        "readings": {"device_serial": "S1", "recorded_at": "2026-12-01T00:00:00Z", "raw_json": "{}"},
+        "notifications": {
+            "device_serial": "S1", "recorded_at": "2026-12-01T00:00:00Z",
+            "event_type": "test", "severity": "info", "title": "Test", "message": "Test",
+            "details_json": "{}",
+        },
+        "oxygen_challenges": {"start_time": "2026-12-01T00:00:00Z"},
+        "care_events": {"at": "2026-12-01T00:00:00Z", "kind": "note"},
+        "device_snapshots": {"device_serial": "S1", "signature": "test", "payload_json": "{}"},
+    }
+    with sqlite3.connect(store.db_path) as db:
+        for owner in (account, other):
+            for table, values in child_values.items():
+                row = {"account_id": owner["id"], **values}
+                db.execute(
+                    f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
+                    tuple(row.values()),
+                )
+        if fail_delete:
+            # Fail after readings and notifications were deleted in the transaction.
+            db.execute("""
+                CREATE TRIGGER reject_challenge_delete BEFORE DELETE ON oxygen_challenges
+                BEGIN SELECT RAISE(ABORT, 'simulated deletion failure'); END
+            """)
+
+    assert await store.delete_account(account["id"], user_id=other["user_id"]) == 0
+    if fail_delete:
+        with pytest.raises(sqlite3.IntegrityError, match="simulated deletion failure"):
+            await store.delete_account(account["id"], user_id=account["user_id"])
+    else:
+        assert await store.delete_account(account["id"], user_id=account["user_id"]) == 1
+
+    with sqlite3.connect(store.db_path) as db:
+        for table in ("accounts", *child_values):
+            column = "id" if table == "accounts" else "account_id"
+            for owner, expected in ((account, int(fail_delete)), (other, 1)):
+                count = db.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE {column} = ?", (owner["id"],)
+                ).fetchone()[0]
+                assert count == expected, (table, owner["id"])

@@ -278,11 +278,8 @@ pub(crate) fn parse_lenient(text: &str) -> (Settings, Vec<String>) {
     };
     for key in KEYS {
         if let Some(v) = obj.get(key) {
-            // Set on a copy so a bad value cannot half-apply.
-            let mut trial = s.clone();
-            match trial.set_field(key, v) {
-                Ok(()) => s = trial,
-                Err(err) => notes.push(format!("{key}: {}; using default", err.message)),
+            if let Err(err) = s.set_field(key, v) {
+                notes.push(format!("{key}: {}; using default", err.message));
             }
         }
     }

@@ -277,8 +277,6 @@ class ReadingStore:
                 await self._ensure_notification_backfill(db)
                 await self._ensure_frozen_vitals_backfill(db)
                 await db.commit()
-        except asyncio.CancelledError:
-            raise
         except Exception:
             logger.exception("Deferred database backfill failed")
 
@@ -570,10 +568,7 @@ class ReadingStore:
                     return 0
             for table in ("readings", "notifications", "oxygen_challenges",
                           "care_events", "device_snapshots"):
-                try:
-                    await db.execute(f"DELETE FROM {table} WHERE account_id = ?", (account_id,))
-                except Exception:  # a table may not exist on very old DBs
-                    pass
+                await db.execute(f"DELETE FROM {table} WHERE account_id = ?", (account_id,))
             cursor = await db.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
             await db.commit()
             return cursor.rowcount or 0

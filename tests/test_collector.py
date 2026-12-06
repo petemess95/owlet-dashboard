@@ -11,7 +11,7 @@ from app.alerts import ALERTS, monotonic_now
 from app.auth_store import AuthStore
 from app.main import create_app
 from app.models import OwletReading, normalize_reading
-from app.owlet_client import OwletClient, is_auth_error
+from app.owlet_client import OwletClient, PollResult, is_auth_error
 from app.poller import Poller
 from app.quality import FrozenVitalsDetector
 from app.store import ReadingStore
@@ -86,7 +86,7 @@ def _run_poller(store, connect_errors, *, stop_after_connects=None, token_snapsh
 
     async def read_once():
         poller._stop.set()
-        return _reading()
+        return PollResult([_reading()])
 
     poller = Poller(
         store, read_once=read_once, interval_seconds=0, account_id=1,
@@ -153,7 +153,7 @@ def test_failed_read_while_connected_keeps_the_normal_interval():
         reads += 1
         if reads >= 4:
             poller._stop.set()
-            return _reading()
+            return PollResult([_reading()])
         raise OSError("blip")
 
     poller = Poller(store, read_once=read_once, interval_seconds=0, account_id=1)
@@ -236,7 +236,7 @@ async def test_alert_state_collecting_is_per_user(tmp_path):
 
     app.state.owlet_state.setdefault("pollers", []).append(
         SimpleNamespace(
-            account_id=alice_acc["id"], interval_seconds=5, status="ok", client=None, stop=stop
+            account_id=alice_acc["id"], interval_seconds=5, status="ok", client=None, stop=stop, _task=None, recording_fault=False
         )
     )
     with client_for(app, alice_session) as client:
@@ -260,7 +260,7 @@ def test_poller_mid_run_reauth_recovers_without_needs_signin():
         if calls["read"] == 1:
             raise OwletAuthenticationError("token expired")
         poller._stop.set()
-        return _reading()
+        return PollResult([_reading()])
 
     async def reauth():
         calls["reauth"] += 1
@@ -308,7 +308,7 @@ async def test_owlet_client_times_out_hung_calls(monkeypatch):
     with pytest.raises(asyncio.TimeoutError):
         await client.connect()
 
-    client.sock = SimpleNamespace(serial="S1", update_properties=hang)  # type: ignore[assignment]
+    client.socks = [SimpleNamespace(serial="S1", update_properties=hang)]  # type: ignore[assignment]
     with pytest.raises(asyncio.TimeoutError):
         await client.read_once()
     await client.close()
@@ -348,12 +348,12 @@ async def test_reauth_transient_network_error_does_not_wedge_needs_signin():
         if reauth_calls < 5:
             raise OwletAuthenticationError("token expired")
         poller._stop.set()
-        return OwletReading(
+        return PollResult([OwletReading(
             device_serial="S1",
             recorded_at=datetime(2026, 11, 14, 1, 0, 0, tzinfo=UTC),
             oxygen_saturation=98,
             heart_rate=125,
-        )
+        )])
 
     async def reauth():
         nonlocal reauth_calls
@@ -514,7 +514,7 @@ def test_poller_rediscovers_devices_after_persistent_non_auth_failures():
         if calls["read"] <= 5:
             raise OSError("stale sock endpoint")
         poller._stop.set()
-        return _reading()
+        return PollResult([_reading()])
 
     poller = Poller(store, read_once=read_once, interval_seconds=0, account_id=1, connect=connect)
     poller._retry_delay = lambda: 0  # type: ignore[method-assign]
@@ -542,19 +542,19 @@ def test_poller_sets_recording_fault_on_db_write_failure_and_clears_on_recovery(
     async def run_cycle():
         r1 = OwletReading(device_serial="SOCK1", recorded_at=now - timedelta(seconds=10), oxygen_saturation=80, heart_rate=130)
         r2 = OwletReading(device_serial="SOCK1", recorded_at=now - timedelta(seconds=5), oxygen_saturation=80, heart_rate=130)
-        poller.read_once = lambda: asyncio.sleep(0, result=r1)
+        poller.read_once = lambda: asyncio.sleep(0, result=PollResult([r1]))
         await poller._poll_once()
         assert poller.recording_fault is True
         assert poller.status == "ok"
 
         store.fail = False
-        poller.read_once = lambda: asyncio.sleep(0, result=r2)
+        poller.read_once = lambda: asyncio.sleep(0, result=PollResult([r2]))
         await poller._poll_once()
         assert poller.recording_fault is False
         assert len(store.readings) == 1
         assert ALERTS.state(1, [1], True, monotonic_now())["level"] == "red"
 
-    poller = Poller(store, read_once=lambda: asyncio.sleep(0, result=_reading()), interval_seconds=5, account_id=1)
+    poller = Poller(store, read_once=lambda: asyncio.sleep(0, result=PollResult([_reading()])), interval_seconds=5, account_id=1)
     asyncio.run(run_cycle())
 
 
@@ -579,6 +579,7 @@ async def test_alert_state_exposes_recording_fault_per_user(tmp_path):
             interval_seconds=5,
             status="ok",
             recording_fault=True,
+            _task=None,
             client=None,
             stop=stop,
         )
