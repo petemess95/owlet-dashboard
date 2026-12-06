@@ -32,6 +32,7 @@ async def _seed_reading(
     *,
     hr=120,
     spo2=96,
+    battery=100,
     sleep_state=1,
     skin_temp=32,
     device_serial="AC123",
@@ -44,7 +45,7 @@ async def _seed_reading(
                 "oxygen_saturation": spo2,
                 "sleep_state": sleep_state,
                 "last_updated": timestamp,
-                "battery": 100,
+                "battery": battery,
                 "skin_temperature": skin_temp,
             },
             device_serial,
@@ -224,7 +225,9 @@ async def test_sock_disconnected_nonzero_vitals_are_treated_as_offline(tmp_path)
     assert summary["offline_count"] == 1
     assert summary["heart_rate"]["avg"] == 125
     assert summary["oxygen_saturation"]["avg"] == 97.5
+    assert summary["battery"]["avg"] == pytest.approx((100 + 95 + 100) / 3, abs=0.01)
     assert rollups["rollups"][0]["offline_samples"] == 1
+    assert rollups["rollups"][0]["avg_battery"] == pytest.approx((100 + 95 + 100) / 3, abs=0.01)
 
 
 @pytest.mark.asyncio
@@ -256,7 +259,7 @@ async def test_historical_challenge_statistics(app_bundle, has_challenge):
     user, session = await make_user(auth, "owner@example.test")
     account_id = (await store.create_account(email="sock@example.test", user_id=user["id"]))["id"]
     await _seed_reading(store, "2026-07-02T00:00:00Z", spo2=97, account_id=account_id)
-    await _seed_reading(store, "2026-07-02T01:00:00Z", spo2=89, account_id=account_id)
+    await _seed_reading(store, "2026-07-02T01:00:00Z", spo2=89, battery=70, account_id=account_id)
     await _seed_reading(store, "2026-07-02T02:00:00Z", spo2=99, account_id=account_id)
     if has_challenge:
         async with aiosqlite.connect(store.db_path) as db:
@@ -267,14 +270,20 @@ async def test_historical_challenge_statistics(app_bundle, has_challenge):
             await db.commit()
 
     with client_for(app, session) as client:
+        raw = client.get("/api/readings?hours=24&include_raw=true").json()
+        projected = client.get("/api/readings?hours=24").json()
         summary = client.get("/api/summary?hours=24").json()
         insights = client.get("/api/insights?hours=24").json()
         rollups = client.get("/api/rollups?hours=24&bucket=hour").json()["rollups"]
 
+    assert [r["oxygen_saturation"] for r in raw] == [97, 89, 99]
+    assert [r["oxygen_saturation"] for r in projected] == [97, 89, 99]
     assert summary["challenge_count"] == int(has_challenge)
     assert summary["oxygen_saturation"]["avg"] == (98 if has_challenge else 95)
+    assert summary["battery"]["avg"] == 90
     assert insights["breathing"]["low_oxygen_samples"] == int(not has_challenge)
     assert min(bucket["min_oxygen_saturation"] for bucket in rollups) == (97 if has_challenge else 89)
+    assert min(bucket["avg_battery"] for bucket in rollups) == (100 if has_challenge else 70)
 
 
 @pytest.mark.asyncio
@@ -433,7 +442,9 @@ async def test_widget_payload_matches_seeded_response_with_one_analysis_load(app
             "read_at": None,
         },
     }
-    load_readings.assert_awaited_once_with(hours=1, limit=100_000, device_serial="AC123", account_ids=[account_id])
+    load_readings.assert_awaited_once_with(
+        hours=1, limit=100_000, device_serial="AC123", account_id=None, account_ids=[account_id]
+    )
 
 
 @pytest.mark.asyncio
