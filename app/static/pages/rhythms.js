@@ -560,33 +560,6 @@
         <p>${note}</p></div>`);
     }
 
-    // ----- #4: O₂ challenge ledger ------------------------------------------------
-    function renderChallengeLedger(items) {
-      if (!items.length) return '';
-      const list = [...items].sort((a, b) => Date.parse(a.start_time) - Date.parse(b.start_time)).slice(-8);
-      const maxDur = Math.max(...list.map(c => (c.summary && c.summary.duration_seconds) || 0), 1);
-      const rows = list.map(c => {
-        const s = c.summary || {}, cmp = c.comparison || {};
-        const dur = s.duration_seconds || 0;
-        const date = new Date(c.start_time).toLocaleDateString([], { month: 'short', day: 'numeric' });
-        const delta = cmp.avg_oxygen_delta;
-        const badge = delta == null || Math.abs(delta) < 0.05 ? ''
-          : ` <em class="${delta >= 0 ? 'up' : 'down'}">${delta > 0 ? '↑' : '↓'}${Math.abs(delta).toFixed(1)}</em>`;
-        const meta = [fmtDur(dur)];
-        if (s.avg_oxygen_saturation != null) meta.push(`avg ${s.avg_oxygen_saturation.toFixed(1)}%`);
-        if (s.min_oxygen_saturation != null) meta.push(`low ${Math.round(s.min_oxygen_saturation)}%`);
-        return `<div class="ledger-row">
-          <span class="ledger-date">${date}${c.active ? ' · live' : ''}</span>
-          <span class="ledger-track"><i style="width:${Math.max(4, (dur / maxDur) * 100).toFixed(1)}%"></i></span>
-          <span class="ledger-meta">${meta.join(' · ')}${badge}</span>
-        </div>`;
-      }).join('');
-      return section('O₂ challenge ledger',
-        `<div class="tile card"><h3>Each trial, oldest to newest</h3>
-        <div class="ledger">${rows}</div>
-        <p>Bar length is how long the trial ran. The arrow compares its average SpO₂ against the equivalent stretch just before it — trials getting longer and holding higher is the weaning story.</p></div>`);
-    }
-
     // ----- pattern analysis (tiles) ---------------------------------------------
     function nightlyAnalysis(days) {
       // For each configured night (start on day N -> end on day N+1):
@@ -702,7 +675,7 @@
     }
 
     async function boot() {
-      let rollups = [], rollups5 = [], careEvents = [], challenges = [], deviceName = null;
+      let rollups = [], rollups5 = [], careEvents = [], deviceName = null;
       try {
         const accounts = await fetchJson('/api/accounts');
         const list = accounts.accounts || [];
@@ -718,16 +691,14 @@
         const deviceSerial = chosenDev ? chosenDev.serial : null;
         const scopeQ = window.owletScopeParams(accountId, deviceSerial);
         const accQ = window.owletScopeParams(accountId, null);
-        const [r30, r5, ev, ch] = await Promise.all([
+        const [r30, r5, ev] = await Promise.all([
           fetchJson(`/api/rollups?bucket=30m&hours=336&limit=100000${scopeQ}`),
           fetch(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQ}`).then(r => r.json()).catch(() => ({})),
-          fetch(`/api/events?hours=336&limit=2000${accQ}`).then(r => r.json()).catch(() => ({})),
-          fetch(`/api/oxygen-challenges?hours=336&limit=100${scopeQ}`).then(r => r.json()).catch(() => ({}))
+          fetch(`/api/events?hours=336&limit=2000${accQ}`).then(r => r.json()).catch(() => ({}))
         ]);
         rollups = r30.rollups || [];
         rollups5 = r5.rollups || [];
         careEvents = (ev.events || []).map(e => ({ ...e, t: Date.parse(e.at) }));
-        challenges = ch.items || [];
         const prefs = (account && account.dashboard_preferences) || {};
         O2 = window.owletO2(prefs);
         deviceName = prefs.baby_name || null;
@@ -768,7 +739,6 @@
         renderO2Report(rollups5, o2iv),
         renderFeedRhythm(careEvents),
         renderFeedResponse(rollups5, careEvents),
-        renderChallengeLedger(challenges),
       ].join('');
     }
     boot();

@@ -7,7 +7,6 @@ const bootData = {
   '/api/devices': { devices: [] },
   '/api/events': { events: [] },
   '/api/health': { version: '1.2.3' },
-  '/api/oxygen-challenges': { items: [] },
   '/api/readings': [],
   '/api/rollups': { rollups: [] },
   '/api/widget': {},
@@ -192,4 +191,5 @@ test('Rhythms boots with an empty rollup response', async t => {
   const { document, requests } = await loadPage(t, 'rhythms', { api: bootApi });
   assert.ok(requests.some(({ url }) => url.pathname === '/api/rollups' && url.searchParams.get('bucket') === '30m'));
   assert.match(document.getElementById('content').textContent, /Nothing to chart yet/);
+  assert.equal(requests.some(({ url }) => url.pathname === '/api/oxygen-challenges'), false);
 });

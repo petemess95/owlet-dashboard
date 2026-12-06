@@ -27,7 +27,7 @@ Python strings of HTML; each page's CSS/JS lives in `app/static/pages/`. Branch 
 | Users, sessions, login and local desktop onboarding | `app/auth_store.py`, `auth_routes.py`, `auth_pages.py`, `security.py`, `ratelimit.py` |
 | Data models | `app/models.py`, `notifications.py`, `quality.py` (offline filter) |
 | UTC timestamp parsing | `app/timeutil.py` (`parse_time`) |
-| Stats / trends / insights | `app/analytics.py`, `oxygen_challenges.py`; client side `app/static/insights.js` |
+| Stats / trends / insights | `app/analytics.py`; client side `app/static/insights.js` |
 | Nav bar, tabs, theme, **Settings UI** (incl. "This PC" settings) | js `app/static/pages/shell.js`, "This PC" js `shell-desktop-settings.js`, css `shell-settings.css`; html in `app/shell.py` (`TABS`, `THEME_RESOLVER`, `DESKTOP_SETTINGS_TEMPLATE`, `render_shell`) |
 | Today page (`/`) | css `app/static/pages/now.css`, js `app/static/pages/now.js`; html in `app/now_page.py` (`NOW_BODY`) |
 | Tonight page (`/night`) | css `app/static/pages/night.css`, js `app/static/pages/night.js`; html in `app/night_page.py` (`NIGHT_BODY`) |

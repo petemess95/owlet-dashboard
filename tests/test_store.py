@@ -309,7 +309,6 @@ async def test_account_ids_scope_readings_and_devices(tmp_path):
     assert [d["account_id"] for d in await store.list_devices(account_ids=[b["id"]])] == [b["id"]]
     assert (await store.get_summary(hours=None, account_ids=[a["id"]]))["count"] == 1
     assert (await store.get_notifications(account_ids=[]))["items"] == []
-    assert (await store.get_oxygen_challenges(account_ids=[]))["items"] == []
 
 
 @pytest.mark.asyncio
@@ -331,17 +330,83 @@ async def test_fresh_db_creates_no_default_account(tmp_path):
     assert await store.list_accounts() == []
 
 
-@pytest.mark.asyncio
-async def test_challenge_ownership_scoping(tmp_path):
+@pytest.fixture
+async def legacy_open_challenge(tmp_path):
     store = ReadingStore(tmp_path / "owlet.sqlite3")
-    await store.init()
-    acc = await store.create_account(email="a@x.y", user_id=1)
-    challenge = await store.create_oxygen_challenge("2026-07-02T00:00:00Z", account_id=acc["id"])
-    assert (await store.get_oxygen_challenge(challenge["id"], account_ids=[acc["id"]]))["id"] == challenge["id"]
-    with pytest.raises(KeyError):
-        await store.get_oxygen_challenge(challenge["id"], account_ids=[999])
-    assert await store.delete_oxygen_challenge(challenge["id"], account_ids=[999]) == 0
-    assert await store.delete_oxygen_challenge(challenge["id"], account_ids=[acc["id"]]) == 1
+    account = await store.create_account(email="a@example.test", user_id=1)
+    other = await store.create_account(email="b@example.test", user_id=2)
+    start = datetime(2026, 7, 2, tzinfo=UTC)
+    for owner, reading_time in ((account, start), (other, start + timedelta(hours=1))):
+        await store.insert_reading(
+            OwletReading(device_serial="AC1", recorded_at=reading_time, oxygen_saturation=89),
+            account_id=owner["id"],
+        )
+    with sqlite3.connect(store.db_path) as db:
+        db.execute(
+            "INSERT INTO oxygen_challenges (account_id, start_time, label, notes) VALUES (?, ?, ?, ?)",
+            (account["id"], (start - timedelta(hours=1)).isoformat(), "Legacy", "Keep these notes"),
+        )
+    return store.db_path, account["id"], start
+
+
+@pytest.mark.asyncio
+async def test_open_challenge_closes_at_its_accounts_latest_reading(legacy_open_challenge, caplog):
+    db_path, account_id, latest = legacy_open_challenge
+    upgraded = ReadingStore(db_path)
+    with caplog.at_level("INFO", logger="app.store"):
+        await upgraded.init()
+
+    with sqlite3.connect(db_path) as db:
+        row = db.execute("SELECT account_id, end_time, label, notes FROM oxygen_challenges").fetchone()
+    assert row == (account_id, latest.isoformat(), "Legacy", "Keep these notes")
+    assert "Closed 1 open oxygen challenges" in caplog.messages
+    assert (await upgraded.get_summary(hours=None, account_id=account_id))["challenge_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_reading_after_upgrade_is_included_after_restart(legacy_open_challenge):
+    db_path, account_id, latest = legacy_open_challenge
+    upgraded = ReadingStore(db_path)
+    await upgraded.init()
+    await upgraded.insert_reading(
+        OwletReading(device_serial="AC1", recorded_at=latest + timedelta(minutes=1), oxygen_saturation=98),
+        account_id=account_id,
+    )
+
+    restarted = ReadingStore(db_path)
+    summary = await restarted.get_summary(hours=None, account_id=account_id)
+    assert summary["challenge_count"] == 1
+    assert summary["oxygen_saturation"]["avg"] == 98
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT end_time FROM oxygen_challenges").fetchone() == (latest.isoformat(),)
+
+
+@pytest.mark.asyncio
+async def test_restored_open_challenge_with_no_readings_closes_at_upgrade(tmp_path):
+    db_path = tmp_path / "owlet.sqlite3"
+    store = ReadingStore(db_path)
+    account_id = (await store.create_account(email="a@example.test", user_id=1))["id"]
+    start = datetime.now(UTC) - timedelta(hours=1)
+    # A restored open row is migrated on the next startup, even on an already initialized database.
+    with sqlite3.connect(db_path) as db:
+        db.execute(
+            "INSERT INTO oxygen_challenges (account_id, start_time) VALUES (?, ?)",
+            (account_id, start.isoformat()),
+        )
+
+    before = datetime.now(UTC)
+    restarted = ReadingStore(db_path)
+    await restarted.init()
+    [(saved_start, saved_end)] = await restarted.get_oxygen_challenge_intervals(account_id=account_id)
+    assert saved_start == start
+    assert before <= saved_end <= datetime.now(UTC)
+    await restarted.insert_reading(
+        OwletReading(device_serial="AC1", recorded_at=saved_end + timedelta(minutes=1), oxygen_saturation=97),
+        account_id=account_id,
+    )
+    summary = await ReadingStore(db_path).get_summary(hours=None, account_id=account_id)
+    assert summary["challenge_count"] == 0
+    assert summary["oxygen_saturation"]["avg"] == 97
 
 
 # --- frozen vitals while the base station is off ---------------------------

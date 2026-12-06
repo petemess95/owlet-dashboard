@@ -65,7 +65,6 @@ from app.ratelimit import RateLimiter
 from app.rhythms_page import render_rhythms_page
 from app.security import hash_password
 from app.store import ReadingStore
-from app.timeutil import parse_time
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -89,16 +88,6 @@ def _host_name(host_header: str) -> str:
 
 def _finite_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-
-
-def _challenge_time(value: object, field: str) -> datetime:
-    if not isinstance(value, str) or not value.strip():
-        raise HTTPException(status_code=400, detail=f"{field} is required")
-    try:
-        moment = parse_time(value.strip())
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid {field}") from exc
-    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
 
 
 def _app_version() -> str:
@@ -898,112 +887,6 @@ def create_app(
             device_serial=device,
             account_ids=await _scope(user, account),
         )
-
-    @app.get("/api/oxygen-challenges")
-    async def oxygen_challenges(
-        hours: int | None = Query(default=None, ge=1, le=24 * 365),
-        limit: int = Query(default=100, ge=1, le=500),
-        offset: int = Query(default=0, ge=0),
-        device: str | None = Query(default=None),
-        account: int | None = Query(default=None, ge=1),
-        user: dict = Depends(require_user),
-    ):
-        return await store.get_oxygen_challenges(
-            hours=hours,
-            limit=limit,
-            offset=offset,
-            device_serial=device,
-            account_ids=await _scope(user, account),
-        )
-
-    @app.post("/api/oxygen-challenges")
-    async def create_oxygen_challenge(
-        payload: dict[str, object] = JSON_BODY,
-        user: dict = Depends(require_user),
-    ):
-        start_time = payload.get("start_time")
-        start = _challenge_time(start_time, "start_time")
-        end_time = payload.get("end_time")
-        end: datetime | None = None
-        if isinstance(end_time, str) and end_time:
-            end = _challenge_time(end_time, "end_time")
-            if end < start:
-                raise HTTPException(status_code=400, detail="end_time must not be before start_time")
-        account_id = payload.get("account_id")
-        requested = (
-            int(account_id)
-            if isinstance(account_id, int | str) and str(account_id).isdigit()
-            else None
-        )
-        ids = await _scope(user, requested)
-        if not ids:
-            raise HTTPException(status_code=400, detail="Link an Owlet account first")
-        target_account_id = ids[0]
-        return await store.create_oxygen_challenge(
-            start_time=start,
-            end_time=end,
-            label=str(payload.get("label") or "Oxygen challenge")[:120],
-            notes=str(payload.get("notes") or "")[:2000],
-            account_id=target_account_id,
-        )
-
-    @app.get("/api/oxygen-challenges/{challenge_id}")
-    async def oxygen_challenge(
-        challenge_id: int = Path(ge=1),
-        user: dict = Depends(require_user),
-    ):
-        try:
-            return await store.get_oxygen_challenge(
-                challenge_id, account_ids=await _scope(user, None)
-            )
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Challenge not found") from exc
-
-    @app.patch("/api/oxygen-challenges/{challenge_id}")
-    async def update_oxygen_challenge(
-        challenge_id: int = Path(ge=1),
-        payload: dict[str, object] = JSON_BODY,
-        user: dict = Depends(require_user),
-    ):
-        start_value = payload.get("start_time")
-        end_value = payload.get("end_time")
-        start_time = start_value if isinstance(start_value, str) else None
-        end_time = end_value if isinstance(end_value, str) else None
-        clear_end_time = "end_time" in payload and not end_time
-        try:
-            current = await store.get_oxygen_challenge(  # ownership check -> KeyError
-                challenge_id, account_ids=await _scope(user, None)
-            )
-            eff_start = _challenge_time(start_time or current["start_time"], "start_time")
-            eff_end = None
-            if not clear_end_time:
-                effective_end_time = end_time or current.get("end_time")
-                if effective_end_time:
-                    eff_end = _challenge_time(effective_end_time, "end_time")
-            if eff_end is not None and eff_end < eff_start:
-                raise HTTPException(status_code=400, detail="end_time must not be before start_time")
-            return await store.update_oxygen_challenge(
-                challenge_id,
-                start_time=eff_start if start_time else None,
-                end_time=eff_end if end_time else None,
-                label=str(payload["label"])[:120] if "label" in payload else None,
-                notes=str(payload["notes"])[:2000] if "notes" in payload else None,
-                clear_end_time=clear_end_time,
-            )
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Challenge not found") from exc
-
-    @app.delete("/api/oxygen-challenges/{challenge_id}")
-    async def delete_oxygen_challenge(
-        challenge_id: int = Path(ge=1),
-        user: dict = Depends(require_user),
-    ):
-        deleted = await store.delete_oxygen_challenge(
-            challenge_id, account_ids=await _scope(user, None)
-        )
-        if not deleted:
-            raise HTTPException(status_code=404, detail="Challenge not found")
-        return {"ok": True}
 
     @app.get("/api/readings/window")
     async def readings_window(
