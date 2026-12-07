@@ -246,13 +246,6 @@ def test_two_socks_sleep_equals_each_socks_own_span():
     assert sum(r["measured_seconds"] for r in rollups) == 119 * 5
 
 
-def test_two_socks_challenge_durations_are_per_device():
-    from app.oxygen_challenges import _state_durations
-
-    rows = _two_socks_interleaved()
-    assert _state_durations(rows)["sleep_seconds"] == 119 * 5
-
-
 def test_outage_at_5s_poll_credits_only_cap():
     from datetime import UTC, datetime, timedelta
 

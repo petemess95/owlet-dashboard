@@ -35,7 +35,7 @@ MANIFEST = {
 }
 
 SERVICE_WORKER_JS = """
-const CACHE_NAME = 'owlet-dashboard-v5';
+const CACHE_NAME = 'owlet-dashboard-v6';
 // Only truly immutable assets are safe to serve cache-first. Styles and
 // scripts change with every release, so they go network-first below —
 // otherwise one stale theme.css leaves the app half-styled until the
@@ -94,7 +94,6 @@ self.addEventListener('fetch', event => {
   const url = new URL(request.url);
   if (url.origin !== location.origin) return;
   if (url.pathname.includes('/api/')) return;
-  if (url.pathname.startsWith('/share/')) return;
 
   // Navigations are network-first: always serve the freshest shell when
   // online (so a new release shows up immediately, not one reload later),

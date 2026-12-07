@@ -256,10 +256,6 @@ pub(crate) fn sidecar_running(app: &AppHandle) -> bool {
         .is_some_and(|s| !s.exited.load(Ordering::SeqCst))
 }
 
-pub(crate) fn launcher_url() -> String {
-    format!("http://{}:{}/desktop", SERVER_ADDR.0, SERVER_ADDR.1)
-}
-
 /// Declare our AppUserModelID so Windows accepts toast notifications from this
 /// process. The installer's Start Menu shortcut carries the same id; without
 /// this call the process id doesn't match and Windows silently drops toasts.
@@ -297,12 +293,8 @@ fn ensure_server(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn build_main_window(app: &tauri::App, url: &str, visible: bool) -> tauri::Result<WebviewWindow> {
-    // The escape hatch from a remote instance: the remote page is sandboxed
-    // from our IPC, so switching backends lives in a native menu that can
-    // always navigate the window home to the launcher. Attached to "main"
-    // only, so the frameless widget doesn't grow a menu bar.
+    // Attach the dashboard menu to "main" only so the widget has no menu bar.
     let instance = SubmenuBuilder::new(app, "Instance")
-        .text("switch", "Switch server\u{2026}")
         .text("reload", "Reload")
         .build()?;
     let menu = MenuBuilder::new(app).item(&instance).build()?;
@@ -311,7 +303,7 @@ fn build_main_window(app: &tauri::App, url: &str, visible: bool) -> tauri::Resul
     let version = app.package_info().version.to_string();
     let inject = format!(
         "window.__OWLET_APP_VERSION__ = {};",
-        serde_json::to_string(&version).unwrap_or_else(|_| "\"\"".into())
+        serde_json::Value::String(version)
     );
     WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.parse().unwrap()))
         .title("Owlet Dashboard")

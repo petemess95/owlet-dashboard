@@ -12,7 +12,6 @@ TABS = [
     ("now", "Today", "/", "•"),
     ("night", "Tonight", "/night", "☾"),
     ("rhythms", "Rhythms", "/rhythms", "▦"),
-    ("data", "Data", "/data", "≡"),
 ]
 
 # Runs before first paint so the page never flashes the wrong theme.
@@ -28,6 +27,7 @@ THEME_RESOLVER = """<script>
 })();
 </script>"""
 
+RUNTIME_JS = '<script src="/static/pages/runtime.js"></script>'
 SHELL_JS = '<script src="/static/pages/shell.js"></script>'
 
 
@@ -384,8 +384,6 @@ def render_shell(
           </form>
           <button id="logoutOwlet" class="pp-switch" type="button" hidden
             title="Sign out of your Owlet login — your history is kept">Log out</button>
-          <button id="switchServer" class="pp-switch" type="button" hidden
-            title="Connect to a different server, or collect on this PC">Switch server…</button>
         </div>
         <div class="pp-status" id="status"><span class="status-dot"></span>Checking collector…</div>
         <div class="pp-version" id="appVersion" hidden></div>
@@ -411,7 +409,6 @@ def render_shell(
         <button type="button" data-span="360">6h</button>
       </div>
       <div class="focus-charts" id="focusCharts"></div>
-      <a id="focusDataLink" class="focus-link" href="/data">Open in the Data workbench →</a>
     </div>
   </div>
   <div id="settingsBackdrop" class="focus-backdrop" hidden>
@@ -636,6 +633,18 @@ def render_shell(
               <svg id="sigChart" viewBox="0 0 320 72" preserveAspectRatio="none" aria-label="Signal strength through the day"></svg>
               <div class="dev-sig-axis"><span>12 AM</span><span>6 AM</span><span>12 PM</span><span>6 PM</span><span>12 AM</span></div>
             </div>
+            <div class="set-row">
+              <div class="set-lab"><b><label for="readingsExportRange">Readings export</label></b>
+                <small>Download stored readings for the selected device.</small></div>
+              <div class="ds-ctl">
+                <select id="readingsExportRange" disabled>
+                  <option value="24">Last 24 hours</option>
+                  <option value="168">Last 7 days</option>
+                  <option value="">All time</option>
+                </select>
+                <a id="readingsExportLink" class="ds-btn" aria-disabled="true" download>Export CSV</a>
+              </div>
+            </div>
             <div class="set-danger">
               <div class="set-lab"><b>Unlink this Owlet account</b><small id="unlinkHint">Stops collecting
                 and permanently deletes this account's stored history. Can't be undone.</small></div>
@@ -671,21 +680,16 @@ def render_shell(
           <p>Download the installer from the releases page:</p>
           <a class="install-cta" href="https://github.com/petemess95/owlet-dashboard/releases/latest"
             target="_blank" rel="noopener noreferrer">Open the releases page →</a>
-          <p class="install-hint"><b>You pick how it runs on first launch:</b></p>
-          <ul class="install-modes">
-            <li><b>Collect on this PC</b> — the app gathers readings itself, but only
-              while it's open and the PC is awake, so expect gaps when it sleeps.</li>
-            <li><b>Connect to your server</b> — point it at an always-on instance
-              (Docker / Unraid) running Owlet Dashboard. The desktop app becomes a
-              viewer with <b>complete data continuity</b> — nothing is lost when this
-              PC sleeps. This is the best experience.</li>
-          </ul>
+          <p class="install-hint">The Windows app collects on this PC while the app is
+            running and the PC is awake. If a server already collects from your Owlet
+            login, use this web app to keep a single collector.</p>
         </section>
       </div>
     </div>
   </div>
   <div id="toastRack" class="toast-rack" aria-live="polite"></div>
   {DESKTOP_SETTINGS_JS}
+  {RUNTIME_JS}
   {SHELL_JS}
   {scripts}
 </body>

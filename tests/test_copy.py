@@ -12,7 +12,6 @@ PAGES = [
     *sorted((APP / "static").glob("*.js")),
     *sorted(APP.glob("*_page*.py")),
     APP / "shell.py",
-    APP / "dashboard.py",
 ]
 GENDERED = re.compile(r"\b(?:she|her|hers|herself)\b", re.IGNORECASE)
 

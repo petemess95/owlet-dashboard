@@ -1,5 +1,6 @@
 
     const I = window.OwletInsights;
+    const { fetchJson, refreshGate, startReport } = window.owletRuntime;
     const el = id => document.getElementById(id);
     const pad = n => String(n).padStart(2, '0');
     const fmtDur = seconds => {
@@ -15,11 +16,7 @@
     const esc = text => String(text).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
     let pollSeconds = 5;
     let deviceName = 'your little one';
-    let activeAccountId = null;
-    let activeDeviceSerial = null;
-    const scopeQuery = (withDevice = true) => window.owletScopeParams
-      ? window.owletScopeParams(activeAccountId, withDevice ? activeDeviceSerial : null)
-      : '';
+    const scopeQuery = (withDevice = true) => window.owletRuntime.scopeQuery({ withDevice });
     const capitalized = s => s.charAt(0).toUpperCase() + s.slice(1);
     let rollups = [];
 
@@ -215,7 +212,7 @@
       if (!next || loadingHistory) return;
       loadingHistory = true;
       try {
-        const rows = await fetch(`/api/readings?hours=${next}&limit=40000${scopeQuery()}`).then(r => r.json());
+        const rows = await fetchJson(`/api/readings?hours=${next}&limit=40000${scopeQuery()}`);
         histReadings = rows; loadedHours = next;
         rebuildPoints();
         // Re-render immediately, even mid-drag — pan position derives from
@@ -234,7 +231,7 @@
     }
     async function loadEvents() {
       try {
-        const data = await fetch(`/api/events?hours=336&limit=2000${scopeQuery(false)}`).then(r => r.json());
+        const data = await fetchJson(`/api/events?hours=336&limit=2000${scopeQuery(false)}`);
         careEvents = (data.events || []).map(e => ({ ...e, x: Date.parse(e.at) }));
         computeO2();
         if (!gesture) renderCharts();
@@ -882,7 +879,7 @@
       if (!ids) return;
       event.target.disabled = true;
       for (const id of String(ids).split(',')) {
-        if (id) await fetch('/api/events/' + id, { method: 'DELETE' }).catch(() => {});
+        if (id) await fetchJson('/api/events/' + id, { method: 'DELETE' }).catch(() => {});
       }
       await loadEvents();
       if (sheetRerender) sheetRerender();   // sheet first — it's what the user is looking at
@@ -896,14 +893,6 @@
 
     // ---- the user's night window (default 7 PM -> 7 AM) --------------------
     let NIGHT = { start: 19 * 60, end: 7 * 60 };
-    function nightWindowFrom(prefs) {
-      const toMin = (value, fallback) => {
-        const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(value || '');
-        return m ? Number(m[1]) * 60 + Number(m[2]) : fallback;
-      };
-      const win = { start: toMin(prefs.night_start, 19 * 60), end: toMin(prefs.night_end, 7 * 60) };
-      return win.start > win.end ? win : { start: 19 * 60, end: 7 * 60 }; // night must cross midnight
-    }
     const clockOfMins = mins => {
       let h = Math.floor(mins / 60) % 24; const m = String(mins % 60).padStart(2, '0');
       const ap = h >= 12 ? 'PM' : 'AM'; h = h % 12 || 12;
@@ -1128,11 +1117,10 @@
         else if (feedType === 'nursing') payload.duration_min = feedMin;
         else payload.note = (el('feedNote') && el('feedNote').value.trim()) || '';
         try {
-          const response = await fetch('/api/events', {
+          await fetchJson('/api/events', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload),
           });
-          if (!response.ok) throw new Error(String(response.status));
           await loadEvents();
           feedSheet();     // sheet reflects the new feed immediately
           refresh();       // chips/prep card catch up in the background
@@ -1171,7 +1159,7 @@
           <span>${fmtClock(d.start)}</span>
           <span class="mut">${underText(d)}</span>
           <b class="dip-low${d.min < O2.critical ? ' deep' : ''}">low ${Math.round(d.min)}%</b>
-          <a href="/data?focus=${encodeURIComponent(new Date(d.minAt.getTime() + 150000).toISOString())}&span=45&label=${encodeURIComponent('Dip to ' + Math.round(d.min) + '%')}">inspect →</a>
+          <a href="/?focus=${encodeURIComponent(new Date(d.minAt.getTime() + 150000).toISOString())}&span=45&label=${encodeURIComponent('Dip to ' + Math.round(d.min) + '%')}">inspect →</a>
         </div>`).join('');
       openSheet('O₂ dips today', rows +
         `<p class="note">"Under" is the actual time below ${O2.warn}% — a momentary blip counts its seconds, not its whole 5-minute bucket. "Inspect" opens the raw data at that moment.</p>`);
@@ -1183,11 +1171,10 @@
     async function logO2(kind, note, atMs) {
       const payload = { kind, note: note || '' };
       if (atMs) payload.at = new Date(atMs).toISOString();
-      const response = await fetch('/api/events', {
+      await fetchJson('/api/events', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (!response.ok) throw new Error(String(response.status));
       await loadEvents();
     }
 
@@ -1369,7 +1356,6 @@
 
       const segButtons = SPANS.map(s =>
         `<button type="button" data-span="${s.ms}" class="${s.ms === msState.spanMs ? 'active' : ''}">${s.label}</button>`).join('');
-      const focusIso = new Date(msState.center ?? (t1 - msState.spanMs / 2)).toISOString();
       openSheet(metric.label,
         `<div class="ms-top">
           <div class="ms-value" id="msValue">—<small> ${metric.unit}</small></div>
@@ -1383,8 +1369,7 @@
           <div class="ms-xline" id="msX" hidden></div>
         </div>
         <div class="ms-axis"><span>${fmtClock(new Date(t0))}</span><span>${msState.center == null ? 'now' : fmtClock(new Date(t1))}</span></div>
-        ${stats}${dips}
-        <a class="ms-link" data-workbench href="/data?focus=${encodeURIComponent(focusIso)}&span=${Math.round(msState.spanMs / 60000)}">Open in the Data workbench →</a>`);
+        ${stats}${dips}`);
 
       el('msSeg').addEventListener('click', event => {
         const span = event.target.dataset && event.target.dataset.span;
@@ -1864,10 +1849,8 @@
           + (dipsToday ? `<small>below ${O2.warn}%</small>` : ''))
         + feedRow);
 
-      // --- below the grid: tonight prep (daytime only) and the Data door -------
-      setHtml(el('belowHero'), `${prepCardMarkup()}
-        <a class="door card tcard" href="/data"><b>The raw data →</b>
-          <span>Full charts, tables, exports: every reading behind these numbers.</span></a>`);
+      // --- below the grid: tonight prep (daytime only) ------------------------
+      setHtml(el('belowHero'), prepCardMarkup());
     }
 
     // One listener for everything that opens a detail sheet (rows, sessions, + feed).
@@ -1942,13 +1925,16 @@
     })();
 
     let lastWidget = null;
+    const beginRefresh = refreshGate(scopeQuery);
     async function refresh() {
+      const request = beginRefresh();
       try {
         const q = scopeQuery();
         const [readings, widget] = await Promise.all([
           fetchJson(`/api/readings?hours=1&limit=2000${q}`),
           fetchJson(`/api/widget?hours=24${q}`)
         ]);
+        if (!request.settle()) return;
         fetchFailing = false;
         liveReadings = readings;
         lastWidget = widget;
@@ -1957,6 +1943,7 @@
         // a panned window stays frozen; live windows track the newest data
         if (!gesture && !momentumRaf && viewEnd == null) renderCharts();
       } catch (error) {
+        if (!request.settle()) return;
         // The fetch failed. Keep the last readings, but re-judge them against
         // the clock so old numbers turn into "last known" instead of looking live,
         // and mark the header "not live" until a fetch succeeds again.
@@ -1970,75 +1957,55 @@
       }
     }
 
-    let bootRetryMs = 5000, bootTimer = null, booted = false;
-    // Throws on any non-2xx so callers keep their last good data; a 401
-    // means the session ended, so go sign in again instead of showing stale numbers.
-    async function fetchJson(url) {
-      const res = await fetch(url);
-      if (res.status === 401) { window.location.assign('/login'); throw new Error('HTTP 401'); }
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      return res.json();
+    let refreshTimer;
+    function scheduleRefresh() {
+      clearInterval(refreshTimer);
+      refreshTimer = setInterval(refresh, Math.max(5, pollSeconds) * 1000);
     }
 
     async function boot() {
-      try {
-        const accounts = await fetchJson('/api/accounts');
-        const list = accounts.accounts || [];
-        const account = window.owletActiveAccount ? window.owletActiveAccount(list) : list[0];
-        activeAccountId = account ? account.id : null;
-        const devUrl = activeAccountId != null
-          ? `/api/devices?account=${encodeURIComponent(String(activeAccountId))}`
-          : '/api/devices';
-        const devices = await fetchJson(devUrl);
-        const devList = devices.devices || [];
-        const storedSerial = localStorage.getItem('owletSelectedDeviceSerial');
-        const chosenDev = (storedSerial && devList.find(d => d.serial === storedSerial)) || devList[0];
-        activeDeviceSerial = chosenDev ? chosenDev.serial : null;
+      await startReport(({ account }) => {
         const prefs = (account && account.dashboard_preferences) || {};
         if (prefs.baby_name) deviceName = prefs.baby_name;
         O2 = window.owletO2(prefs);
-        NIGHT = nightWindowFrom(prefs);
+        NIGHT = I.nightWindowFrom(prefs);
         DISPLAY = {
           o2: prefs.o2_display === 'smoothed' ? 'smoothed' : 'raw',
           move: prefs.movement_source === 'bucket' ? 'bucket' : 'raw'
         };
         FEEDS_ON = prefs.feed_tracking !== false;
         if (account && account.poll_interval_seconds) pollSeconds = account.poll_interval_seconds;
-      } catch (error) {
+      }, () => {
         el('statusLine').textContent = 'Could not load readings — is the collector running? Retrying…';
         el('hello').className = 'hello is-stale';
         el('liveNote').innerHTML = ICON_WARN + 'Could not load readings';
         el('liveNote').className = 'note warn';
         el('sockSub').textContent = 'Unknown';
-        if (bootTimer) clearTimeout(bootTimer);
-        const wait = bootRetryMs;
-        bootRetryMs = Math.min(30000, bootRetryMs * 2);
-        bootTimer = setTimeout(boot, wait);
-        return;
-      }
-      bootRetryMs = 5000;
-      bootTimer = null;
-      if (booted) return;
-      booted = true;
+      });
       // Rollups (baselines/sessions) can take seconds to compute server-side;
       // render live vitals immediately and fold history in when it arrives.
-      const rollupsReady = fetch(`/api/rollups?bucket=5m&hours=192&limit=100000${scopeQuery()}`)
-        .then(r => r.json())
+      const rollupsReady = fetchJson(`/api/rollups?bucket=5m&hours=192&limit=100000${scopeQuery()}`)
         .then(data => { rollups = data.rollups || []; rollupsLoaded = true; })
         .catch(() => {});
       loadEvents();
       await refresh();
       ensureHistoryHours(Math.max(3, Math.ceil(windowMs / 3600000)));
       rollupsReady.then(refresh);
-      setInterval(refresh, Math.max(5, pollSeconds) * 1000);
+      scheduleRefresh();
       setInterval(async () => {  // refresh baselines occasionally
-        const data = await fetch(`/api/rollups?bucket=5m&hours=192&limit=100000${scopeQuery()}`).then(r => r.json()).catch(() => null);
+        const data = await fetchJson(`/api/rollups?bucket=5m&hours=192&limit=100000${scopeQuery()}`).catch(() => null);
         if (data) rollups = data.rollups || rollups;
       }, 5 * 60 * 1000);
       setInterval(loadEvents, 5 * 60 * 1000);
       document.addEventListener('owlet:prefs-changed', event => {
-        const prefs = (event.detail && event.detail.dashboard_preferences) || null;
+        const account = event.detail;
+        const prefs = account?.dashboard_preferences;
         if (!prefs) return;
+        const interval = account.poll_interval_seconds;
+        if (interval && interval !== pollSeconds) {
+          pollSeconds = interval;
+          scheduleRefresh();
+        }
         O2 = window.owletO2(prefs);
         DISPLAY = {
           o2: prefs.o2_display === 'smoothed' ? 'smoothed' : 'raw',

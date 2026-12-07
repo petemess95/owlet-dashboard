@@ -1,119 +1,106 @@
-# Owlet Dashboard (petemess95 fork)
+# Owlet Dashboard
 
-> Forked from [pbozzay/owlet-dashboard](https://github.com/pbozzay/owlet-dashboard). All
-> credit for the original project goes to pbozzay; this fork builds on it with the v0.2
-> redesign and Windows desktop alert features below.
+**Keep your baby's Owlet sock history for as long as you like, and get extra low-oxygen
+alerts on your Windows PC.**
 
-An **unofficial**, open-source, self-hosted history collector, analytics dashboard, and
-Windows desktop companion for **Owlet Dream Sock / Smart Sock** data. Not affiliated with
-or endorsed by Owlet Baby Care.
+The official Owlet app only shows a short window of recent readings. Owlet Dashboard
+saves every reading on your own computer or home server, so you can look back over
+weeks and months: oxygen levels, heart rate, movement, sleep and battery.
 
-Owlet Dashboard polls Owlet's unofficial cloud API via
-[`pyowletapi`](https://pypi.org/project/pyowletapi/), stores readings locally in SQLite
-(SpO₂, heart rate, movement, sleep state, battery, skin temperature), and serves a private
-web dashboard with long-term trends far beyond the short window the official Owlet app keeps.
-The optional **Windows desktop app** adds an always-on-top vitals widget and an **extra**
-low-oxygen alert layer right on your PC (screen flash, alarm sound, hotkeys, and game
-controller snooze).
+It works with the **Owlet Dream Sock** and **Smart Sock**. It is a free, open-source,
+community project. It is **not made by or affiliated with Owlet**.
 
 > [!CAUTION]
-> ### Not a medical alarm
+> ### This is not a medical alarm
 >
-> This is **not a medical device**. Never rely on it as your only way of knowing your baby
-> is in trouble.
+> Never rely on this app as your only way of knowing your baby is in trouble.
 >
-> - It depends on Owlet's cloud, your internet, and this PC/server. If any fail, alerts stop.
-> - **The Owlet base station stays the primary alarm.** Keep it plugged in and turned up.
-> - The green "armed" indicator only means this PC's alert path is working. It says nothing
->   about your baby.
-> - Charts and reports are for looking back at trends, not for medical decisions.
+> - It needs Owlet's servers, your internet and your PC (or home server) to all be
+>   working. If any of them stops, alerts stop too.
+> - **Your Owlet base station is still the main alarm.** Keep it plugged in, in the
+>   room, and turned up.
+> - The green "armed" light only means the alert system on your PC is working. It says
+>   nothing about your baby.
+> - The charts are for looking back at patterns, not for making medical decisions.
 
 ---
 
-## Screenshots
+## What it looks like
 
-![Today page showing live oxygen, pulse rate, movement, and sleep summary](docs/screenshots/today.png)
+![The Today page, showing live oxygen, heart rate, movement and sleep](docs/screenshots/today.png)
 
-| Tonight — Overnight Timeline | Rhythms — Two-Week Sleep Patterns | Data — Raw Vitals Workbench |
-|---|---|---|
-| ![Tonight page](docs/screenshots/tonight.png) | ![Rhythms page](docs/screenshots/rhythms.png) | ![Data workbench](docs/screenshots/data.png) |
-| Minute-by-minute sleep stages paired with 5-minute oxygen lows and dip summaries. | Half-hour sleep heatmap and day-night rhythm trend over two weeks. | Full zoomable raw-data trace, CSV export, daily insights, and O₂ challenge tracking. |
-
-### Desktop Alert Overlays (Ambient Horizon)
-
-| Warning — Low Oxygen (Amber) | Red Alert — Low Oxygen (Red) |
+| Tonight: what happened overnight | Rhythms: two weeks of sleep at a glance |
 |---|---|
-| ![Amber warning overlay](docs/screenshots/alert-amber.png) | ![Red alert overlay](docs/screenshots/alert-red.png) |
-| Full-monitor amber horizon flash with 15 s click-to-snooze and "I'm checking" acknowledge. | High-visibility crimson horizon flash paired with the WASAPI alarm (unmutes and raises volume on red). |
+| ![Tonight page](docs/screenshots/tonight.png) | ![Rhythms page](docs/screenshots/rhythms.png) |
+| Sleep stages minute by minute, with oxygen levels and any dips. | When your baby slept each half hour, and how naps and night sleep are settling. |
 
-*All screenshots use synthetic demo data.*
+### Alerts on your PC screen
 
----
+| Low oxygen warning (amber) | Low oxygen alert (red) |
+|---|---|
+| ![Amber warning on screen](docs/screenshots/alert-amber.png) | ![Red alert on screen](docs/screenshots/alert-red.png) |
+| Your screen glows amber. Click it to snooze, or press "I'm checking". | Your screen glows red and an alarm sounds, even if your PC was muted. |
 
-## App Overview
-
-### Web Dashboard & Long-Term History
-
-- **Today:** At-a-glance live SpO₂, pulse rate, movement level, current sleep state, and
-  personal asleep baselines — with frozen vitals automatically hidden while the base station
-  is off.
-- **Tonight:** A full overnight breakdown (7 PM – 7 AM) combining deep/light/awake sleep
-  stages with oxygen trends and a list of any oxygen dips below your thresholds.
-- **Rhythms:** A two-week, half-hour-by-half-hour sleep heatmap and day-night sleep share
-  chart so you can see naps and nighttime sleep consolidate over time.
-- **Data Workbench:** Dense raw-data explorer with pan/zoom, smoothing options, sleep-color
-  overlays, CSV export, daily insights, and oxygen challenge windows.
-- **Night-Sky Theme & PWA:** Modern light and dark themes across Today, Tonight, Rhythms,
-  and sign-in pages, installable as a Progressive Web App on phones and tablets.
-
-### Windows Desktop App & PC Alerts (v0.2)
-
-- **Always-on-top Widget & Live Tray:** Draggable, edge-snapping widget in three sizes
-  (*micro* pill, *compact*, and *expanded* with a 10-minute SpO₂ sparkline), configurable
-  opacity, click-through mode, an "armed" health dot, and a live SpO₂ system tray icon.
-- **Layered Low-Oxygen Alerts:** Configurable amber and red alerts with a monitor flash
-  (secondary monitor, primary border frame, or all monitors) and a WASAPI alarm (Beep,
-  Two-tone, or Pulse) that can unmute and raise volume on red. Flash overlays and the alarm
-  are **oxygen-only** (two consecutive low-SpO₂ readings or Owlet oxygen flags; Owlet
-  low/high heart-rate flags appear as warning notifications only). The optional **Low-O₂
-  notification** (bell/toast) fires on a single reading, and an optional **Monitoring-loss
-  notice** (Settings → This PC) can show a one-time toast and gentle chime if readings stop
-  or the sock disconnects while no oxygen alert is active (excluding charging). Active alert,
-  snooze, and acknowledge state are held in memory and briefly reset on a sidecar restart
-  until fresh readings arrive.
-- **Snooze & Acknowledge:** Quick **Snooze** (configurable length) or **"I'm checking"**
-  acknowledge mode, controllable from the overlay, widget, tray, global hotkeys, or a
-  **game controller button** (Xbox / PlayStation, with a 2-second accidental-press guard).
-- **Built Around Gaming:** Automatic fullscreen game detection (shrinks widget and flashes
-  every monitor), hide-from-screen-capture for OBS/Discord, keep-awake while armed,
-  start-with-Windows, and a guided first-run alert test.
-- **Manual Updates:** No auto-updater — download new releases from the
-  [Releases page](https://github.com/petemess95/owlet-dashboard/releases/latest).
+*All screenshots use made-up example data.*
 
 ---
 
-## Getting Started
+## What you can do with it
 
-### Option 1: Windows Desktop App
+### See your baby's history
 
-[Download the latest installer](https://github.com/petemess95/owlet-dashboard/releases/latest).
-On first launch, choose how you want to run it:
+- **Today:** live oxygen, heart rate, movement and sleep, compared with what's normal
+  for your baby.
+- **Tonight:** a full overnight summary (7 PM to 7 AM by default) showing deep sleep,
+  light sleep, awake time and any oxygen dips.
+- **Rhythms:** a two-week picture of when your baby sleeps, so you can watch a routine
+  form.
+- **Zoom in on a moment:** click a dip, an event or a square on the Rhythms chart to see the readings around it.
+- **Download your data** as a spreadsheet file (CSV) from Settings.
+- **Light and dark themes**, and you can add it to your phone's home screen like an app.
 
-- **Connect to a live server (Recommended if you run Docker):** Uses the desktop app as a
-  **view-only** window for your always-on server, giving you uninterrupted 24/7 history
-  (view-only — no native PC alerts, widget, or alarm; use **Collect on this PC** for native
-  PC alerts).
-- **Collect on this PC:** Standalone mode with no server required. Records only while the
-  app is open and the PC is awake (sleep leaves permanent gaps), and enables native PC
-  alerts, the desktop widget, and the alarm.
+### Get alerts on your Windows PC (optional)
 
-> [!IMPORTANT]
-> Run **only one collector per Owlet login**, or the collectors will sign each other out and
-> leave gaps on both sides. Before relying on PC alerts, press **Test amber** / **Test red**
-> in **Settings → This PC**. See [`desktop/README.md`](desktop/README.md) for full alert
-> settings, hotkeys, controller mapping, and build instructions.
+The Windows app adds a second layer of alerts, which helps if you're at your computer
+or gaming with headphones on:
 
-### Option 2: Run with Docker (Recommended for 24/7 History)
+- **A small always-on-top window** with your baby's live oxygen and heart rate. You can
+  move it, resize it, make it see-through, and click through it.
+- **Screen flash and alarm** when oxygen is low: amber for a warning, red for an alert.
+  You choose which screen flashes and which speakers or headset play the alarm.
+- **Snooze or "I'm checking"** from the screen, the small window, the taskbar icon, a
+  keyboard shortcut, or a button on your Xbox or PlayStation controller.
+- **Gaming-friendly:** it notices full-screen games and flashes every screen, and it can
+  stay hidden from OBS and Discord screen sharing.
+- **Optional heads-up** if readings stop arriving or the sock comes off.
+
+---
+
+## Getting started
+
+There are two ways to use Owlet Dashboard. Pick one.
+
+### Option 1: Windows app (easiest)
+
+Best if you want alerts on your PC and don't run a home server.
+
+1. [Download the latest installer](https://github.com/petemess95/owlet-dashboard/releases/latest)
+   (the file ending in `windows-setup.exe`) and run it.
+2. Sign in with your Owlet account.
+3. Go to **Settings → This PC** and press **Test amber** and **Test red** to check you
+   can see and hear the alerts.
+
+Readings are only saved **while the app is open and your PC is awake**. If your PC
+sleeps overnight, that night's readings are missed. For round-the-clock history, use
+Option 2.
+
+The full guide to alerts, shortcuts and the small window is in
+[the Windows app guide](desktop/README.md).
+
+### Option 2: Home server with Docker (for 24/7 history)
+
+Best if you already run a home server (such as Unraid or a NAS). It saves readings all
+day and night, and you view it from any browser.
 
 ```bash
 docker run -d --name owlet-dashboard \
@@ -122,32 +109,60 @@ docker run -d --name owlet-dashboard \
   ghcr.io/petemess95/owlet-dashboard:latest
 ```
 
-- **Storage & Permissions:** Data (SQLite) lives in `/data`. The container runs as
-  `1000:1000` by default; set `PUID`/`PGID` to match your host share (Unraid: `99`/`100`).
-- **Reverse Proxy:** Put an HTTPS reverse proxy in front of port `8888` (see
-  [`docs/deployment.md`](docs/deployment.md)). Behind nginx/Caddy in another container, set
-  `FORWARDED_ALLOW_IPS` to the proxy's address or Docker network (for example
-  `172.16.0.0/12`). Use `*` only if the container's port is not published to the network.
-- **Upgrade Note:** Existing setups behind a proxy container must set `FORWARDED_ALLOW_IPS`.
-  Without it, the app ignores proxy headers, treats requests as plain HTTP (dropping the
-  `Secure` flag on login cookies), and counts all visitors as one IP for login rate limits.
-- **First Login & Credentials:** Open the site, create an account, and link your Owlet login
-  (region `world` or `europe`). In Docker/server deployments, Owlet passwords are verified
-  once and never stored (only OAuth tokens are kept). The Windows desktop app stores the
-  Owlet password encrypted with Windows DPAPI (tied to your Windows user account) in
-  `%LOCALAPPDATA%\owlet-dashboard\owlet.sqlite3` so it can automatically sign back in if a
-  refresh token expires while the PC is off (desktop mode also trusts local processes on
-  `127.0.0.1:8877`).
-- **Sign-Ups:** Sign-ups are off by default: the first user can always sign up, and after that
-  nobody else can. To let other people create their own logins on this server, set:
+Then open `http://<your-server>:8888`, create your login, and connect your Owlet
+account. The [server setup guide](docs/deployment.md) covers Unraid, file permissions,
+HTTPS and backups.
 
-```dotenv
-ALLOW_SIGNUP=true
-```
+> [!IMPORTANT]
+> **Use only one of the two options per Owlet account.** If both the Windows app and a
+> server collect from the same Owlet login, they keep signing each other out and you get
+> gaps in both. If you already have a server, open it in your browser instead of
+> installing the Windows app.
+
+### Updating
+
+There are no automatic updates. Download new versions from the
+[Releases page](https://github.com/petemess95/owlet-dashboard/releases/latest), or update
+the Docker container.
 
 ---
 
-## Development
+## Your data and privacy
+
+- Everything is saved on **your own PC or server**. Nothing is sent anywhere except to
+  Owlet, to fetch the readings.
+- **On a server**, your Owlet password is used once to sign in and is never saved.
+- **In the Windows app**, your Owlet password is saved encrypted, locked to your Windows
+  user account, so the app can sign itself back in after your PC has been off.
+- On a server, only the first person can create a login. To let others sign up, set
+  `ALLOW_SIGNUP=true`.
+
+---
+
+## For developers and advanced setups
+
+<details>
+<summary>Server settings, running from source, and how it works</summary>
+
+### Server settings
+
+- **Data** is stored in an SQLite database in `/data`. The container runs as user
+  `1000:1000`; set `PUID`/`PGID` to match your share (Unraid: `99`/`100`).
+- **Behind a reverse proxy** (nginx, Caddy and so on), set `FORWARDED_ALLOW_IPS` to the
+  proxy's address or Docker network, for example `172.16.0.0/12`. Without it the app
+  ignores proxy headers, treats every request as plain HTTP, and counts all visitors as
+  one address for login rate limits. Use `*` only if the container's port isn't
+  published to your network.
+- **Update interval:** sockets are read every 5 seconds by default
+  (`POLL_INTERVAL_SECONDS`).
+- **Never set `SEED_DEFAULT_ADMIN`** on a server that can be reached from the internet. It
+  creates a login with a well-known password. Create your login on the sign-up page
+  instead.
+- **Owlet region:** choose `world` or `europe` when you connect your Owlet account.
+- The Windows app keeps its data in `%LOCALAPPDATA%\owlet-dashboard\` and only accepts
+  connections from the PC itself (`127.0.0.1:8877`).
+
+### Running from source
 
 ```bash
 python -m venv .venv
@@ -156,19 +171,29 @@ python -m venv .venv
 .venv/Scripts/python -m pytest -q
 ```
 
-The unofficial Owlet dependency is isolated in `app/owlet_client.py`; if Owlet changes its
-API, only that adapter should need updates.
+Building the Windows app is covered in [the Windows app guide](desktop/README.md#for-developers).
 
-## Built With
+### How it works
 
-[FastAPI](https://fastapi.tiangolo.com/) · [Tauri](https://v2.tauri.app/) ·
-[pyowletapi](https://pypi.org/project/pyowletapi/) ·
-[aiosqlite](https://github.com/omnilib/aiosqlite) ·
-[Pydantic](https://docs.pydantic.dev/) ·
-[Chart.js](https://www.chartjs.org/) ·
-[argon2-cffi](https://argon2-cffi.readthedocs.io/)
+The server reads from Owlet's unofficial cloud API using
+[`pyowletapi`](https://pypi.org/project/pyowletapi/) and stores every reading. All the
+Owlet-specific code lives in `app/owlet_client.py`, so if Owlet changes its API only
+that file should need updating.
 
-## License
+Built with [FastAPI](https://fastapi.tiangolo.com/), [Tauri](https://v2.tauri.app/),
+[pyowletapi](https://pypi.org/project/pyowletapi/),
+[aiosqlite](https://github.com/omnilib/aiosqlite), [Pydantic](https://docs.pydantic.dev/)
+and [argon2-cffi](https://argon2-cffi.readthedocs.io/).
 
-MIT — see [LICENSE](LICENSE). The bundled Source Sans 3 and Source Serif 4 fonts keep
-their own SIL Open Font License terms (`app/static/fonts/`).
+</details>
+
+---
+
+## Credits and licence
+
+This project is a fork of [pbozzay/owlet-dashboard](https://github.com/pbozzay/owlet-dashboard),
+and all credit for the original goes to pbozzay. This fork adds the redesigned pages and
+the Windows alert app.
+
+Released under the MIT licence (see [LICENSE](LICENSE)). The included Source Sans 3 and
+Source Serif 4 fonts keep their own SIL Open Font Licence (`app/static/fonts/`).

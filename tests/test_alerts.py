@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 from datetime import UTC, datetime, timedelta
 
@@ -10,12 +9,13 @@ import pytest
 from app.alerts import (
     ACK_GRACE_SECONDS,
     ACK_MAX_SECONDS,
-    ALERTS,
     SIGNAL_LOST_SECONDS,
     AlertMonitor,
     DeviceAlertTracker,
 )
+from app.main import create_app
 from app.models import OwletReading, normalize_reading
+from app.owlet_client import PollResult
 from app.poller import Poller
 from tests.conftest import client_for, make_user
 
@@ -47,13 +47,6 @@ def feed(tracker: DeviceAlertTracker, values, start: int = 0, warn=90, crit=86):
     for n, v in enumerate(values):
         tracker.observe(reading(start + n, v), warn, crit, T0 + 10 * (start + n))
     return tracker
-
-
-@pytest.fixture(autouse=True)
-def _reset_alerts():
-    ALERTS.reset()
-    yield
-    ALERTS.reset()
 
 
 # ---- tracker state machine ---------------------------------------------------
@@ -369,15 +362,16 @@ def test_forget_account_drops_only_that_accounts_devices():
 
 
 def test_stopping_a_poller_clears_its_alert_and_ignores_late_readings():
-    poller = Poller(_FakeStore({}), read_once=None, interval_seconds=10, account_id=7)  # type: ignore[arg-type]
+    monitor = AlertMonitor()
+    poller = Poller(_FakeStore({}), read_once=None, interval_seconds=10, account_id=7, alert_monitor=monitor)  # type: ignore[arg-type]
     for i in range(2):
         asyncio.run(poller._feed_alerts(now_reading(i, 80)))
-    assert ALERTS.state(1, [7], True, time.time())["active_level"] == "red"
+    assert monitor.state(1, [7], True, time.time())["active_level"] == "red"
     asyncio.run(poller.stop())
-    assert (7, "AC1") not in ALERTS.trackers
+    assert (7, "AC1") not in monitor.trackers
     # A poll that was still in flight when stop() ran must not re-add the device.
     asyncio.run(poller._feed_alerts(now_reading(2, 80)))
-    assert ALERTS.trackers == {}
+    assert monitor.trackers == {}
 
 
 def test_signal_lost_is_snoozed_for_15_seconds():
@@ -612,16 +606,18 @@ class _FakeStore:
 
 
 def test_thresholds_come_from_preferences_and_critical_is_clamped():
+    monitor = AlertMonitor()
     poller = Poller(_FakeStore({"o2_warn_threshold": 94, "o2_critical_threshold": 97}),
-                    read_once=None, interval_seconds=5, account_id=7)  # type: ignore[arg-type]
+                    read_once=None, interval_seconds=5, account_id=7, alert_monitor=monitor)  # type: ignore[arg-type]
     asyncio.run(poller._feed_alerts(now_reading(0, 95)))
-    d = ALERTS.state(1, [7], True, time.time())
-    tracker = ALERTS.trackers[(7, "AC1")]
+    d = monitor.state(1, [7], True, time.time())
+    tracker = monitor.trackers[(7, "AC1")]
     assert tracker.warn_threshold == 94 and tracker.critical_threshold == 93
     assert d["devices"][0]["account_name"] == "Baby"
 
 
 def test_collection_survives_alert_engine_failure(monkeypatch):
+    monitor = AlertMonitor()
     stored = []
 
     class Store(_FakeStore):
@@ -637,16 +633,16 @@ def test_collection_survives_alert_engine_failure(monkeypatch):
     def boom(*a, **kw):
         raise RuntimeError("alert bug")
 
-    monkeypatch.setattr(ALERTS, "observe", boom)
+    monkeypatch.setattr(monitor, "observe", boom)
 
     async def run():
         poller = None
 
         async def read_once():
             poller._stop.set()
-            return now_reading(0, 80)
+            return PollResult([now_reading(0, 80)])
 
-        poller = Poller(Store({}), read_once=read_once, interval_seconds=0, account_id=1)
+        poller = Poller(Store({}), read_once=read_once, interval_seconds=0, account_id=1, alert_monitor=monitor)
         poller._maybe_send_readiness = lambda: asyncio.sleep(0)  # type: ignore[method-assign]
         await poller._run()
 
@@ -657,7 +653,7 @@ def test_collection_survives_alert_engine_failure(monkeypatch):
 def test_alerts_survive_a_failing_database_write():
     """A store that can't write (disk full, locked file) must not keep low
     readings from the alert engine."""
-    ALERTS.reset()
+    monitor = AlertMonitor()
 
     class Store(_FakeStore):
         writes = 0
@@ -673,18 +669,17 @@ def test_alerts_survive_a_failing_database_write():
     async def read_once():
         nonlocal count
         count += 1
-        return now_reading(count, 80)
+        return PollResult([now_reading(count, 80)])
 
-    poller = Poller(Store({}), read_once=read_once, interval_seconds=0, account_id=1)
+    poller = Poller(Store({}), read_once=read_once, interval_seconds=0, account_id=1, alert_monitor=monitor)
     poller._maybe_send_readiness = lambda: asyncio.sleep(0)  # type: ignore[method-assign]
     asyncio.run(poller._run())
     assert Store.writes == 2
-    assert ALERTS.state(1, [1], True, time.time())["active_level"] == "red"
-    ALERTS.reset()
+    assert monitor.state(1, [1], True, time.time())["active_level"] == "red"
 
 
 def test_alerts_keep_the_last_settings_when_the_account_row_cannot_be_read():
-    ALERTS.reset()
+    monitor = AlertMonitor()
 
     class Store(_FakeStore):
         broken = False
@@ -696,21 +691,20 @@ def test_alerts_keep_the_last_settings_when_the_account_row_cannot_be_read():
 
     # Custom tiers: 93 is amber only under the account's own warn threshold.
     poller = Poller(Store({"o2_warn_threshold": 95, "o2_critical_threshold": 88}),
-                    read_once=None, interval_seconds=10, account_id=7)  # type: ignore[arg-type]
+                    read_once=None, interval_seconds=10, account_id=7, alert_monitor=monitor)  # type: ignore[arg-type]
     asyncio.run(poller._feed_alerts(now_reading(0, 93)))
     Store.broken = True
     asyncio.run(poller._feed_alerts(now_reading(1, 93)))
-    state = ALERTS.state(1, [7], True, time.time())
+    state = monitor.state(1, [7], True, time.time())
     assert state["active_level"] == "amber"
     assert state["devices"][0]["warn_threshold"] == 95
 
     # Never read at all: the shipped defaults still alert.
-    ALERTS.reset()
-    fresh = Poller(Store({}), read_once=None, interval_seconds=10, account_id=8)  # type: ignore[arg-type]
+    fresh_monitor = AlertMonitor()
+    fresh = Poller(Store({}), read_once=None, interval_seconds=10, account_id=8, alert_monitor=fresh_monitor)  # type: ignore[arg-type]
     for i in range(2):
         asyncio.run(fresh._feed_alerts(now_reading(i, 80)))
-    assert ALERTS.state(1, [8], True, time.time())["active_level"] == "red"
-    ALERTS.reset()
+    assert fresh_monitor.state(1, [8], True, time.time())["active_level"] == "red"
 
 
 # ---- API ---------------------------------------------------------------------
@@ -722,7 +716,7 @@ DEVICE_KEYS = {
 }
 STATE_KEYS = {
     "generated_at", "collecting", "level", "active_level", "snoozed", "snoozed_until",
-    "snooze_seconds_left", "snooze_seconds", "test", "devices", "signal_lost", "remote_mode",
+    "snooze_seconds_left", "snooze_seconds", "test", "devices", "signal_lost",
     "acknowledged", "acknowledged_until", "ack_seconds_left", "awake_event_id",
     "collector_status", "recording_fault", "poll_interval_seconds",
 }
@@ -738,6 +732,7 @@ def test_api_alert_routes(app_bundle):
         account = await store.create_account(email="o@example.com", user_id=user["id"])
         return token, int(account["id"])
 
+    monitor = app.state.alert_monitor
     token, account_id = asyncio.run(setup())
     with client_for(app, token) as client:
         assert client.get("/api/alert-state").status_code == 200
@@ -747,7 +742,7 @@ def test_api_alert_routes(app_bundle):
 
         now = time.time()
         for i, v in enumerate([80, 80]):
-            ALERTS.observe(account_id, "Baby", now_reading(i, v), 90, 86, now)
+            monitor.observe(account_id, "Baby", now_reading(i, v), 90, 86, now)
         s = client.get("/api/alert-state").json()
         assert s["level"] == "red" and s["active_level"] == "red"
         assert set(s["devices"][0]) == DEVICE_KEYS
@@ -765,7 +760,8 @@ def test_api_alert_routes(app_bundle):
         assert s["level"] == "red" and s["acknowledged_until"] == ack["acknowledged_until"]
         assert 595 <= s["ack_seconds_left"] <= 600
 
-        ALERTS.reset()
+        monitor.forget_account(account_id)
+        monitor.clear_all_silence()
         assert client.post("/api/alert/snooze").json()["snoozed_until"] is None
         assert client.post("/api/alert/acknowledge").json() == {"acknowledged_until": None}
 
@@ -778,6 +774,24 @@ def test_api_alert_routes(app_bundle):
         w = client.get("/widget")
         assert w.status_code == 200 and "text/html" in w.headers["content-type"]
         assert "/api/alert-state" in w.text
+
+
+def test_alert_state_is_isolated_between_apps(app_bundle):
+    first_app, store, auth_store = app_bundle
+    second_app = create_app(
+        store=store, settings=first_app.state.settings, start_poller=False, auth_store=auth_store,
+    )
+    _, token, ids = _user_with_accounts(app_bundle, [{}])
+
+    with client_for(first_app, token) as first:
+        with client_for(second_app, token) as second:
+            _make_red(first_app.state.alert_monitor, ids[0])
+            assert first.get("/api/alert-state").json()["active_level"] == "red"
+            second_state = second.get("/api/alert-state").json()
+            assert second_state["devices"] == [] and second_state["active_level"] == "none"
+            assert first.post("/api/alert/snooze").json()["snoozed_until"] is not None
+            assert second.get("/api/alert-state").json()["snoozed"] is False
+        assert first.get("/api/alert-state").json()["snoozed"] is True
 
 
 def test_api_alert_state_requires_login(app_bundle):
@@ -817,7 +831,7 @@ def two_alert_users(app_bundle):
             user, token = await make_user(auth_store, f"{name}@example.com")
             account = await store.create_account(email=f"{name}-sock@example.com", user_id=user["id"])
             for i in range(2):
-                ALERTS.observe(account["id"], name, now_reading(i, 80), 90, 86, time.time())
+                app.state.alert_monitor.observe(account["id"], name, now_reading(i, 80), 90, 86, time.time())
             users.append((token, account["id"]))
         return users
 
@@ -831,7 +845,7 @@ def test_api_snooze_is_user_scoped_and_other_users_polls_cannot_cancel_it(two_al
         assert bob.get("/api/alert-state").json()["active_level"] == "red"
         # A poll with no alert in Bob's scope must not clear Alice's snooze.
         for i in (2, 3):
-            ALERTS.observe(bob_account, "bob", now_reading(i, 97), 90, 86, time.time())
+            app.state.alert_monitor.observe(bob_account, "bob", now_reading(i, 97), 90, 86, time.time())
         assert bob.get("/api/alert-state").json()["level"] == "none"
         s = alice.get("/api/alert-state").json()
         assert s["snoozed"] is True and s["active_level"] == "none"
@@ -844,7 +858,7 @@ def test_api_acknowledge_is_user_scoped(two_alert_users):
         b = bob.get("/api/alert-state").json()
         assert b["active_level"] == "red" and b["acknowledged"] is False
         for i in (2, 3):
-            ALERTS.observe(bob_account, "bob", now_reading(i, 97), 90, 86, time.time())
+            app.state.alert_monitor.observe(bob_account, "bob", now_reading(i, 97), 90, 86, time.time())
         assert bob.get("/api/alert-state").json()["level"] == "none"
         s = alice.get("/api/alert-state").json()
         assert s["acknowledged"] is True and s["active_level"] == "none" and s["level"] == "red"
@@ -870,13 +884,9 @@ def desktop_app(app_bundle, tmp_path):
     return app
 
 
-@pytest.mark.parametrize("desktop,backend,expected", [
-    (True, None, False), (True, "https://dashboard.example", True),
-    (False, "https://dashboard.example", False),
-])
-def test_alert_routes_report_remote_mode_from_desktop_configuration(desktop_app, tmp_path, desktop, backend, expected):
+@pytest.mark.parametrize("desktop", [True, False])
+def test_alert_routes_report_unlinked_state_without_remote_mode(desktop_app, desktop):
     desktop_app.state.settings.desktop_mode = desktop
-    (tmp_path / "desktop-config.json").write_text(json.dumps({"backend": backend}))
     if desktop:
         token = None
     else:
@@ -887,9 +897,10 @@ def test_alert_routes_report_remote_mode_from_desktop_configuration(desktop_app,
         token = asyncio.run(setup())
     with client_for(desktop_app, token) as client:
         s = client.get("/api/alert-state").json()
-        assert s["collecting"] is False and s["remote_mode"] is expected
+        assert s["collecting"] is False
+        assert "remote_mode" not in s
         s = client.post("/api/alert/test", json={"level": "red"}).json()
-        assert s["remote_mode"] is expected
+        assert "remote_mode" not in s
 
 
 @pytest.mark.parametrize("origin,expected", [
@@ -935,7 +946,9 @@ def test_desktop_origin_guard_cannot_snooze_from_another_site(desktop_app, origi
 @pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
 def test_desktop_origin_guard_covers_all_mutations(desktop_app, method):
     with client_for(desktop_app) as client:
-        assert client.request(method, "/desktop/reset", headers={"Origin": "https://evil.example"}).status_code == 403
+        assert client.request(
+            method, "/api/accounts/1/disconnect", headers={"Origin": "https://evil.example"}
+        ).status_code == 403
         assert client.get("/api/alert-state", headers={"Origin": "https://evil.example"}).status_code == 200
 
 
@@ -1013,10 +1026,11 @@ def test_configured_snooze_still_cancelled_by_escalation():
     (5, 9999, 299, 301),    # stored garbage clamped to 300
 ])
 def test_per_account_stale_timeout(interval, configured, not_stale_at, stale_at):
+    monitor = AlertMonitor()
     poller = Poller(_FakeStore({"alert_stale_seconds": configured}),
-                    read_once=None, interval_seconds=interval, account_id=7)  # type: ignore[arg-type]
+                    read_once=None, interval_seconds=interval, account_id=7, alert_monitor=monitor)  # type: ignore[arg-type]
     asyncio.run(poller._feed_alerts(now_reading(0, 97)))
-    tracker = ALERTS.trackers[(7, "AC1")]
+    tracker = monitor.trackers[(7, "AC1")]
     start = tracker.last_new_reading_mono
     assert not tracker.is_stale(start + not_stale_at)
     assert tracker.is_stale(start + stale_at)
@@ -1041,10 +1055,10 @@ def _user_with_accounts(app_bundle, prefs_list):
     return app, token, ids
 
 
-def _make_red(account_id):
+def _make_red(monitor: AlertMonitor, account_id: int) -> None:
     now = time.time()
     for i in range(2):
-        ALERTS.observe(account_id, "Baby", now_reading(i, 80), 90, 86, now)
+        monitor.observe(account_id, "Baby", now_reading(i, 80), 90, 86, now)
 
 
 def _epoch(iso: str) -> float:
@@ -1060,7 +1074,7 @@ def test_api_snooze_uses_shortest_configured_length(app_bundle, prefs_list, expe
     app, token, ids = _user_with_accounts(app_bundle, prefs_list)
     with client_for(app, token) as client:
         assert client.get("/api/alert-state").json()["snooze_seconds"] == expected
-        _make_red(ids[-1])
+        _make_red(app.state.alert_monitor, ids[-1])
         before = time.time()
         snooze = client.post("/api/alert/snooze").json()
         assert snooze["snooze_seconds"] == expected
@@ -1082,7 +1096,7 @@ def test_api_snooze_with_no_accounts_uses_default(app_bundle):
 def test_changing_setting_does_not_alter_running_snooze(app_bundle):
     app, token, ids = _user_with_accounts(app_bundle, [{"alert_snooze_seconds": 60}])
     with client_for(app, token) as client:
-        _make_red(ids[0])
+        _make_red(app.state.alert_monitor, ids[0])
         until = client.post("/api/alert/snooze").json()["snoozed_until"]
         client.patch(f"/api/accounts/{ids[0]}", json={"dashboard_preferences": {"alert_snooze_seconds": 5}})
         s = client.get("/api/alert-state").json()
@@ -1305,8 +1319,9 @@ def test_api_awake_event_is_user_scoped(two_alert_users):
     app, users = two_alert_users
     (alice_token, alice_id), (bob_token, _) = users
     now = time.time()
-    ALERTS.observe(alice_id, "alice", now_reading(10, 97, sleep_state="8"), 90, 86, now, awake_chime=True)
-    ALERTS.observe(alice_id, "alice", now_reading(11, 97, sleep_state="1"), 90, 86, now, awake_chime=True)
+    monitor = app.state.alert_monitor
+    monitor.observe(alice_id, "alice", now_reading(10, 97, sleep_state="8"), 90, 86, now, awake_chime=True)
+    monitor.observe(alice_id, "alice", now_reading(11, 97, sleep_state="1"), 90, 86, now, awake_chime=True)
     with client_for(app, alice_token) as client:
         assert isinstance(client.get("/api/alert-state").json()["awake_event_id"], int)
     with client_for(app, bob_token) as client:
@@ -1318,28 +1333,31 @@ def test_api_awake_event_is_user_scoped(two_alert_users):
     ({"awake_chime": "true"}, False), ({"awake_chime": 1}, False),
 ])
 def test_poller_passes_awake_chime(monkeypatch, prefs, expected):
+    monitor = AlertMonitor()
     seen = {}
-    real = ALERTS.observe
+    real = monitor.observe
 
     def spy(*a, **kw):
         seen.update(kw)
         return real(*a, **kw)
 
-    monkeypatch.setattr(ALERTS, "observe", spy)
-    poller = Poller(_FakeStore(prefs), read_once=None, interval_seconds=5, account_id=7)  # type: ignore[arg-type]
+    monkeypatch.setattr(monitor, "observe", spy)
+    poller = Poller(_FakeStore(prefs), read_once=None, interval_seconds=5, account_id=7, alert_monitor=monitor)  # type: ignore[arg-type]
     asyncio.run(poller._feed_alerts(now_reading(0, 95)))
     assert seen["awake_chime"] is expected
 
 
 def test_poller_awake_failure_still_alerts(monkeypatch):
+    monitor = AlertMonitor()
+
     def boom(*a, **kw):
         raise RuntimeError("awake bug")
 
     monkeypatch.setattr(DeviceAlertTracker, "awake_transition", boom)
-    poller = Poller(_FakeStore({"awake_chime": True}), read_once=None, interval_seconds=10, account_id=7)  # type: ignore[arg-type]
+    poller = Poller(_FakeStore({"awake_chime": True}), read_once=None, interval_seconds=10, account_id=7, alert_monitor=monitor)  # type: ignore[arg-type]
     for i in range(2):
         asyncio.run(poller._feed_alerts(now_reading(i, 80, sleep_state="1")))
-    assert ALERTS.state(1, [7], True, time.time())["active_level"] == "red"
+    assert monitor.state(1, [7], True, time.time())["active_level"] == "red"
 
 
 # ---- reliability audit regressions -----------------------------------------

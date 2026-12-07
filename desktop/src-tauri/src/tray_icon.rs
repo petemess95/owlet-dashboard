@@ -309,7 +309,9 @@ mod tests {
                            "signal_lost": false, "sock_reporting": true, "charging": false });
         let s = json!({ "level": "red", "active_level": "red", "collecting": true });
         assert_eq!(icon_choice(&s, Some(&test)), IconChoice::Number { value: 84, tier: Tier::Red });
-        assert!(crate::tray::tooltip_for(&s, Some(&test)).contains("84%"));
+        let state = crate::alert_loop::AlertState::from_json(&s);
+        let device = crate::alert_loop::DeviceAlertState::from_json(&test);
+        assert!(crate::tray::tooltip_for(&state, Some(&device)).contains("84%"));
     }
 
     #[test]

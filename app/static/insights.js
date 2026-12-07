@@ -23,6 +23,15 @@
     return { low: at(0.05), high: at(0.95), n: values.length };
   }
 
+  function nightWindowFrom(prefs) {
+    const toMin = (value, fallback) => {
+      const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(value || '');
+      return m ? Number(m[1]) * 60 + Number(m[2]) : fallback;
+    };
+    const win = { start: toMin(prefs.night_start, 19 * 60), end: toMin(prefs.night_end, 7 * 60) };
+    return win.start > win.end ? win : { start: 19 * 60, end: 7 * 60 }; // night must cross midnight
+  }
+
   /* Consecutive-state sessions from 5m rollups within [start, end). */
   function sessions(rollups, start, end) {
     const inWindow = rollups.filter(row => {
@@ -100,7 +109,7 @@
   }
 
   window.OwletInsights = {
-    BUCKET_SEC, isAsleep, isAwake, baselineBand, sessions, wakeUps,
+    BUCKET_SEC, isAsleep, isAwake, baselineBand, nightWindowFrom, sessions, wakeUps,
     bedtime, typicalBedtimeMinutes, batteryProjection
   };
 })();

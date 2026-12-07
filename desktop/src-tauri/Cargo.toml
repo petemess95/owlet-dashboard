@@ -1,6 +1,6 @@
 [package]
 name = "owlet-dashboard-desktop"
-version = "0.2.2"
+version = "0.3.0"
 description = "Unofficial Owlet sock history dashboard - desktop shell"
 edition = "2021"
 
@@ -15,6 +15,7 @@ tauri-plugin-window-state = "2"
 # Closing hides to the tray, so a second launch must surface the first copy
 # instead of starting another tray icon, widget and alarm thread.
 tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
