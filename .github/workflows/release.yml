@@ -161,10 +161,9 @@ jobs:
           ## Desktop app (Windows)
 
           Download **Owlet-Dashboard-${{ steps.version.outputs.version }}-windows-setup.exe** below
-          and run it. Choose "Collect on this PC" (no sign-in; the server listens on 127.0.0.1
-          only) or connect it to your own server. Note: when collecting on this PC, readings are
-          only collected **while the app is running**; for gapless 24/7 history run the Docker
-          version and use the desktop app as a viewer.
+          and run it. It collects on this PC (no sign-in; the server listens on 127.0.0.1
+          only). Readings are only collected **while the app is running**; for gapless
+          24/7 history run the Docker version instead and open it in a browser.
 
           ## Docker Image
 
