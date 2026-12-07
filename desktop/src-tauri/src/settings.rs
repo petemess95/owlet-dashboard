@@ -10,62 +10,54 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 pub(crate) const FILE_NAME: &str = "desktop-settings.json";
 const MAX_ID_LEN: usize = 256;
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Settings {
-    pub(crate) flash_target: String,
-    pub(crate) alarm_sound: String,
-    pub(crate) alarm_device: String,
-    pub(crate) unmute_on_red: bool,
-    pub(crate) alarm_volume: u8,
-    pub(crate) hotkey_snooze: Option<String>,
-    pub(crate) hotkey_acknowledge: Option<String>,
-    pub(crate) hotkey_widget: Option<String>,
-    pub(crate) hotkey_click_through: Option<String>,
-    pub(crate) controller_mode: String,
-    pub(crate) controller_buttons: Option<u16>,
-    pub(crate) autostart: bool,
-    pub(crate) keep_awake: bool,
-    pub(crate) game_mode: String,
-    pub(crate) capture_exclusion: bool,
-    pub(crate) widget_size: String,
-    pub(crate) widget_opacity: u8,
-    pub(crate) first_run_test_done: bool,
-    pub(crate) disconnect_notice_minutes: u8,
+// Declaration order also controls which validation error a patch reports first.
+macro_rules! define_settings {
+    ($($field:ident: $type:ty = $default:expr,)+) => {
+        #[derive(Clone, Debug, PartialEq, Serialize)]
+        pub(crate) struct Settings {
+            $(pub(crate) $field: $type,)+
+        }
+
+        impl Default for Settings {
+            fn default() -> Self {
+                Self { $($field: $default,)+ }
+            }
+        }
+
+        const KEYS: &[&str] = &[$(stringify!($field),)+];
+    };
 }
 
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            flash_target: "secondary".into(),
-            alarm_sound: "beep".into(),
-            alarm_device: "default".into(),
-            unmute_on_red: true,
-            alarm_volume: 60,
-            hotkey_snooze: None,
-            hotkey_acknowledge: None,
-            hotkey_widget: None,
-            hotkey_click_through: None,
-            controller_mode: "off".into(),
-            controller_buttons: None,
-            autostart: false,
-            keep_awake: true,
-            game_mode: "auto".into(),
-            capture_exclusion: false,
-            widget_size: "compact".into(),
-            widget_opacity: 100,
-            first_run_test_done: false,
-            disconnect_notice_minutes: 0,
-        }
-    }
+define_settings! {
+    flash_target: String = "secondary".into(),
+    alarm_sound: String = "beep".into(),
+    alarm_device: String = "default".into(),
+    unmute_on_red: bool = true,
+    alarm_volume: u8 = 60,
+    hotkey_snooze: Option<String> = None,
+    hotkey_acknowledge: Option<String> = None,
+    hotkey_widget: Option<String> = None,
+    hotkey_click_through: Option<String> = None,
+    controller_mode: String = "off".into(),
+    controller_buttons: Option<u16> = None,
+    autostart: bool = false,
+    keep_awake: bool = true,
+    game_mode: String = "auto".into(),
+    capture_exclusion: bool = false,
+    widget_size: String = "compact".into(),
+    widget_opacity: u8 = 100,
+    first_run_test_done: bool = false,
+    disconnect_notice_minutes: u8 = 0,
 }
 
 /// A rejected patch: the offending key (empty for I/O errors) and why.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct SettingsError {
     pub(crate) field: String,
     pub(crate) message: String,
@@ -77,31 +69,9 @@ impl SettingsError {
     }
 
     pub(crate) fn to_json(&self) -> Value {
-        json!({ "error": { "field": self.field, "message": self.message } })
+        json!({ "error": self })
     }
 }
-
-const KEYS: [&str; 19] = [
-    "flash_target",
-    "alarm_sound",
-    "alarm_device",
-    "unmute_on_red",
-    "alarm_volume",
-    "hotkey_snooze",
-    "hotkey_acknowledge",
-    "hotkey_widget",
-    "hotkey_click_through",
-    "controller_mode",
-    "controller_buttons",
-    "autostart",
-    "keep_awake",
-    "game_mode",
-    "capture_exclusion",
-    "widget_size",
-    "widget_opacity",
-    "first_run_test_done",
-    "disconnect_notice_minutes",
-];
 
 fn want_bool(field: &str, v: &Value) -> Result<bool, SettingsError> {
     v.as_bool().ok_or_else(|| SettingsError::new(field, "must be true or false"))
@@ -216,27 +186,7 @@ impl Settings {
     }
 
     pub(crate) fn to_json(&self) -> Value {
-        json!({
-            "flash_target": self.flash_target,
-            "alarm_sound": self.alarm_sound,
-            "alarm_device": self.alarm_device,
-            "unmute_on_red": self.unmute_on_red,
-            "alarm_volume": self.alarm_volume,
-            "hotkey_snooze": self.hotkey_snooze,
-            "hotkey_acknowledge": self.hotkey_acknowledge,
-            "hotkey_widget": self.hotkey_widget,
-            "hotkey_click_through": self.hotkey_click_through,
-            "controller_mode": self.controller_mode,
-            "controller_buttons": self.controller_buttons,
-            "autostart": self.autostart,
-            "keep_awake": self.keep_awake,
-            "game_mode": self.game_mode,
-            "capture_exclusion": self.capture_exclusion,
-            "widget_size": self.widget_size,
-            "widget_opacity": self.widget_opacity,
-            "first_run_test_done": self.first_run_test_done,
-            "disconnect_notice_minutes": self.disconnect_notice_minutes,
-        })
+        serde_json::to_value(self).expect("settings fields are JSON-compatible")
     }
 }
 
@@ -250,7 +200,7 @@ pub(crate) fn validate_patch(current: &Settings, patch: &Value) -> Result<Settin
         return Err(SettingsError::new(bad, "unknown setting"));
     }
     let mut next = current.clone();
-    for key in KEYS {
+    for &key in KEYS {
         if let Some(v) = obj.get(key) {
             next.set_field(key, v)?;
         }
@@ -276,13 +226,10 @@ pub(crate) fn parse_lenient(text: &str) -> (Settings, Vec<String>) {
             return (s, notes);
         }
     };
-    for key in KEYS {
+    for &key in KEYS {
         if let Some(v) = obj.get(key) {
-            // Set on a copy so a bad value cannot half-apply.
-            let mut trial = s.clone();
-            match trial.set_field(key, v) {
-                Ok(()) => s = trial,
-                Err(err) => notes.push(format!("{key}: {}; using default", err.message)),
+            if let Err(err) = s.set_field(key, v) {
+                notes.push(format!("{key}: {}; using default", err.message));
             }
         }
     }
@@ -427,25 +374,35 @@ mod tests {
 
     #[test]
     fn defaults_match_contract() {
-        let j = Settings::default().to_json();
-        assert_eq!(j["flash_target"], "secondary");
-        assert_eq!(j["alarm_sound"], "beep");
-        assert_eq!(j["alarm_device"], "default");
-        assert_eq!(j["unmute_on_red"], true);
-        assert_eq!(j["alarm_volume"], 60);
-        for k in ["hotkey_snooze", "hotkey_acknowledge", "hotkey_widget", "hotkey_click_through", "controller_buttons"] {
-            assert!(j[k].is_null(), "{k}");
-        }
-        assert_eq!(j["controller_mode"], "off");
-        assert_eq!(j["autostart"], false);
-        assert_eq!(j["keep_awake"], true);
-        assert_eq!(j["game_mode"], "auto");
-        assert_eq!(j["capture_exclusion"], false);
-        assert_eq!(j["widget_size"], "compact");
-        assert_eq!(j["widget_opacity"], 100);
-        assert_eq!(j["first_run_test_done"], false);
-        assert_eq!(j["disconnect_notice_minutes"], 0);
-        assert_eq!(j.as_object().unwrap().len(), KEYS.len());
+        let expected = json!({
+            "flash_target": "secondary",
+            "alarm_sound": "beep",
+            "alarm_device": "default",
+            "unmute_on_red": true,
+            "alarm_volume": 60,
+            "hotkey_snooze": null,
+            "hotkey_acknowledge": null,
+            "hotkey_widget": null,
+            "hotkey_click_through": null,
+            "controller_mode": "off",
+            "controller_buttons": null,
+            "autostart": false,
+            "keep_awake": true,
+            "game_mode": "auto",
+            "capture_exclusion": false,
+            "widget_size": "compact",
+            "widget_opacity": 100,
+            "first_run_test_done": false,
+            "disconnect_notice_minutes": 0,
+        });
+        let settings = Settings::default();
+        assert_eq!(settings.to_json(), expected);
+
+        let dir = temp_dir("contract");
+        save_to(&dir, &settings).unwrap();
+        let saved = fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&saved).unwrap(), expected);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -484,6 +441,68 @@ mod tests {
         assert!(!s.keep_awake);
         assert_eq!(notes.len(), 1);
         assert!(notes[0].starts_with("alarm_volume"));
+    }
+
+    #[test]
+    fn load_keeps_all_valid_values_with_invalid_and_unknown_keys() {
+        let dir = temp_dir("load-partial");
+        fs::write(
+            dir.join(FILE_NAME),
+            r#"{
+                "flash_target": "monitor-2",
+                "alarm_sound": "pulse",
+                "alarm_device": "speakers",
+                "unmute_on_red": false,
+                "alarm_volume": 5,
+                "hotkey_snooze": "Ctrl+F9",
+                "hotkey_acknowledge": "Ctrl+F10",
+                "hotkey_widget": "Ctrl+F11",
+                "hotkey_click_through": "Ctrl+F12",
+                "controller_mode": "chosen",
+                "controller_buttons": 4096,
+                "autostart": true,
+                "keep_awake": false,
+                "game_mode": "never",
+                "capture_exclusion": true,
+                "widget_size": "expanded",
+                "widget_opacity": 65,
+                "first_run_test_done": true,
+                "disconnect_notice_minutes": 15,
+                "future_setting": {"enabled": true}
+            }"#,
+        )
+        .unwrap();
+        let logged = std::cell::RefCell::new(Vec::new());
+        let settings = load_from(&dir, &|message| logged.borrow_mut().push(message.to_string()));
+        assert_eq!(
+            settings,
+            Settings {
+                flash_target: "monitor-2".into(),
+                alarm_sound: "pulse".into(),
+                alarm_device: "speakers".into(),
+                unmute_on_red: false,
+                alarm_volume: Settings::default().alarm_volume,
+                hotkey_snooze: Some("Ctrl+F9".into()),
+                hotkey_acknowledge: Some("Ctrl+F10".into()),
+                hotkey_widget: Some("Ctrl+F11".into()),
+                hotkey_click_through: Some("Ctrl+F12".into()),
+                controller_mode: "chosen".into(),
+                controller_buttons: Some(4096),
+                autostart: true,
+                keep_awake: false,
+                game_mode: "never".into(),
+                capture_exclusion: true,
+                widget_size: "expanded".into(),
+                widget_opacity: 65,
+                first_run_test_done: true,
+                disconnect_notice_minutes: 15,
+            }
+        );
+        assert_eq!(
+            *logged.borrow(),
+            ["settings: alarm_volume: must be between 20 and 100; using default"]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

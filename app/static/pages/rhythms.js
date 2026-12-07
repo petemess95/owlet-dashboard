@@ -1,4 +1,5 @@
 
+    const { fetchJson, scopeQuery, startReport } = window.owletRuntime;
     const BUCKET_MIN = 30;
     const BUCKET_SEC = BUCKET_MIN * 60;
     const COLS = 48;
@@ -95,7 +96,7 @@
         const cells = day.cells.map((row, col) => {
           const focus = encodeURIComponent(new Date(day.date.getTime() + col * BUCKET_SEC * 1000).toISOString());
           const label = labelOf ? `&label=${encodeURIComponent(labelOf(day, col, row))}` : '';
-          return `<td class="cell"><a href="/data?focus=${focus}&span=120${label}" style="display:block;height:100%"><i style="background:${colorOf(row)}" title="${titleOf(day, col, row)}"></i></a></td>`;
+          return `<td class="cell"><a href="/?focus=${focus}&span=120${label}" style="display:block;height:100%"><i style="background:${colorOf(row)}" title="${titleOf(day, col, row)}"></i></a></td>`;
         }).join('');
         const label = day.date.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
         return `<tr><td class="day">${label}</td>${cells}</tr>` + ribbonRow(day, ivs);
@@ -169,14 +170,6 @@
       if (weeks < 6) return ` At ${weeks} week${weeks === 1 ? '' : 's'} old, a clear day-night rhythm usually hasn't emerged yet — it typically begins around 6 weeks.`;
       if (weeks <= 16) return ` At ${weeks} weeks ${baby()} is right in the 6–16 week window when the body clock switches on and night sleep consolidates fastest.`;
       return ` At ${months} month${months === 1 ? '' : 's'}, a consolidated night is typical — steadier and higher is better.`;
-    }
-    function nightWindowFrom(prefs) {
-      const toMin = (value, fallback) => {
-        const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(value || '');
-        return m ? Number(m[1]) * 60 + Number(m[2]) : fallback;
-      };
-      const win = { start: toMin(prefs.night_start, 19 * 60), end: toMin(prefs.night_end, 7 * 60) };
-      return win.start > win.end ? win : { start: 19 * 60, end: 7 * 60 }; // night must cross midnight
     }
     function nightOf(t) {
       const d = new Date(t);
@@ -568,33 +561,6 @@
         <p>${note}</p></div>`);
     }
 
-    // ----- #4: O₂ challenge ledger ------------------------------------------------
-    function renderChallengeLedger(items) {
-      if (!items.length) return '';
-      const list = [...items].sort((a, b) => Date.parse(a.start_time) - Date.parse(b.start_time)).slice(-8);
-      const maxDur = Math.max(...list.map(c => (c.summary && c.summary.duration_seconds) || 0), 1);
-      const rows = list.map(c => {
-        const s = c.summary || {}, cmp = c.comparison || {};
-        const dur = s.duration_seconds || 0;
-        const date = new Date(c.start_time).toLocaleDateString([], { month: 'short', day: 'numeric' });
-        const delta = cmp.avg_oxygen_delta;
-        const badge = delta == null || Math.abs(delta) < 0.05 ? ''
-          : ` <em class="${delta >= 0 ? 'up' : 'down'}">${delta > 0 ? '↑' : '↓'}${Math.abs(delta).toFixed(1)}</em>`;
-        const meta = [fmtDur(dur)];
-        if (s.avg_oxygen_saturation != null) meta.push(`avg ${s.avg_oxygen_saturation.toFixed(1)}%`);
-        if (s.min_oxygen_saturation != null) meta.push(`low ${Math.round(s.min_oxygen_saturation)}%`);
-        return `<div class="ledger-row">
-          <span class="ledger-date">${date}${c.active ? ' · live' : ''}</span>
-          <span class="ledger-track"><i style="width:${Math.max(4, (dur / maxDur) * 100).toFixed(1)}%"></i></span>
-          <span class="ledger-meta">${meta.join(' · ')}${badge}</span>
-        </div>`;
-      }).join('');
-      return section('O₂ challenge ledger',
-        `<div class="tile card"><h3>Each trial, oldest to newest</h3>
-        <div class="ledger">${rows}</div>
-        <p>Bar length is how long the trial ran. The arrow compares its average SpO₂ against the equivalent stretch just before it — trials getting longer and holding higher is the weaning story.</p></div>`);
-    }
-
     // ----- pattern analysis (tiles) ---------------------------------------------
     function nightlyAnalysis(days) {
       // For each configured night (start on day N -> end on day N+1):
@@ -688,73 +654,33 @@
       return section(heading, caveat + `<div class="tiles">${tiles.join('')}</div>`);
     }
 
-    let bootRetryMs = 5000, bootTimer = null;
-    async function fetchJson(url) {
-      const res = await fetch(url);
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      return res.json();
-    }
-
-    // The device list decides which sock's rollups to fetch. Never fall back
-    // to an unscoped request: on a two-sock account that mixes both socks.
-    async function fetchDevices(url) {
-      let wait = 500;
-      for (let attempt = 1; ; attempt++) {
-        try { return await fetchJson(url); }
-        catch (error) {
-          if (attempt >= 3) { const e = new Error('devices'); e.devices = true; throw e; }
-          await new Promise(resolve => setTimeout(resolve, wait));
-          wait *= 2;
-        }
-      }
-    }
-
     async function boot() {
-      let rollups = [], rollups5 = [], careEvents = [], challenges = [], deviceName = null;
-      try {
-        const accounts = await fetchJson('/api/accounts');
-        const list = accounts.accounts || [];
-        const account = window.owletActiveAccount ? window.owletActiveAccount(list) : list[0];
-        const accountId = account ? account.id : null;
-        const devUrl = accountId != null
-          ? `/api/devices?account=${encodeURIComponent(String(accountId))}`
-          : '/api/devices';
-        const devices = await fetchDevices(devUrl);
-        const devList = devices.devices || [];
-        const storedSerial = localStorage.getItem('owletSelectedDeviceSerial');
-        const chosenDev = (storedSerial && devList.find(d => d.serial === storedSerial)) || devList[0];
-        const deviceSerial = chosenDev ? chosenDev.serial : null;
-        const scopeQ = window.owletScopeParams ? window.owletScopeParams(accountId, deviceSerial) : '';
-        const accQ = window.owletScopeParams ? window.owletScopeParams(accountId, null) : '';
-        const [r30, r5, ev, ch] = await Promise.all([
+      const { rollups, rollups5, careEvents, deviceName } = await startReport(async ({ account }) => {
+        const scopeQ = scopeQuery();
+        const accQ = scopeQuery({ withDevice: false });
+        const [r30, r5, ev] = await Promise.all([
           fetchJson(`/api/rollups?bucket=30m&hours=336&limit=100000${scopeQ}`),
-          fetch(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQ}`).then(r => r.json()).catch(() => ({})),
-          fetch(`/api/events?hours=336&limit=2000${accQ}`).then(r => r.json()).catch(() => ({})),
-          fetch(`/api/oxygen-challenges?hours=336&limit=100${scopeQ}`).then(r => r.json()).catch(() => ({}))
+          fetchJson(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQ}`).catch(() => ({})),
+          fetchJson(`/api/events?hours=336&limit=2000${accQ}`).catch(() => ({}))
         ]);
-        rollups = r30.rollups || [];
-        rollups5 = r5.rollups || [];
-        careEvents = (ev.events || []).map(e => ({ ...e, t: Date.parse(e.at) }));
-        challenges = ch.items || [];
         const prefs = (account && account.dashboard_preferences) || {};
         O2 = window.owletO2(prefs);
-        deviceName = prefs.baby_name || null;
+        const deviceName = prefs.baby_name || null;
         BABY = deviceName;
-        NIGHT = nightWindowFrom(prefs);
+        NIGHT = window.OwletInsights.nightWindowFrom(prefs);
         BIRTH = prefs.birth_date || null;
         FEEDS = prefs.feed_tracking !== false;
-      } catch (error) {
+        return {
+          rollups: r30.rollups || [],
+          rollups5: r5.rollups || [],
+          careEvents: (ev.events || []).map(e => ({ ...e, t: Date.parse(e.at) })),
+          deviceName
+        };
+      }, error => {
         el('content').innerHTML = error && error.devices
           ? '<div class="empty">Couldn’t load devices. Retrying…</div>'
           : '<div class="empty">Could not load readings — is the collector running? Retrying…</div>';
-        if (bootTimer) clearTimeout(bootTimer);
-        const wait = bootRetryMs;
-        bootRetryMs = Math.min(30000, bootRetryMs * 2);
-        bootTimer = setTimeout(boot, wait);
-        return;
-      }
-      bootRetryMs = 5000;
-      bootTimer = null;
+      }, 3);
       el('title').innerHTML = deviceName ? `The shape of <em>${esc(deviceName)}’s</em> days` : 'The shape of the days';
       const days = dayGrid(rollups);
       if (!days.length) {
@@ -776,7 +702,6 @@
         renderO2Report(rollups5, o2iv),
         renderFeedRhythm(careEvents),
         renderFeedResponse(rollups5, careEvents),
-        renderChallengeLedger(challenges),
       ].join('');
     }
     boot();

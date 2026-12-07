@@ -5,6 +5,7 @@ const { resolve } = require('node:path');
 const { test } = require('node:test');
 const vm = require('node:vm');
 
+const runtime = readFileSync(resolve(__dirname, '..', 'app/static/pages/runtime.js'), 'utf8');
 const source = readFileSync(resolve(__dirname, '..', 'app/static/pages/night.js'), 'utf8');
 
 function load(now) {
@@ -19,6 +20,7 @@ function load(now) {
       static now() { return now; }
     },
   };
+  vm.runInNewContext(runtime, ctx);
   vm.runInNewContext(source, ctx);
   return ctx;
 }

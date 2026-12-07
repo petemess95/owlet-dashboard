@@ -1,8 +1,12 @@
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 
+import aiosqlite
 import pytest
 
+from app.alerts import AlertMonitor
 from app.auth_store import AuthStore
 from app.config import Settings
 from app.main import create_app
@@ -28,6 +32,7 @@ async def _seed_reading(
     *,
     hr=120,
     spo2=96,
+    battery=100,
     sleep_state=1,
     skin_temp=32,
     device_serial="AC123",
@@ -40,7 +45,7 @@ async def _seed_reading(
                 "oxygen_saturation": spo2,
                 "sleep_state": sleep_state,
                 "last_updated": timestamp,
-                "battery": 100,
+                "battery": battery,
                 "skin_temperature": skin_temp,
             },
             device_serial,
@@ -120,7 +125,10 @@ async def test_account_api_is_public_metadata_only_and_scopes_data(tmp_path):
                 "display_name": "Second profile",
                 "dashboard_preferences": {
                     "chart_visibility": {"heartRate": True},
-                    "chart_settings": {"window": "72", "smoothing": "15", "challenge_bands": False},
+                    "chart_settings": {
+                        "window": "72", "smoothing": "15", "sleep_ballpark": True,
+                        "challenge_bands": False, "sleep_highlight": True,
+                    },
                     "secret": "ignored",
                 },
             },
@@ -132,7 +140,9 @@ async def test_account_api_is_public_metadata_only_and_scopes_data(tmp_path):
     assert second_payload["has_refresh_token"] is True
     assert updated["display_name"] == "Second profile"
     assert updated["dashboard_preferences"]["chart_visibility"] == {"heartRate": True}
-    assert updated["dashboard_preferences"]["chart_settings"]["window"] == "72"
+    assert updated["dashboard_preferences"]["chart_settings"] == {
+        "window": "72", "smoothing": "15", "sleep_ballpark": True,
+    }
     assert "secret" not in updated["dashboard_preferences"]
     assert "refresh_token" not in second_payload
     assert "api_token" not in second_payload
@@ -215,7 +225,9 @@ async def test_sock_disconnected_nonzero_vitals_are_treated_as_offline(tmp_path)
     assert summary["offline_count"] == 1
     assert summary["heart_rate"]["avg"] == 125
     assert summary["oxygen_saturation"]["avg"] == 97.5
+    assert summary["battery"]["avg"] == pytest.approx((100 + 95 + 100) / 3, abs=0.01)
     assert rollups["rollups"][0]["offline_samples"] == 1
+    assert rollups["rollups"][0]["avg_battery"] == pytest.approx((100 + 95 + 100) / 3, abs=0.01)
 
 
 @pytest.mark.asyncio
@@ -241,187 +253,37 @@ async def test_account_preferences_ignore_nonfinite_numbers_and_booleans(app_bun
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("payload", "detail"), [
-    ({}, "start_time is required"),
-    ({"start_time": None}, "start_time is required"),
-    ({"start_time": ""}, "start_time is required"),
-    ({"start_time": "   "}, "start_time is required"),
-    ({"start_time": "not a date"}, "Invalid start_time"),
-    ({"start_time": "2026-07-02T10:00:00Z", "end_time": "not a date"}, "Invalid end_time"),
-    ({"start_time": "2026-07-02T10:00:00Z", "end_time": "   "}, "end_time is required"),
-    (
-        {"start_time": "2026-07-02T10:00:00Z", "end_time": "2026-07-02T09:00:00Z"},
-        "end_time must not be before start_time",
-    ),
-])
-async def test_create_oxygen_challenge_rejects_invalid_times(app_bundle, payload, detail):
+@pytest.mark.parametrize("has_challenge", [True, False], ids=["legacy-closed", "no-challenges"])
+async def test_historical_challenge_statistics(app_bundle, has_challenge):
     app, store, auth = app_bundle
     user, session = await make_user(auth, "owner@example.test")
-    await store.create_account(email="sock@example.test", user_id=user["id"])
+    account_id = (await store.create_account(email="sock@example.test", user_id=user["id"]))["id"]
+    await _seed_reading(store, "2026-07-02T00:00:00Z", spo2=97, account_id=account_id)
+    await _seed_reading(store, "2026-07-02T01:00:00Z", spo2=89, battery=70, account_id=account_id)
+    await _seed_reading(store, "2026-07-02T02:00:00Z", spo2=99, account_id=account_id)
+    if has_challenge:
+        async with aiosqlite.connect(store.db_path) as db:
+            await db.execute(
+                "INSERT INTO oxygen_challenges (account_id, start_time, end_time) VALUES (?, ?, ?)",
+                (account_id, "2026-07-02T00:30:00+00:00", "2026-07-02T01:30:00+00:00"),
+            )
+            await db.commit()
 
     with client_for(app, session) as client:
-        response = client.post("/api/oxygen-challenges", json=payload)
-        assert response.status_code == 400
-        assert response.json()["detail"] == detail
-        assert client.get("/api/oxygen-challenges").json()["total"] == 0
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("payload", "detail"), [
-    ({"start_time": "not a date"}, "Invalid start_time"),
-    ({"end_time": "not a date"}, "Invalid end_time"),
-    ({"start_time": "   "}, "start_time is required"),
-    ({"end_time": "   "}, "end_time is required"),
-    ({"end_time": "2026-07-02T09:00:00Z"}, "end_time must not be before start_time"),
-    ({"start_time": "2026-07-02T12:00:00Z"}, "end_time must not be before start_time"),
-])
-async def test_update_oxygen_challenge_rejects_invalid_effective_times(app_bundle, payload, detail):
-    app, store, auth = app_bundle
-    user, session = await make_user(auth, "owner@example.test")
-    account = await store.create_account(email="sock@example.test", user_id=user["id"])
-    challenge = await store.create_oxygen_challenge(
-        start_time="2026-07-02T10:00:00Z", end_time="2026-07-02T11:00:00Z",
-        account_id=account["id"],
-    )
-
-    with client_for(app, session) as client:
-        path = f"/api/oxygen-challenges/{challenge['id']}"
-        response = client.patch(path, json=payload)
-        assert response.status_code == 400
-        assert response.json()["detail"] == detail
-        saved = client.get(path).json()
-        assert saved["start_time"] == challenge["start_time"]
-        assert saved["end_time"] == challenge["end_time"]
-        assert client.patch("/api/oxygen-challenges/999999", json=payload).status_code == 404
-
-
-@pytest.mark.asyncio
-async def test_oxygen_challenge_caps_text_and_allows_valid_time_updates(app_bundle):
-    app, store, auth = app_bundle
-    user, session = await make_user(auth, "owner@example.test")
-    await store.create_account(email="sock@example.test", user_id=user["id"])
-
-    with client_for(app, session) as client:
-        response = client.post("/api/oxygen-challenges", json={
-            "start_time": "2026-07-02T10:00:00+02:00",
-            "end_time": "2026-07-02T09:00:00Z",
-            "label": "L" * 100_000,
-            "notes": "N" * 100_000,
-        })
-        assert response.status_code == 200
-        created = response.json()
-        path = f"/api/oxygen-challenges/{created['id']}"
-        saved = client.get(path).json()
-        assert saved["label"] == "L" * 120
-        assert saved["notes"] == "N" * 2000
-        assert saved["start_time"] == "2026-07-02T08:00:00+00:00"   # stored in UTC
-
-        response = client.patch(path, json={
-            "start_time": "2026-07-02T12:00:00Z", "end_time": None,
-            "label": "l" * 100_000, "notes": "n" * 100_000,
-        })
-        assert response.status_code == 200
-        saved = client.get(path).json()
-        assert saved["label"] == "l" * 120
-        assert saved["notes"] == "n" * 2000
-        assert saved["end_time"] is None
-        assert saved["start_time"] == "2026-07-02T12:00:00+00:00"
-
-        # A zero-length challenge is valid.
-        assert client.patch(path, json={"end_time": saved["start_time"]}).status_code == 200
-        assert client.patch(path, json={"label": "Renamed"}).status_code == 200
-        assert client.get(path).json()["notes"] == "n" * 2000
-
-
-@pytest.mark.asyncio
-async def test_oxygen_challenges_are_stored_and_excluded_from_normal_stats(tmp_path):
-    db_path = tmp_path / "owlet.sqlite3"
-    store = ReadingStore(db_path)
-    await store.init()
-    await _seed_reading(store, "2026-07-02T00:00:00Z", hr=120, spo2=98, sleep_state=8, skin_temp=31)
-    await _seed_reading(store, "2026-07-02T00:30:00Z", hr=122, spo2=97, sleep_state=8, skin_temp=32)
-    await _seed_reading(store, "2026-07-02T01:00:00Z", hr=150, spo2=90, sleep_state=15, skin_temp=40)
-    await _seed_reading(store, "2026-07-02T01:30:00Z", hr=155, spo2=89, sleep_state=15, skin_temp=41)
-    await _seed_reading(store, "2026-07-02T02:00:00Z", hr=126, spo2=97, sleep_state=1, skin_temp=33)
-    auth = AuthStore(store.db_path)
-    user, session = await make_user(auth, "owner@example.test")
-    app = create_app(store=store, settings=_test_settings(), start_poller=False, auth_store=auth)
-
-    with client_for(app, session) as client:
-        created = client.post(
-            "/api/oxygen-challenges",
-            json={
-                "start_time": "2026-07-02T01:00:00+00:00",
-                "end_time": "2026-07-02T01:30:00+00:00",
-                "label": "Nap off oxygen",
-            },
-        ).json()
+        raw = client.get("/api/readings?hours=24&include_raw=true").json()
+        projected = client.get("/api/readings?hours=24").json()
         summary = client.get("/api/summary?hours=24").json()
         insights = client.get("/api/insights?hours=24").json()
-        detail = client.get(f"/api/oxygen-challenges/{created['id']}").json()
-        updated = client.patch(
-            f"/api/oxygen-challenges/{created['id']}",
-            json={
-                "start_time": "2026-07-02T00:55:00+00:00",
-                "end_time": "2026-07-02T01:35:00+00:00",
-                "label": "Edited oxygen challenge",
-                "notes": "Adjusted start/stop times",
-            },
-        ).json()
-        active_again = client.patch(
-            f"/api/oxygen-challenges/{created['id']}",
-            json={"end_time": None},
-        ).json()
-        deleted = client.delete(f"/api/oxygen-challenges/{created['id']}").json()
-        after_delete = client.get("/api/oxygen-challenges?hours=24").json()
+        rollups = client.get("/api/rollups?hours=24&bucket=hour").json()["rollups"]
 
-    assert created["label"] == "Nap off oxygen"
-    assert summary["challenge_count"] == 2
-    assert summary["oxygen_saturation"]["min"] == 97
-    assert summary["skin_temperature"]["avg"] == 32
-    assert summary["skin_temperature"]["max"] == 33
-    assert insights["breathing"]["low_oxygen_samples"] == 0
-    assert detail["summary"]["avg_oxygen_saturation"] == 89.5
-    assert detail["summary"]["low_oxygen_samples"] == 2
-    assert detail["comparison"]["avg_oxygen_delta"] == -7.5
-    assert len(detail["readings"]) == 2
-    assert updated["label"] == "Edited oxygen challenge"
-    assert updated["notes"] == "Adjusted start/stop times"
-    assert updated["start_time"].startswith("2026-07-02T00:55:00")
-    assert updated["end_time"].startswith("2026-07-02T01:35:00")
-    assert active_again["end_time"] is None
-    assert active_again["active"] is True
-    assert deleted == {"ok": True}
-    assert after_delete["total"] == 0
-
-
-@pytest.mark.asyncio
-async def test_oxygen_challenge_list_summaries_honor_device_filter(tmp_path):
-    db_path = tmp_path / "owlet.sqlite3"
-    store = ReadingStore(db_path)
-    await store.init()
-    await _seed_reading(store, "2026-07-02T01:00:00Z", hr=120, spo2=90, device_serial="AC123")
-    await _seed_reading(store, "2026-07-02T01:30:00Z", hr=122, spo2=92, device_serial="AC123")
-    await _seed_reading(store, "2026-07-02T01:00:00Z", hr=150, spo2=70, device_serial="AC999")
-    await _seed_reading(store, "2026-07-02T01:30:00Z", hr=152, spo2=72, device_serial="AC999")
-    auth = AuthStore(store.db_path)
-    user, session = await make_user(auth, "owner@example.test")
-    app = create_app(store=store, settings=_test_settings(), start_poller=False, auth_store=auth)
-
-    with client_for(app, session) as client:
-        client.post(
-            "/api/oxygen-challenges",
-            json={
-                "start_time": "2026-07-02T01:00:00+00:00",
-                "end_time": "2026-07-02T01:30:00+00:00",
-                "label": "Device-specific challenge",
-            },
-        )
-        ac123 = client.get("/api/oxygen-challenges?hours=24&device=AC123").json()
-        ac999 = client.get("/api/oxygen-challenges?hours=24&device=AC999").json()
-
-    assert ac123["items"][0]["summary"]["avg_oxygen_saturation"] == 91
-    assert ac999["items"][0]["summary"]["avg_oxygen_saturation"] == 71
+    assert [r["oxygen_saturation"] for r in raw] == [97, 89, 99]
+    assert [r["oxygen_saturation"] for r in projected] == [97, 89, 99]
+    assert summary["challenge_count"] == int(has_challenge)
+    assert summary["oxygen_saturation"]["avg"] == (98 if has_challenge else 95)
+    assert summary["battery"]["avg"] == 90
+    assert insights["breathing"]["low_oxygen_samples"] == int(not has_challenge)
+    assert min(bucket["min_oxygen_saturation"] for bucket in rollups) == (97 if has_challenge else 89)
+    assert min(bucket["avg_battery"] for bucket in rollups) == (100 if has_challenge else 70)
 
 
 @pytest.mark.asyncio
@@ -517,6 +379,75 @@ async def test_widget_endpoint_returns_compact_status_payload(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_widget_payload_matches_seeded_response_with_one_analysis_load(app_bundle, monkeypatch):
+    app, store, auth = app_bundle
+    user, session = await make_user(auth, "owner@example.test")
+    account_id = (await store.create_account(email="sock@example.test", user_id=user["id"]))["id"]
+
+    for timestamp, oxygen, extra in [
+        ("2025-07-02T00:00:00Z", 89, {"low_oxygen_alert": True}),
+        ("2025-07-02T02:00:00Z", 95, {}),
+        ("2025-07-02T02:05:00Z", 99, {}),
+        ("2025-07-02T02:10:00Z", 88, {"sock_off": True}),
+        ("2025-07-02T02:15:00Z", 85, {"battery_minutes": 51, "signal_strength": -48}),
+    ]:
+        reading = normalize_reading(
+            {"last_updated": timestamp, "oxygen_saturation": oxygen, "heart_rate": 120, "battery": 82, **extra},
+            "AC123",
+        )
+        await store.insert_reading(reading, account_id=account_id)
+
+    async with aiosqlite.connect(store.db_path) as db:
+        await db.execute(
+            "INSERT INTO oxygen_challenges (account_id, start_time, end_time) VALUES (?, ?, ?)",
+            (account_id, "2025-07-02T02:14:00+00:00", "2025-07-02T02:16:00+00:00"),
+        )
+        await db.commit()
+
+    load_readings = AsyncMock(wraps=store.get_analysis_readings)
+    monkeypatch.setattr(store, "get_analysis_readings", load_readings)
+    with client_for(app, session) as client:
+        response = client.get(f"/api/widget?hours=1&device=AC123&account={account_id}")
+
+    assert response.status_code == 200
+    # Captured from /api/widget with these rows before sharing the analysis load.
+    assert response.json() == {
+        "updated_at": "2025-07-02T02:15:00Z",
+        "sock_reporting": True,
+        "window": "1h",
+        "oxygen_now": 85.0,
+        "oxygen_avg": 97.0,
+        "heart_rate": 120.0,
+        "trend": "improving",
+        "trend_sentence": "Average oxygen is trending up by 4.0 points in the recent half of this window.",
+        "battery": 82.0,
+        "battery_minutes": 51.0,
+        "charging": False,
+        "signal_strength": -48.0,
+        "notification_count": 2,
+        "unread_notifications": 2,
+        "latest_notification": {
+            "device_serial": "AC123",
+            "recorded_at": "2025-07-02T02:10:00+00:00",
+            "event_type": "sock_off",
+            "severity": "warning",
+            "title": "Sock off",
+            "message": "Owlet reports that the sock is off.",
+            "heart_rate": 120.0,
+            "oxygen_saturation": 88.0,
+            "battery": 82.0,
+            "sleep_state": None,
+            "details": {"source": "sock_off"},
+            "id": 2,
+            "read_at": None,
+        },
+    }
+    load_readings.assert_awaited_once_with(
+        hours=1, limit=100_000, device_serial="AC123", account_id=None, account_ids=[account_id]
+    )
+
+
+@pytest.mark.asyncio
 async def test_api_returns_readings_and_summary(tmp_path):
     db_path = tmp_path / "owlet.sqlite3"
     store = ReadingStore(db_path)
@@ -568,12 +499,11 @@ async def test_api_lists_and_filters_devices(tmp_path):
     await _seed_reading(store, "2026-07-02T01:00:00Z", hr=120, spo2=98, device_serial="AC123")
     await _seed_reading(store, "2026-07-02T02:00:00Z", hr=130, spo2=96, device_serial="AC999")
 
-    token = "test-share-token-123456"
     auth = AuthStore(store.db_path)
     user, session = await make_user(auth, "owner@example.test")
     app = create_app(
         store=store,
-        settings=_test_settings(owlet_share_token=token),
+        settings=_test_settings(),
         start_poller=False,
         auth_store=auth,
     )
@@ -582,20 +512,11 @@ async def test_api_lists_and_filters_devices(tmp_path):
         devices = client.get("/api/devices").json()["devices"]
         readings = client.get("/api/readings?device=AC999").json()
         summary = client.get("/api/summary?device=AC999").json()
-        shared_devices_response = client.get(f"/share/{token}/api/devices")
-        shared_readings = client.get(f"/share/{token}/api/readings?device=AC999").json()
-        shared_summary = client.get(f"/share/{token}/api/summary?device=AC999").json()
-        shared_widget = client.get(f"/share/{token}/api/widget?device=AC999").json()
 
     assert {device["serial"] for device in devices} == {"AC123", "AC999"}
     assert readings[0]["device_serial"] == "AC999"
     assert summary["device_serial"] == "AC999"
     assert summary["count"] == 1
-    assert shared_devices_response.status_code == 200
-    assert {device["serial"] for device in shared_devices_response.json()["devices"]} == {"AC123", "AC999"}
-    assert shared_readings[0]["device_serial"] == "AC999"
-    assert shared_summary["device_serial"] == "AC999"
-    assert shared_widget["heart_rate"] == 130
 
 
 @pytest.mark.asyncio
@@ -683,7 +604,7 @@ async def test_insights_at_default_poll_cap_long_gaps(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_dashboard_endpoint_serves_html(tmp_path):
+async def test_home_endpoint_serves_html(tmp_path):
     store = ReadingStore(tmp_path / "owlet.sqlite3")
     await store.init()
     await store.create_account(email="sock@example.test")  # adopted by the first user below
@@ -692,294 +613,36 @@ async def test_dashboard_endpoint_serves_html(tmp_path):
     app = create_app(store=store, settings=_test_settings(), start_poller=False, auth_store=auth)
 
     with client_for(app, session) as client:
-        response = client.get("/data")
         home = client.get("/")
-        data_page = with_page_assets(client, response.text)
         home_page = with_page_assets(client, home.text)
 
     assert home.status_code == 200
-    assert "status-line" in home_page          # Now page
     assert "/insights.js" in home_page
-    assert response.status_code == 200
-    assert "Owlet Dashboard" in data_page
-    assert "/api/readings" in data_page
-    assert "All stored data" in data_page
-    assert '<option selected value="24">24 hours</option>' in data_page
-    assert '<option value="72">3 days</option>' in data_page
-    assert '<option value="168">7 days</option>' in data_page
-    assert '<option value="all">All stored data</option>' in data_page
-    assert 'id="profileMenuToggle"' in data_page
-    assert 'id="profileAvatar"' in data_page
-    assert 'id="profileMenu"' in data_page
-    assert 'id="showCryptoSetting"' not in data_page
-    assert "Crypto widget" not in data_page
-    assert 'id="profileCurrentName"' not in data_page
-    assert "Current profile" not in data_page
-    assert "Switch profile" not in data_page
-    assert "Display preferences" not in data_page
-    assert 'id="deviceSelect"' in data_page
-    assert 'id="accountSelect"' in data_page
-    assert 'id="addAccount"' in data_page
-    assert "Link another Owlet account" in data_page
-    assert "renderProfileMenu" in data_page
-    assert "showCryptoEnabled" not in data_page
-    assert "updateCurrentAccountPreference" in data_page
-    assert "show_crypto" not in data_page
-    assert "el('profileMenuWrap')?.classList.toggle('share-only-hidden', SHARE_MODE);" in data_page
-    assert "cluster.classList.toggle('hidden', SHARE_MODE);" in data_page
-    assert "/api/accounts" in data_page
-    assert "has_refresh_token" not in data_page
-    assert "/api/devices" in data_page
-    assert 'id="smoothing"' in data_page
-    assert '<option selected value="raw">Raw points</option>' in data_page
-    assert '<option value="5">5 min avg</option>' in data_page
-    assert 'id="o2AddMenuToggle"' in data_page
-    assert 'id="menuVisibleChallenge"' in data_page
-    assert 'id="menuNewChallenge"' in data_page
-    assert 'id="profileDeviceName"' in data_page
-    assert '<button id="download" class="icon-button"' in data_page
-    assert 'id="resetZoom"' in data_page
-    assert 'id="resetZoomHeader"' in data_page
-    assert "Reset view" in data_page
-    assert "chartjs-plugin-zoom" in data_page
-    assert "mobile-web-app-capable" in data_page
-    assert 'rel="manifest" href="/manifest.webmanifest"' in data_page
-    assert 'rel="icon" href="/favicon.ico" sizes="any"' in data_page
-    assert 'rel="icon" type="image/svg+xml" href="/logo.svg"' in data_page
-    assert 'rel="icon" type="image/png" sizes="32x32" href="/icon-32.png"' in data_page
-    assert 'rel="apple-touch-icon" sizes="180x180" href="/icon-180.png"' in data_page
-    assert "serviceWorker" in data_page
-    assert "offlineBands" in data_page
-    assert "themeToken('--chart-offline-fill', 'transparent')" in data_page
-    assert "Device offline / sock off" in data_page
-    assert "row?.sock_disconnected" in data_page
-    assert "row?.sock_off" in data_page
-    assert "notificationGlyphs" in data_page
-    assert "oxygenCriticalThreshold" in data_page
-    assert "${critical}% O₂" in data_page
-    assert "notificationHoverPriority" in data_page
-    assert "attachNotificationHover" in data_page
-    assert "function tooltipTitle(items)" in data_page
-    assert "title: tooltipTitle" in data_page
-    assert "label: tooltipLabel" in data_page
-    assert "chartValue(context.parsed.y, '%')" in data_page
-    assert "callback: axisTick" in data_page
-    assert "notificationHit" in data_page
-    assert "hitRadius: 24" in data_page
-    assert "/api/notifications" in data_page
-    assert "Notifications" in data_page
-    assert 'id="dailyInsightsToggle"' in data_page
-    assert 'id="dailyInsightsModal"' in data_page
-    assert 'id="dailyInsightsChart"' in data_page
-    assert "dailyInsightsChart = new Chart" in data_page
-    assert "dailyOxygenAvg" in data_page
-    assert "dailyOxygenSleep" in data_page
-    assert "dailyOxygenWake" in data_page
-    assert "dailyHeartRateAvg" in data_page
-    assert "dailySkinTempAvg" in data_page
-    assert "Skin temp °C" in data_page
-    assert "Temp avg" in data_page
-    assert "Avg skin temp" in data_page
-    assert "renderDailyInsightsChart(periods)" in data_page
-    assert "Daily insights" in data_page
-    assert "Calendar days. Today is in progress" in data_page
-    assert "dailyInsightPeriods" in data_page
-    assert "sleepBucket(row) === 'sleeping'" in data_page
-    assert "sleepBucket(row) === 'waking'" in data_page
-    assert "O₂ sleep" in data_page
-    assert "HR wake" in data_page
-    assert "offline/sock-off and O₂ challenge samples excluded" in data_page
-    assert "/api/crypto" not in data_page
-    assert "cryptoCard" not in data_page
-    assert "btcPrice" not in data_page
-    assert "O₂ trend companion" in data_page
-    assert "How to read the O₂ trend companion" in data_page
-    assert "MACD-style oxygen view" in data_page
-    assert "oxygen challenges stay visible as real readings" in data_page
-    assert "Offline gaps and oxygen challenges are not bridged" not in data_page
-    assert "O₂ avg (%)" in data_page
-    assert "30m − 4h signal" in data_page
-    assert "Blue line:" not in data_page
-    assert "trendLineLabel" not in data_page
-    assert "Raw points O₂ avg" not in data_page
-    assert "Trend signal" in data_page
-    assert "legend: { display: false }" in data_page
-    assert "TREND_MAX_SAMPLE_GAP_MS" in data_page
-    assert "TREND_MAX_SOURCE_POINTS_DESKTOP = 800" in data_page
-    assert "TREND_MAX_SOURCE_POINTS_MOBILE = 420" in data_page
-    assert "trendSourceRows" in data_page
-    assert "rollingOxygenAverage(shortMinutes, trendRows)" in data_page
-    assert "rollingOxygenAverage(longMinutes, trendRows)" in data_page
-    assert "y: null" in data_page
-    assert "spanGaps: false" in data_page
-    assert "Trend gap — offline or missing data." in data_page
-    assert "Trend gap — offline, missing data, or O₂ challenge." not in data_page
-    assert "function rollingOxygenAverage(minutes, rows = readings)" in data_page
-    assert "const offline = isOffline(row) || !Number.isFinite(value)" in data_page
-    assert "addGapMarker(time, inChallenge ? 'challenge' : 'offline')" not in data_page
-    assert "const inChallenge = timeInIntervals(time, challengeWindows)" not in data_page
-    assert "companion-info" in data_page
-    assert "companion-header" not in data_page
-    assert "requestIdleCallback" in data_page
-    assert "hydrateSecondaryData" in data_page
-    assert "renderCharts({ deferTrend: true })" in data_page
-    assert "historyHoursForSelection" in data_page
-    assert "Math.ceil(hours) + HISTORY_PAN_BUFFER_HOURS" in data_page
-    assert "defaultVisibleRange" in data_page
-    assert "extendPointsToVisibleEdges" in data_page
-    assert "readingLineDataset('heartRate', 'Heart rate', 'heart_rate'" in data_page
-    assert 'id="chartLayout"' in data_page
-    assert "gapIntervals" in data_page
-    assert "noDataBands" in data_page
-    assert "rollingAverageForKey" in data_page
-    assert "const value = metricValue(row, key)" in data_page
-    assert "if (isOffline(row) || value === null)" in data_page
-    assert "key === 'skin_temperature' ? null : 0" in data_page
-    assert "reason: key === 'skin_temperature' ? 'missing' : 'offline-zero'" in data_page
-    assert "offset: false" in data_page
-    assert "hr: { type: 'linear', position: 'left', min: 0" in data_page
-    assert "spo2: { type: 'linear', position: 'right', min: 0" in data_page
-    assert "'skinTemperature', 'Skin temp °C', 'skin_temperature'" in data_page
-    assert "metric-grid" not in data_page
-    assert "renderMetricCards" not in data_page
-    assert 'id="metricCards"' not in data_page
-    assert "dataQs" in data_page
-    assert data_page.count("fetchJson(`${API_BASE}/api/readings?${dataQs}`)") == 1
-    assert "refreshInFlight" in data_page
-    assert "if (refreshInFlight && !force) return refreshInFlight" in data_page
-    assert "attachReadingsTableSelection" in data_page
-    assert "selectionAttached" in data_page
-    assert "filtered.map((row, index)" not in data_page
-    assert "TABLE_ROW_LIMIT = 500" in data_page
-    assert "newest ${tableRows.length} of ${filtered.length} loaded" in data_page
-    assert "tableRows.map((row, index)" in data_page
-    assert "HISTORY_PAN_BUFFER_HOURS = 2" in data_page
-    assert "OLDER_HISTORY_CHUNK_HOURS = 24" in data_page
-    assert "function chartPoints(points)" in data_page
-    assert "downsamplePoints" not in data_page
-    assert "CHART_MAX_POINTS" not in data_page
-    assert "bucket.forEach(item" not in data_page
-    assert "offlineTransition" in data_page
-    assert "table.addEventListener('click'" in data_page
-    assert "loadOlderHistoryIfNeeded" in data_page
-    assert "release near the left edge to load more" in data_page
-    assert "oxygenTrendSignal(shortAvg, longAvg)" in data_page
-    assert "sleepPhaseHover" in data_page
-    assert "sleepBands" in data_page
-    assert "stateChartHover" in data_page
-    assert "stateTooltip" in data_page
-    assert "dayBoundaries" in data_page
-    assert "dayBoundaryTimes" in data_page
-    assert "state-day-boundary" in data_page
-    assert "timeTickValues(range)" in data_page
-    assert "sleepStageInfo" in data_page
-    assert "sleepHighlightToggle" in data_page
-    assert "sleepBallparkToggle" in data_page
-    assert "challengeBandsToggle" in data_page
-    assert "Guess sleep windows" in data_page
-    assert "smoothBallparkIntervals" in data_page
-    assert "function rollupBucket()" in data_page
-    assert "return '30m';" in data_page
-    assert "movementSeconds" in data_page
-    assert "awakeLikeSeconds" in data_page
-    assert "subtractIntervals" in data_page
-    assert "setStateStripHoverFromEvent" in data_page
-    assert "attachStateChartHover" in data_page
-    assert "id=\"timePan\"" in data_page
-    assert "panToSliderValue" in data_page
-    assert data_page.index("chart-toolbar") < data_page.index("id=\"vitalsChart\"")
-    assert data_page.index("challengeBandsToggle") < data_page.index("id=\"vitalsChart\"")
-    assert data_page.index("id=\"vitalsChart\"") < data_page.index("id=\"stateStrip\"") < data_page.index("id=\"oxygenTrendChart\"")
-    assert "wheel:" in data_page
-    assert "pinch:" in data_page
-    assert "selector.value = '6'" not in data_page
-    assert "drag: { enabled: !mobile" in data_page
-    assert "pan: { enabled: true" in data_page
-    assert "onPanComplete: ({ chart }) => { syncZoomFrom(chart); loadOlderHistoryIfNeeded().catch(console.error); }" in data_page
-    assert "touch-action: pan-y" in data_page
-    assert "attachMobileDragPan" in data_page
-    assert "panVisibleWindowByPixels" in data_page
-    assert "pointerType === 'touch'" in data_page
-    assert "visibleWindowSnapshot" in data_page
-    assert "refreshedVisibleRange" in data_page
-    assert "sliderAtEnd" in data_page
-    assert "onPanComplete" in data_page
-    assert "O₂ challenges" in data_page
-    assert "O₂ challenge" in data_page
-    assert "O₂ challenges / add" not in data_page
-    assert "O₂+" in data_page
-    assert "Use current graph window" in data_page
-    assert "Enter new times…" in data_page
-    assert "Add new O₂ challenge" in data_page
-    assert "Add one from this popup" in data_page
-    assert "data-add-challenge-empty" in data_page
-    assert "data-visible-challenge-empty" in data_page
-    assert "Use visible chart window" in data_page
-    assert "/api/oxygen-challenges" in data_page
-    assert "challengeBands" in data_page
-    assert "beforeDraw(chart, _args, options)" in data_page
-    assert "const isTrendCompanion = chart.canvas.id === 'oxygenTrendChart'" in data_page
-    assert "themeToken('--chart-challenge-fill-trend', 'transparent')" in data_page
-    assert "ctx.setLineDash(isTrendCompanion ? [7, 5] : [8, 5])" in data_page
-    assert "ctx.strokeRect(left, chartArea.top + 1" in data_page
-    assert "seriesAlpha(SERIES.good, 'f2')" in data_page
-    assert "seriesAlpha(SERIES.bad, 'f2')" in data_page
-    assert "stateStrip" in data_page
-    assert "Challenge data is excluded" in data_page
-    assert "challengeEditForm" in data_page
-    assert "Save edits" in data_page
-    assert "Delete challenge" in data_page
-    assert "closeNotificationsPanel" not in data_page  # bell moved to the shell
-    assert 'id="notificationsToggle"' not in data_page
-    assert 'id="shellBell"' in data_page
-    assert "closeChallengesPanel" in data_page
-    assert "safeRefresh" in data_page
-    assert 'id="refresh"' not in data_page  # refresh lives on the shell's living dot
-    assert 'id="shellDot"' in data_page
-    assert 'class="shell-tabs"' in data_page  # unified top bar
-    assert "initialLoading" in data_page
-    assert "Loading Owlet data" in data_page
-    assert "setInitialLoading('Loading readings and notifications" in data_page
-    assert "hideInitialLoading" in data_page
-    assert "titleStatusDot" in data_page
-    assert "device-label" in data_page
-    assert "mobile-label" in data_page
-    assert "O₂ Ch." in data_page
-    assert "compactDeviceName" in data_page
-    assert "Sock ${digits}" in data_page
-    assert "Auto-refresh in ${secondsUntilRefresh}s" in data_page
-    assert "updateTitleDotProgress" in data_page
-    assert "lastDataAt" in data_page
-    assert "barThickness: isMobileViewport() ? 3 : 4" in data_page
-    assert "minBarLength: 2" in data_page
-    assert '<span class="control-section-title">View</span>' not in data_page
-    assert "refreshNote" not in data_page
-    assert "batteryStatus" not in data_page  # battery lives in the shell top bar now
-    assert 'id="shellBattery"' in data_page
-    assert "latestBattery" not in data_page
-    assert "lowOxygen" not in data_page
-    assert "oxygen-value.good" in data_page
-    assert "function oxygenValueClass" in data_page
-    assert "if (value >= o2.warn) return 'good'" in data_page   # tiers come from settings
-    assert "if (value >= o2.critical) return 'caution'" in data_page
-    assert "return 'danger'" in data_page
-    assert "const visibility = new Map" in data_page
-    assert "readings-grid" in data_page
-    assert "reading-detail-panel" in data_page
-    assert "click any row on the left" in data_page
-    assert "selected-row" in data_page
-    assert "O₂ now + today" in data_page
-    assert "Crypto" not in data_page
-    assert 'id="installApp"' in data_page
-    assert data_page.index("aria-label=\"At a glance\"") < data_page.index("id=\"vitalsChart\"")
-    assert 'id="rollupChart"' not in data_page
-    assert 'id="stateChart"' not in data_page
-    assert data_page.index("Readings table") < data_page.index("Selected reading")
-    assert "O₂ now + today" in data_page
-    assert "Heart rate" in data_page
-    assert data_page.index('id="latestOxygen"') < data_page.index('id="sleepTotal"')
-    assert "sleepTotal" in data_page
-    assert "state-legend" not in data_page
+
+
+def test_legacy_data_page_redirects_to_today(tmp_path):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    app = create_app(store=store, settings=_test_settings(), start_poller=False)
+
+    with client_for(app) as client:
+        response = client.get("/data", follow_redirects=False)
+        assert response.status_code == 303
+        assert response.headers["location"] == "/"
+
+        query = "focus=2026-07-02T01%3A00%3A00%2B00%3A00&span=45&label=Dip%20to%2089%25"
+        response = client.get(f"/data?{query}", follow_redirects=False)
+        assert response.status_code == 303
+        assert response.headers["location"] == f"/?{query}"
+
+
+@pytest.mark.parametrize("suffix", ["", "/api/health", "/api/readings"])
+def test_retired_share_urls_return_404(tmp_path, suffix):
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    app = create_app(store=store, settings=_test_settings(), start_poller=False)
+
+    with client_for(app) as client:
+        response = client.get(f"/share/former-token-with-enough-length{suffix}", follow_redirects=False)
+        assert response.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -1007,7 +670,7 @@ async def test_pwa_assets_are_served(tmp_path):
     assert {icon["sizes"] for icon in payload["icons"]} >= {"32x32", "192x192", "512x512"}
     assert worker.status_code == 200
     assert "CACHE_NAME" in worker.text
-    assert "owlet-dashboard-v5" in worker.text
+    assert "owlet-dashboard-v6" in worker.text
     assert "networkFirst" in worker.text     # styles/scripts/navigations must not be served cache-first
     assert "/favicon.ico" in worker.text
     assert "/logo.svg" in worker.text
@@ -1049,7 +712,7 @@ async def test_bundled_fonts_are_served_and_precached(tmp_path):
     assert missing.status_code == 404
     assert licence.status_code == 404
     assert traversal.status_code == 404
-    assert "owlet-dashboard-v5" in worker.text
+    assert "owlet-dashboard-v6" in worker.text
     for name in font_files:
         assert f"/fonts/{name}" in worker.text
 
@@ -1059,7 +722,7 @@ async def test_page_assets_are_public_no_cache_and_strictly_named(tmp_path):
     store = ReadingStore(tmp_path / "owlet.sqlite3")
     app = create_app(store=store, settings=_test_settings(), start_poller=False)
 
-    # No session: share pages and sign-in pages must be able to load these.
+    # The assets can be loaded without a session.
     with client_for(app) as anon:
         css = anon.get("/static/pages/night.css")
         js = anon.get("/static/pages/night.js")
@@ -1087,58 +750,6 @@ async def test_page_assets_are_public_no_cache_and_strictly_named(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_share_link_serves_read_only_dashboard_and_api_without_basic_auth(tmp_path):
-    store = ReadingStore(tmp_path / "owlet.sqlite3")
-    await store.init()
-    await store.insert_reading(
-        normalize_reading(
-            {
-                "heart_rate": 120,
-                "oxygen_saturation": 98,
-                "last_updated": "2026-07-02T01:00:00Z",
-                "raw": {"secretish": "not exposed"},
-            },
-            "AC123",
-        ),
-        account_id=await _default_account_id(store),
-    )
-    token = "share-token-with-enough-length"
-    settings = _test_settings(
-        owlet_share_token=token,
-    )
-    auth = AuthStore(store.db_path)
-    user, session = await make_user(auth, "owner@example.test")
-    app = create_app(store=store, settings=settings, start_poller=False, auth_store=auth)
-
-    with client_for(app, session) as client:
-        dashboard = client.get(f"/share/{token}")
-        readings = client.get(f"/share/{token}/api/readings?include_raw=true")
-        summary = client.get(f"/share/{token}/api/summary?limit=100000&hours=24")
-        insights = client.get(f"/share/{token}/api/insights?limit=100000&hours=24")
-        rollups = client.get(f"/share/{token}/api/rollups?limit=100000&bucket=hour&hours=24")
-        wrong = client.get("/share/wrong-token-with-enough-length")
-    with client_for(app) as anonymous:
-        normal_api = anonymous.get("/api/readings")
-        # No session: share viewers must be able to load the page's CSS/JS.
-        share_page = with_page_assets(anonymous, dashboard.text)
-
-    assert dashboard.status_code == 200
-    assert f'const API_BASE = "/share/{token}";' in dashboard.text
-    assert "Shared read-only view" in share_page
-    assert 'rel="manifest"' not in share_page
-    assert "serviceWorker.register" in share_page
-    assert readings.status_code == 200
-    assert readings.json()[0]["heart_rate"] == 120
-    assert "raw" not in readings.json()[0]
-    assert summary.status_code == 200
-    assert insights.status_code == 200
-    assert rollups.status_code == 200
-    assert rollups.json()["bucket"] == "hour"
-    assert wrong.status_code == 404
-    assert normal_api.status_code == 401
-
-
-@pytest.mark.asyncio
 async def test_poll_interval_preference_updates_account_and_live_poller(tmp_path):
     from types import SimpleNamespace
 
@@ -1153,9 +764,9 @@ async def test_poll_interval_preference_updates_account_and_live_poller(tmp_path
         pass
 
     fake_poller = SimpleNamespace(
-        account_id=account["id"], interval_seconds=30, stop=stop, client=None
+        account_id=account["id"], interval_seconds=30, start=lambda: None, stop=stop
     )
-    app.state.owlet_state.setdefault("pollers", []).append(fake_poller)
+    app.state.collectors.start(fake_poller, SimpleNamespace(close=AsyncMock()))
 
     with client_for(app, session) as client:
         updated = client.patch(
@@ -1191,14 +802,12 @@ async def test_night_and_rhythms_pages_are_session_gated(tmp_path):
         assert '<script src="/static/pages/night.js"></script>' in night.text
         night_js = client.get("/static/pages/night.js").text
         assert "The night, minute by minute" in night_js
-        assert "/api/rollups?bucket=5m" in night_js
+        assert "/api/rollups?bucket=5m&hours=336" in night_js
         rhythms = client.get("/rhythms")
         assert rhythms.status_code == 200
         assert '<link rel="stylesheet" href="/static/pages/rhythms.css" />' in rhythms.text
         assert '<script src="/static/pages/rhythms.js"></script>' in rhythms.text
-        rhythms_js = client.get("/static/pages/rhythms.js").text
-        assert "Two weeks, half-hour by half-hour" in rhythms_js
-        assert "/api/rollups?bucket=30m" in rhythms_js
+        with_page_assets(client, rhythms.text)
 
 
 @pytest.mark.asyncio
@@ -1379,6 +988,7 @@ def fake_owlet_clients(monkeypatch):
         def __init__(self, email=None, password=None, region="world", **kwargs):
             self.closed = False
             self.close_calls = 0
+            self.serials = ["SOCK-A"]
             instances.append(self)
 
         async def connect(self):
@@ -1418,20 +1028,23 @@ async def test_relink_keeps_saved_poll_interval(tmp_path, fake_owlet_clients):
         first = client.post("/api/accounts", json=login)
         assert first.status_code == 200
         account_id = first.json()["account"]["id"]
-        first_poller = app.state.owlet_state["pollers"][0]
+        registry = app.state.collectors
+        first_poller = registry.get(account_id).poller
         updated = client.patch(f"/api/accounts/{account_id}", json={"poll_interval_seconds": 10})
         assert updated.status_code == 200
         relinked = client.post("/api/accounts", json=login)
         assert relinked.status_code == 200
         assert relinked.json()["account"]["id"] == account_id
-        pollers = app.state.owlet_state["pollers"]
-        assert len(pollers) == 1
-        assert pollers[0].interval_seconds == 10
-        assert first_poller._task.done()
+        assert len(registry) == 1
+        replacement = registry.get(account_id)
+        assert replacement.poller is not first_poller
+        assert replacement.effective_interval == 10
+        assert not first_poller.is_running
         assert fake_owlet_clients[0].closed is True
-        assert app.state.owlet_state["clients"] == [fake_owlet_clients[1]]
+        assert replacement.client is fake_owlet_clients[1]
 
-    assert pollers[0]._task.done()
+    assert not replacement.poller.is_running
+    assert not registry
     assert all(c.closed and c.close_calls == 1 for c in fake_owlet_clients)
 
 
@@ -1444,9 +1057,88 @@ async def test_linked_account_poller_can_rediscover(tmp_path, fake_owlet_clients
     with client_for(app, session) as client:
         linked = client.post("/api/accounts", json={"email": "sock@owlet.test", "password": "pw"})
         assert linked.status_code == 200
-        poller = app.state.owlet_state["pollers"][0]
+        poller = app.state.collectors.get(linked.json()["account"]["id"]).poller
         assert poller.connect is not None
         assert poller._connected is True  # already connected while linking
+
+
+@pytest.mark.parametrize("legacy_choice", [
+    {"backend": "https://dashboard.example"},
+    {"mode": "remote"},
+    {"mode": "remote", "backend": "javascript:alert(1)"},
+])
+@pytest.mark.asyncio
+async def test_desktop_upgrade_clears_remote_choice_and_starts_collecting(
+    tmp_path, fake_owlet_clients, legacy_choice,
+):
+    db_path = tmp_path / "owlet.sqlite3"
+    config = tmp_path / "desktop-config.json"
+    unrelated = {"future_setting": {"example": True}}
+    config.write_text(json.dumps({**legacy_choice, **unrelated}), encoding="utf-8")
+    store = ReadingStore(db_path)
+    await store.init()
+    auth = AuthStore(db_path)
+    user, _ = await make_user(auth, "admin")
+    account = await store.create_account(
+        email="sock@owlet.test", user_id=user["id"], owlet_password="pw",
+    )
+    app = create_app(
+        store=store, settings=_test_settings(desktop_mode=True, database_path=db_path),
+        auth_store=auth,
+    )
+
+    with client_for(app) as client:
+        home = client.get("/", follow_redirects=False)
+        assert home.status_code == 200
+        assert "/static/pages/now.js" in home.text
+        if "backend" in legacy_choice:
+            assert legacy_choice["backend"] not in home.text
+        assert "location.replace" not in home.text
+        assert json.loads(config.read_text(encoding="utf-8")) == unrelated
+        assert client.get("/api/alert-state").json()["collecting"] is True
+        assert len(app.state.collectors) == 1
+        poller = app.state.collectors.get(account["id"]).poller
+        assert poller.account_id == account["id"]
+        assert poller.is_running
+
+
+def test_desktop_logout_keeps_the_other_collector_and_its_alerts(tmp_path, fake_owlet_clients):
+    db_path = tmp_path / "owlet.sqlite3"
+    app = create_app(settings=_test_settings(desktop_mode=True, database_path=db_path))
+
+    with client_for(app) as client:
+        first = client.post("/api/accounts", json={"email": "first@owlet.test", "password": "pw"})
+        second = client.post("/api/accounts", json={"email": "second@owlet.test", "password": "pw"})
+        assert first.status_code == second.status_code == 200
+        first_id = first.json()["account"]["id"]
+        second_id = second.json()["account"]["id"]
+        registry = app.state.collectors
+        first_poller = registry.get(first_id).poller
+        second_poller = registry.get(second_id).poller
+
+        assert client.post(f"/api/accounts/{first_id}/disconnect").json() == {"ok": True}
+        assert not first_poller.is_running
+        assert len(registry) == 1
+        assert registry.get(first_id) is None
+        assert registry.get(second_id).poller is second_poller
+        assert second_poller.is_running
+        assert fake_owlet_clients[0].closed is True
+        assert fake_owlet_clients[1].closed is False
+        assert [a["id"] for a in client.get("/api/accounts").json()["accounts"]] == [second_id]
+        assert "/static/pages/now.js" in client.get("/").text
+
+        # The surviving poller processes new samples through production storage and alert code.
+        now = datetime.now(UTC)
+        for recorded_at in (now - timedelta(seconds=1), now):
+            client.portal.call(second_poller._process_reading, OwletReading(
+                device_serial="SOCK-B", recorded_at=recorded_at, oxygen_saturation=80, heart_rate=120,
+            ))
+        assert len(client.get("/api/readings", params={"account": second_id}).json()) == 2
+        alert = client.get("/api/alert-state").json()
+        assert alert["collecting"] is True
+        assert alert["active_level"] == "red"
+        assert {device["account_id"] for device in alert["devices"]} == {second_id}
+        assert [device["device_serial"] for device in alert["devices"] if device["level"] == "red"] == ["SOCK-B"]
 
 
 @pytest.mark.asyncio
@@ -1457,7 +1149,6 @@ async def test_desktop_relink_after_disconnect_restores_password_and_region(tmp_
     app = create_app(
         store=store,
         settings=_test_settings(desktop_mode=True, database_path=db_path),
-        start_poller=False,
         auth_store=auth,
     )
 
@@ -1468,13 +1159,23 @@ async def test_desktop_relink_after_disconnect_restores_password_and_region(tmp_
         assert linked.status_code == 200
         account_id = linked.json()["account"]["id"]
         assert (await store.get_account(account_id))["owlet_password"] == "pw"
+        assert len(app.state.collectors) == 1
+        first_poller = app.state.collectors.get(account_id).poller
+        assert first_poller.is_running
         assert client.post(f"/api/accounts/{account_id}/disconnect").status_code == 200
+        assert not first_poller.is_running
+        assert client.get("/api/alert-state").json()["collecting"] is False
         assert (await store.get_account(account_id))["owlet_password"] is None
         relinked = client.post(
             "/api/accounts", json={"email": "sock@owlet.test", "password": "pw2", "region": "europe"}
         )
         assert relinked.status_code == 200
         assert relinked.json()["account"]["id"] == account_id
+        assert len(app.state.collectors) == 1
+        restarted = app.state.collectors.get(account_id).poller
+        assert restarted is not first_poller and restarted.account_id == account_id
+        assert restarted.is_running
+        assert client.get("/api/alert-state").json()["collecting"] is True
 
     account = await store.get_account(account_id)
     assert account["owlet_password"] == "pw2"
@@ -1519,16 +1220,15 @@ async def test_unlink_closes_the_owlet_client(tmp_path, fake_owlet_clients, disc
         linked = client.post("/api/accounts", json={"email": "sock@owlet.test", "password": "pw"})
         assert linked.status_code == 200
         account_id = linked.json()["account"]["id"]
-        poller = app.state.owlet_state["pollers"][0]
+        poller = app.state.collectors.get(account_id).poller
         if disconnect:
             removed = client.post(f"/api/accounts/{account_id}/disconnect")
         else:
             removed = client.delete(f"/api/accounts/{account_id}")
         assert removed.status_code == 200
-        assert poller._task.done()
+        assert not poller.is_running
         assert fake_owlet_clients[0].closed is True
-        assert app.state.owlet_state["pollers"] == []
-        assert app.state.owlet_state["clients"] == []
+        assert not app.state.collectors
 
     assert fake_owlet_clients[0].close_calls == 1
 
@@ -1540,20 +1240,73 @@ async def test_shutdown_stops_pollers_and_closes_clients(tmp_path, fake_owlet_cl
     auth = AuthStore(store.db_path)
     user, session = await make_user(auth, "owner@example.test")
     if linked_at_boot:
-        await store.create_account(email="sock@owlet.test", refresh_token="ref", user_id=user["id"])
+        account = await store.create_account(
+            email="sock@owlet.test", refresh_token="ref", user_id=user["id"],
+        )
     app = create_app(store=store, settings=_test_settings(), start_poller=True, auth_store=auth)
 
     with client_for(app, session) as client:
         if not linked_at_boot:
             linked = client.post("/api/accounts", json={"email": "sock@owlet.test", "password": "pw"})
             assert linked.status_code == 200
-        poller, = app.state.owlet_state["pollers"]
-        assert poller.client is fake_owlet_clients[0]
+            account = linked.json()["account"]
+        assert len(app.state.collectors) == 1
+        entry = app.state.collectors.get(account["id"])
+        poller = entry.poller
+        assert entry.client is fake_owlet_clients[0]
         assert fake_owlet_clients[0].closed is False
-        assert not poller._task.done()
+        assert poller.is_running
 
-    assert poller._task.done()
+    assert not poller.is_running
     assert fake_owlet_clients[0].closed is True
+    assert fake_owlet_clients[0].close_calls == 1
+    assert not app.state.collectors
+
+
+@pytest.mark.asyncio
+async def test_shutdown_closes_client_after_bounded_poller_drain(tmp_path, fake_owlet_clients, monkeypatch):
+    from app import poller as poller_module
+
+    read_started = asyncio.Event()
+    cancellation_seen = asyncio.Event()
+    client_closed = asyncio.Event()
+    read_finished = asyncio.Event()
+    original_close = poller_module.OwletClient.close
+
+    async def read_once(self):
+        read_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancellation_seen.set()
+            await client_closed.wait()
+            raise
+        finally:
+            read_finished.set()
+
+    async def close(self):
+        assert cancellation_seen.is_set()
+        assert not read_finished.is_set()
+        await original_close(self)
+        client_closed.set()
+
+    monkeypatch.setattr(poller_module.OwletClient, "read_once", read_once)
+    monkeypatch.setattr(poller_module.OwletClient, "close", close)
+    store = ReadingStore(tmp_path / "owlet.sqlite3")
+    await store.init()
+    account = await store.create_account(email="sock@owlet.test", refresh_token="ref")
+    app = create_app(store=store, settings=_test_settings())
+
+    try:
+        async with asyncio.timeout(6):
+            async with app.router.lifespan_context(app):
+                await read_started.wait()
+                assert app.state.collectors.get(account["id"]).poller.is_running
+            await read_finished.wait()
+    finally:
+        client_closed.set()
+
+    assert not app.state.collectors
     assert fake_owlet_clients[0].close_calls == 1
 
 
@@ -1648,7 +1401,7 @@ async def test_custom_low_oxygen_alert_fires_once_per_crossing(tmp_path):
     await store.update_account_preferences(
         account["id"], dashboard_preferences={"o2_alert_threshold": 90}
     )
-    poller = Poller(store, read_once=None, account_id=account["id"])
+    poller = Poller(store, read_once=None, account_id=account["id"], alert_monitor=AlertMonitor())
     start = datetime(2026, 7, 13, 1, 0, 0, tzinfo=UTC)
     poller._wall_clock = lambda: start.timestamp() + 15
 
@@ -1701,7 +1454,7 @@ async def test_custom_alert_fires_for_a_dip_that_started_inside_the_rate_limit(t
     await store.update_account_preferences(
         account["id"], dashboard_preferences={"o2_alert_threshold": 90}
     )
-    poller = Poller(store, read_once=None, account_id=account["id"])
+    poller = Poller(store, read_once=None, account_id=account["id"], alert_monitor=AlertMonitor())
     clock = [0.0]
     poller._clock = lambda: clock[0]
     start = datetime(2026, 7, 13, tzinfo=UTC)
@@ -1736,7 +1489,7 @@ async def test_custom_alert_recovery_cancels_a_pending_dip(tmp_path):
     await store.update_account_preferences(
         account["id"], dashboard_preferences={"o2_alert_threshold": 90}
     )
-    poller = Poller(store, read_once=None, account_id=account["id"])
+    poller = Poller(store, read_once=None, account_id=account["id"], alert_monitor=AlertMonitor())
     clock = [0.0]
     poller._clock = lambda: clock[0]
     start = datetime(2026, 7, 13, tzinfo=UTC)
@@ -1771,7 +1524,7 @@ async def test_custom_alert_state_is_per_sock(tmp_path):
     await store.update_account_preferences(
         account["id"], dashboard_preferences={"o2_alert_threshold": 90}
     )
-    poller = Poller(store, read_once=None, account_id=account["id"])
+    poller = Poller(store, read_once=None, account_id=account["id"], alert_monitor=AlertMonitor())
     clock = [0.0]
     poller._clock = lambda: clock[0]
     start = datetime(2026, 7, 13, tzinfo=UTC)
@@ -2014,7 +1767,7 @@ async def test_readiness_report_fires_once_and_summarizes_day(tmp_path):
         account_id=account["id"], at=now_utc - timedelta(minutes=45), kind="Feeding"
     )
 
-    poller = Poller(store, read_once=None, account_id=account["id"])
+    poller = Poller(store, read_once=None, account_id=account["id"], alert_monitor=AlertMonitor())
     await poller._maybe_send_readiness()
     await poller._maybe_send_readiness()   # same scheduled moment -> no repeat
     poller._last_readiness_key = None      # a restart mustn't re-fire either
@@ -2147,7 +1900,7 @@ async def test_poller_stop_is_bounded_when_read_hangs():
         async def insert_reading(self, *a, **k):
             return None
 
-    poller = Poller(store=_Store(), read_once=slow_read, interval_seconds=5, account_id=1)
+    poller = Poller(store=_Store(), read_once=slow_read, interval_seconds=5, account_id=1, alert_monitor=AlertMonitor())
     poller.start()
     await started.wait()
 
@@ -2228,7 +1981,6 @@ async def test_widget_series_minutes_default_and_clamping(tmp_path):
 async def test_widget_series_prefers_alerting_device_then_most_recent(tmp_path):
     import time
 
-    from app.alerts import ALERTS
     from app.models import OwletReading
 
     store, _, user, session, app = await _series_setup(tmp_path)
@@ -2237,48 +1989,38 @@ async def test_widget_series_prefers_alerting_device_then_most_recent(tmp_path):
     await _seed_reading(store, _ago(minutes=5), spo2=80, device_serial="ALERTING", account_id=aid)
     await _seed_reading(store, _ago(minutes=1), spo2=97, device_serial="FRESH", account_id=aid)
 
-    ALERTS.reset()
-    try:
-        with client_for(app, session) as client:
-            # Nothing alerting: the most recently reporting device.
-            assert client.get("/api/widget-series").json()["device_serial"] == "FRESH"
+    with client_for(app, session) as client:
+        # Nothing alerting: the most recently reporting device.
+        assert client.get("/api/widget-series").json()["device_serial"] == "FRESH"
 
-            now = datetime.now(UTC)
-            for i in range(3):
-                ALERTS.observe(
-                    aid, "Baby",
-                    OwletReading(device_serial="ALERTING", recorded_at=now + timedelta(seconds=i),
-                                 oxygen_saturation=80, heart_rate=130),
-                    90, 86, time.time(),
-                )
-            before = client.get("/api/alert-state").json()
-            assert before["level"] == "red"
-            body = client.get("/api/widget-series").json()
-            after = client.get("/api/alert-state").json()
-        assert body["device_serial"] == "ALERTING"
-        assert [p["spo2"] for p in body["points"]] == [80]
-        # read-only: no snooze / ack side effects
-        assert (before["snoozed"], before["acknowledged"]) == (False, False)
-        assert (after["snoozed"], after["acknowledged"]) == (False, False)
-    finally:
-        ALERTS.reset()
+        now = datetime.now(UTC)
+        for i in range(3):
+            app.state.alert_monitor.observe(
+                aid, "Baby",
+                OwletReading(device_serial="ALERTING", recorded_at=now + timedelta(seconds=i),
+                             oxygen_saturation=80, heart_rate=130),
+                90, 86, time.time(),
+            )
+        before = client.get("/api/alert-state").json()
+        assert before["level"] == "red"
+        body = client.get("/api/widget-series").json()
+        after = client.get("/api/alert-state").json()
+    assert body["device_serial"] == "ALERTING"
+    assert [p["spo2"] for p in body["points"]] == [80]
+    # read-only: no snooze / ack side effects
+    assert (before["snoozed"], before["acknowledged"]) == (False, False)
+    assert (after["snoozed"], after["acknowledged"]) == (False, False)
 
 
 @pytest.mark.asyncio
 async def test_widget_series_ignores_test_alert_device(tmp_path):
-    from app.alerts import ALERTS
-
     store, _, user, session, app = await _series_setup(tmp_path)
     account = await store.create_account(email="sock@x.y", user_id=user["id"])
     await _seed_reading(store, _ago(minutes=1), spo2=97, account_id=account["id"])
-    ALERTS.reset()
-    try:
-        with client_for(app, session) as client:
-            assert client.post("/api/alert/test", json={"level": "red", "seconds": 60}).status_code == 200
-            body = client.get("/api/widget-series").json()
-        assert body["device_serial"] == "AC123"
-    finally:
-        ALERTS.reset()
+    with client_for(app, session) as client:
+        assert client.post("/api/alert/test", json={"level": "red", "seconds": 60}).status_code == 200
+        body = client.get("/api/widget-series").json()
+    assert body["device_serial"] == "AC123"
 
 
 @pytest.mark.asyncio
@@ -2508,8 +2250,6 @@ async def test_widget_sleep_run_just_inside_16_hours_is_not_clipped(tmp_path):
 
 @pytest.mark.asyncio
 async def test_widget_sleep_ignores_the_test_alert_device(tmp_path):
-    from app.alerts import ALERTS
-
     store, session, app, aid = await _sleep_setup(tmp_path)
     now = datetime.now(UTC)  # one clock for every sample
     start = _ago(now, minutes=30)
@@ -2517,50 +2257,41 @@ async def test_widget_sleep_ignores_the_test_alert_device(tmp_path):
     for m in (22, 14, 6):
         await _seed_raw(store, _ago(now, minutes=m), aid, sleep_state=8)
     await _seed_raw(store, _ago(now, seconds=5), aid, sleep_state=8)
-    ALERTS.reset()
-    try:
-        with client_for(app, session) as client:
-            assert client.post("/api/alert/test", json={"level": "red", "seconds": 60}).status_code == 200
-            body = client.get("/api/widget-series").json()
-            state = client.get("/api/alert-state").json()
-        assert body["device_serial"] == "AC123"
-        assert body["sleep"] == {"state": "asleep", "since": start}
-        assert state["active_level"] == "red"          # the test alert is untouched
-    finally:
-        ALERTS.reset()
+    with client_for(app, session) as client:
+        assert client.post("/api/alert/test", json={"level": "red", "seconds": 60}).status_code == 200
+        body = client.get("/api/widget-series").json()
+        state = client.get("/api/alert-state").json()
+    assert body["device_serial"] == "AC123"
+    assert body["sleep"] == {"state": "asleep", "since": start}
+    assert state["active_level"] == "red"          # the test alert is untouched
 
 
 @pytest.mark.asyncio
 async def test_widget_sleep_is_read_only_for_alert_state(tmp_path):
     import time
 
-    from app.alerts import ALERTS
     from app.models import OwletReading
 
     store, session, app, aid = await _sleep_setup(tmp_path)
     now = datetime.now(UTC)  # one clock for every sample
     await _seed_raw(store, _ago(now, minutes=5), aid, sleep_state=8, oxygen_saturation=80)
     await _seed_raw(store, _ago(now, seconds=5), aid, sleep_state=8, oxygen_saturation=80)
-    ALERTS.reset()
-    try:
-        now = datetime.now(UTC)
-        for i in range(3):
-            ALERTS.observe(
-                aid, "Baby",
-                OwletReading(device_serial="AC123", recorded_at=now + timedelta(seconds=i),
-                             oxygen_saturation=80, heart_rate=130, sleep_state="8"),
-                90, 86, time.time(),
-            )
-        with client_for(app, session) as client:
-            before = client.get("/api/alert-state").json()
-            body = client.get("/api/widget-series").json()
-            after = client.get("/api/alert-state").json()
-        assert body["sleep"]["state"] == "asleep"
-        for key in ("level", "active_level", "snoozed", "acknowledged", "awake_event_id"):
-            assert before[key] == after[key], key
-        assert after["active_level"] == "red"
-    finally:
-        ALERTS.reset()
+    now = datetime.now(UTC)
+    for i in range(3):
+        app.state.alert_monitor.observe(
+            aid, "Baby",
+            OwletReading(device_serial="AC123", recorded_at=now + timedelta(seconds=i),
+                         oxygen_saturation=80, heart_rate=130, sleep_state="8"),
+            90, 86, time.time(),
+        )
+    with client_for(app, session) as client:
+        before = client.get("/api/alert-state").json()
+        body = client.get("/api/widget-series").json()
+        after = client.get("/api/alert-state").json()
+    assert body["sleep"]["state"] == "asleep"
+    for key in ("level", "active_level", "snoozed", "acknowledged", "awake_event_id"):
+        assert before[key] == after[key], key
+    assert after["active_level"] == "red"
 
 
 @pytest.mark.asyncio
@@ -2585,21 +2316,6 @@ async def test_widget_sleep_internal_error_is_null_with_the_rest_intact(tmp_path
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad_token", ["change-me-to-a-long-random-token", "too-short-token"])
-async def test_placeholder_and_short_share_tokens_are_rejected(tmp_path, bad_token):
-    store = ReadingStore(tmp_path / "owlet.sqlite3")
-    auth = AuthStore(store.db_path)
-    await store.init()
-    await auth.init()
-    settings = _test_settings(owlet_share_token=bad_token)
-    assert settings.share_enabled is False
-    app = create_app(store=store, settings=settings, start_poller=False, auth_store=auth)
-    with client_for(app) as client:
-        assert client.get(f"/share/{bad_token}").status_code == 404
-        assert client.get(f"/share/{bad_token}/api/health").status_code == 404
-
-
-@pytest.mark.asyncio
 async def test_custom_alert_ignores_stale_cloud_reading(tmp_path):
     from app.poller import Poller
 
@@ -2609,7 +2325,7 @@ async def test_custom_alert_ignores_stale_cloud_reading(tmp_path):
     await store.update_account_preferences(
         account["id"], dashboard_preferences={"o2_alert_threshold": 90}
     )
-    poller = Poller(store, read_once=None, account_id=account["id"])
+    poller = Poller(store, read_once=None, account_id=account["id"], alert_monitor=AlertMonitor())
     now = datetime(2026, 7, 13, 2, 0, 0, tzinfo=UTC)
     poller._wall_clock = lambda: now.timestamp()
     stale_reading = normalize_reading(
@@ -2722,15 +2438,14 @@ async def test_today_and_tonight_pages_schedule_boot_retry(tmp_path):
     auth = AuthStore(store.db_path)
     await store.init()
     await auth.init()
-    _, session = await make_user(auth, "retry@example.test")
+    user, session = await make_user(auth, "retry@example.test")
+    await store.create_account(email="sock@example.test", user_id=user["id"])
     app = create_app(store=store, settings=_test_settings(), start_poller=False, auth_store=auth)
     with client_for(app, session) as client:
-        now_js = client.get("/static/pages/now.js").text
-        night_js = client.get("/static/pages/night.js").text
-        rhythms_js = client.get("/static/pages/rhythms.js").text
-    assert "setTimeout(boot, wait)" in now_js
-    assert "setTimeout(boot, wait)" in night_js
-    assert "setTimeout(boot, wait)" in rhythms_js
+        today = with_page_assets(client, client.get("/").text)
+        tonight = with_page_assets(client, client.get("/night").text)
+    assert "setTimeout(boot, wait)" in today
+    assert "setTimeout(boot, wait)" in tonight
 
 
 # ---- Phase 1, item 11: UTC at the store boundary ------------------------------
@@ -2748,8 +2463,6 @@ async def _utc_setup(tmp_path):
 
 @pytest.mark.asyncio
 async def test_challenge_with_naive_time_does_not_500(tmp_path):
-    import aiosqlite
-
     store, account_id, session, app = await _utc_setup(tmp_path)
     await _seed_reading(store, "2026-07-02T08:00:00Z", spo2=95)
     # A legacy row written before times were normalized: naive, no offset.
@@ -2762,7 +2475,7 @@ async def test_challenge_with_naive_time_does_not_500(tmp_path):
         await db.commit()
 
     with client_for(app, session) as client:
-        for path in ("/api/summary", "/api/insights", "/api/rollups", "/api/oxygen-challenges"):
+        for path in ("/api/summary", "/api/insights", "/api/rollups"):
             assert client.get(path).status_code == 200, path
 
     # The next start-up migrates it to UTC, idempotently.
@@ -2776,21 +2489,20 @@ async def test_challenge_with_naive_time_does_not_500(tmp_path):
 
 @pytest.mark.asyncio
 async def test_challenge_with_offset_time_selects_correct_readings(tmp_path):
-    store, account_id, session, app = await _utc_setup(tmp_path)
+    store, account_id, _, _ = await _utc_setup(tmp_path)
     for minute in (0, 10, 20):                    # 08:00-08:20 UTC
         await _seed_reading(store, f"2026-07-02T08:{minute:02d}:00Z", spo2=95)
     await _seed_reading(store, "2026-07-02T10:10:00Z", spo2=97)   # outside it
 
-    with client_for(app, session) as client:
-        # 10:00-10:30 at +02:00 is 08:00-08:30 UTC.
-        created = client.post(
-            "/api/oxygen-challenges",
-            json={"start_time": "2026-07-02T10:00:00+02:00", "end_time": "2026-07-02T10:30:00+02:00"},
-        ).json()
-        assert created["start_time"] == "2026-07-02T08:00:00+00:00"
-        detail = client.get(f"/api/oxygen-challenges/{created['id']}").json()
+    # 10:00-10:30 at +02:00 is 08:00-08:30 UTC.
+    async with aiosqlite.connect(store.db_path) as db:
+        await db.execute(
+            "INSERT INTO oxygen_challenges (account_id, start_time, end_time) VALUES (?, ?, ?)",
+            (account_id, "2026-07-02T10:00:00+02:00", "2026-07-02T10:30:00+02:00"),
+        )
+        await db.commit()
 
-    assert detail["summary"]["total_samples"] == 3
+    store = ReadingStore(store.db_path)
     excluded = await store.exclude_challenge_readings(
         await store.get_analysis_readings(hours=None, account_ids=[account_id]),
         account_ids=[account_id],
@@ -2884,6 +2596,8 @@ def env_pollers(monkeypatch):
         def __init__(self, account_id):
             self.account_id = account_id
             self.status = "ok"
+            self.interval_seconds = 30
+            self.recording_fault = False
 
         def start(self):
             started.append(self.account_id)
@@ -2953,91 +2667,3 @@ async def test_env_credentials_do_not_collect_for_ambiguous_or_disconnected_matc
     assert env_pollers == []
     assert len(await store.list_accounts()) == (2 if case == "duplicate" else 1)
     assert "OWLET_EMAIL" in caplog.text
-
-
-# Final release P0-9: chart libraries are vendored and served locally.
-
-@pytest.mark.asyncio
-async def test_data_and_share_pages_load_vendored_chart_libraries_without_a_session(tmp_path):
-    import re
-    from pathlib import Path
-
-    store = ReadingStore(tmp_path / "owlet.sqlite3")
-    await store.init()
-    token = "share-token-with-enough-length"
-    auth = AuthStore(store.db_path)
-    user, session = await make_user(auth, "owner@example.test")
-    await store.create_account(email="sock@owlet.test", user_id=user["id"])
-    app = create_app(store=store, settings=_test_settings(owlet_share_token=token), start_poller=False, auth_store=auth)
-    vendor = Path("app/static/vendor")
-    with client_for(app, session) as client:
-        pages = [client.get("/data").text, client.get(f"/share/{token}").text]
-    with client_for(app) as anonymous:
-        for html in pages:
-            assert "cdn.jsdelivr.net" not in html
-            srcs = re.findall(r'<script src="(/static/vendor/[^"]+)"', html)
-            assert srcs == [
-                "/static/vendor/chart.umd.min.js",
-                "/static/vendor/hammer.min.js",
-                "/static/vendor/chartjs-plugin-zoom.min.js",
-            ]
-            for src in srcs:
-                response = anonymous.get(src)
-                assert response.status_code == 200
-                assert response.headers["content-type"].startswith("application/javascript")
-                assert response.content == (vendor / src.rsplit("/", 1)[1]).read_bytes()
-                assert b"MIT" in response.content[:400]  # licence banner kept
-        for missing in ("README.md", "LICENSE-chart.js.md", "nope.js", "..%2F..%2Fmain.py"):
-            assert anonymous.get(f"/static/vendor/{missing}").status_code == 404
-
-
-# Final release P0-10: the share page runs data.js without shell.js.
-
-_O2_CHECK = r"""
-const vm = require('node:vm');
-const fs = require('node:fs');
-const [dataPath, shellPath] = process.argv.slice(1);
-const data = fs.readFileSync(dataPath, 'utf8');
-const shell = fs.readFileSync(shellPath, 'utf8');
-const firstUse = data.indexOf('window.owletO2(');
-const fallback = data.match(/^[\s\S]*?\nif \(!window\.owletO2\) \{\n[\s\S]*?\n\}\n/);
-if (!fallback || fallback[0].length > firstUse) throw new Error('no owletO2 fallback before first use');
-const shellDefs = shell.match(/  window\.OWLET_O2_DEFAULTS = [^\n]*\n/)[0] +
-  shell.match(/  window\.owletO2 = function \(prefs\) \{[\s\S]*?\n  \};\n/)[0];
-const run = (code) => { const window = {}; vm.runInNewContext(code, { window }); return window.owletO2; };
-const mine = run(fallback[0]), theirs = run(shellDefs);
-for (const prefs of [null, {}, { o2_warn_threshold: 93, o2_critical_threshold: 88 },
-  { o2_warn_threshold: 92, o2_critical_threshold: 95 }, { o2_warn_threshold: 'x', o2_critical_threshold: 50 }]) {
-  const a = JSON.stringify(mine(prefs)), b = JSON.stringify(theirs(prefs));
-  if (a !== b) throw new Error(`differs for ${JSON.stringify(prefs)}: ${a} vs ${b}`);
-}
-console.log(JSON.stringify(mine(null)));
-"""
-
-
-@pytest.mark.asyncio
-async def test_share_page_has_owlet_o2_without_shell_js(tmp_path):
-    import shutil
-    import subprocess
-    from pathlib import Path
-
-    store = ReadingStore(tmp_path / "owlet.sqlite3")
-    await store.init()
-    token = "share-token-with-enough-length"
-    auth = AuthStore(store.db_path)
-    app = create_app(store=store, settings=_test_settings(owlet_share_token=token), start_poller=False, auth_store=auth)
-    with client_for(app) as anonymous:
-        html = anonymous.get(f"/share/{token}").text
-    assert "/static/pages/data.js" in html and "/static/pages/shell.js" not in html
-
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node is not installed")
-    pages = Path("app/static/pages")
-    result = subprocess.run(
-        [node, "-e", _O2_CHECK, str(pages / "data.js"), str(pages / "shell.js")],
-        capture_output=True, text=True, timeout=60,
-    )
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == '{"warn":90,"critical":86}'
-

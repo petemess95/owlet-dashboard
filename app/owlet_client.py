@@ -125,14 +125,6 @@ class OwletClient:
         self.socks: list[Sock] = []
 
     @property
-    def sock(self) -> Sock | None:
-        return self.socks[0] if self.socks else None
-
-    @sock.setter
-    def sock(self, value: Sock | None) -> None:
-        self.socks = [] if value is None else [value]
-
-    @property
     def tokens(self) -> dict[str, Any]:
         return dict(self.api.tokens)
 
@@ -220,8 +212,6 @@ class OwletClient:
         for sock in self.socks:
             try:
                 result.readings.append(await self._read_sock(sock))
-            except asyncio.CancelledError:
-                raise
             except Exception as exc:
                 last_exc = exc
                 result.failures[str(sock.serial)] = exc

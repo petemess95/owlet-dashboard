@@ -1,4 +1,5 @@
 
+    const { fetchJson, refreshGate, scopeQuery, startReport } = window.owletRuntime;
     const BUCKET_MIN = 5;
     const BUCKET_SEC = BUCKET_MIN * 60;
     // Oxygen severity tiers from the account's settings (defaults until loaded).
@@ -6,6 +7,8 @@
     let rollups = [];
     let deviceName = 'your little one';
     let nightOffset = 0; // 0 = most recent night
+    let refreshFailed = false;
+    const beginNightRefresh = refreshGate(scopeQuery);
 
     const el = id => document.getElementById(id);
     const esc = text => String(text ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -23,14 +26,6 @@
 
     // The user's night window (default 7 PM -> 7 AM); loaded from preferences in boot().
     let NIGHT = { start: 19 * 60, end: 7 * 60 };
-    function nightWindowFrom(prefs) {
-      const toMin = (value, fallback) => {
-        const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(value || '');
-        return m ? Number(m[1]) * 60 + Number(m[2]) : fallback;
-      };
-      const win = { start: toMin(prefs.night_start, 19 * 60), end: toMin(prefs.night_end, 7 * 60) };
-      return win.start > win.end ? win : { start: 19 * 60, end: 7 * 60 }; // night must cross midnight
-    }
 
     function nightWindow(offset) {
       // A "night" spans the configured window, local time. The most recent
@@ -72,7 +67,7 @@
       const BUCKET_MS = BUCKET_SEC * 1000;
       const covered = new Set();
       buckets.forEach(row => {
-        if (measuredSec(row) > 0) covered.add(Math.floor(Date.parse(row.bucket_start) / BUCKET_MS));
+        if (row.measured_seconds > 0) covered.add(Math.floor(Date.parse(row.bucket_start) / BUCKET_MS));
       });
       const startMs = win.start.getTime();
       const endMs = Math.min(win.end.getTime(), win.inProgress ? Date.now() : Infinity);
@@ -86,13 +81,6 @@
       if (gapStart != null && endMs > gapStart) gaps.push({ start: gapStart, end: endMs });
       return gaps.map(g => ({ start: new Date(g.start), end: new Date(g.end), sec: (g.end - g.start) / 1000 }));
     }
-    // Seconds a rollup row was actually measured; older servers sent no
-    // measured_seconds, so fall back to the bucket for rows with oxygen.
-    function measuredSec(row) {
-      if (row.measured_seconds != null) return row.measured_seconds;
-      return row.avg_oxygen_saturation != null ? BUCKET_SEC : 0;
-    }
-
     function nightStats(buckets, win) {
       let sleep = 0, deep = 0, awake = 0, covered = 0;
       let o2sum = 0, o2n = 0, hrSum = 0, hrN = 0, minO2 = null, minO2At = null;
@@ -100,7 +88,7 @@
         sleep += row.sleep_seconds || 0;
         deep += row.deep_sleep_seconds || 0;
         awake += row.awake_seconds || 0;
-        covered += measuredSec(row);
+        covered += row.measured_seconds;
         if (row.avg_oxygen_saturation != null) { o2sum += row.avg_oxygen_saturation; o2n++; }
         if (row.avg_heart_rate != null) { hrSum += row.avg_heart_rate; hrN++; }
         if (row.min_oxygen_saturation != null && (minO2 === null || row.min_oxygen_saturation < minO2)) {
@@ -121,16 +109,12 @@
 
     function dipEvents(buckets) {
       // A "dip" groups adjacent 5m buckets whose floor fell under the warning
-      // tier — but the
-      // bucket span wildly overstates a blip, so we carry the actual seconds
-      // bucket over-reports, so we take the seconds actually spent under it
-      // (low_oxygen_seconds) and report THAT.
+      // tier and sums the measured time spent below that threshold.
       const dips = [];
       let current = null;
       buckets.forEach(row => {
         const low = row.min_oxygen_saturation != null && row.min_oxygen_saturation < O2.warn;
         if (low) {
-          const lowSec = row.low_oxygen_seconds != null ? row.low_oxygen_seconds : BUCKET_SEC;
           if (!current) {
             current = { start: new Date(row.bucket_start), min: row.min_oxygen_saturation,
                         minAt: new Date(row.bucket_start), lowSec: 0 };
@@ -138,7 +122,7 @@
             current.min = row.min_oxygen_saturation;
             current.minAt = new Date(row.bucket_start);
           }
-          current.lowSec += lowSec;
+          current.lowSec += row.low_oxygen_seconds;
           current.end = new Date(new Date(row.bucket_start).getTime() + BUCKET_SEC * 1000);
         } else if (current) { dips.push(current); current = null; }
       });
@@ -259,7 +243,7 @@
         : `No oxygen dips below ${O2.warn}%.`;
       return `<section class="timeline-card card" aria-labelledby="tlTitle">
         <div class="card-head"><h2 class="card-title" id="tlTitle">The night, minute by minute</h2>
-          <a href="/data?focus=${nightFocus}&span=${nightSpan}" data-workbench>Raw trace →</a></div>
+          <a href="/?focus=${nightFocus}&span=${nightSpan}">Raw trace →</a></div>
         <div class="tl-well">
           <p class="sr-only">Timeline from ${fmtClock(win.start)} to ${fmtClock(win.end)}: oxygen above, sleep stages below. ${dipSummary}</p>
           <p class="tl-readout" id="tlReadout"></p>
@@ -439,7 +423,7 @@
             <span class="ev-on">● on the timeline</span>
             <span class="depth"><span aria-hidden="true">${dipGlyph(dip)}</span> ${low}%</span>
           </button>
-          <a class="ev-trace" href="/data?focus=${encodeURIComponent(focus)}&span=45&label=${label}"
+          <a class="ev-trace" href="/?focus=${encodeURIComponent(focus)}&span=45&label=${label}"
             title="Open the raw trace around this dip"
             aria-label="Open the raw trace around the ${fmtClock(dip.start)} dip">Trace →</a></li>`;
       }).join('');
@@ -516,16 +500,22 @@
       return nightOffset === 0 ? `${slept} last night` : slept;
     }
 
+    function renderNightStatus(win) {
+      const label = win.start.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' });
+      const status = nightOffset === 0 && refreshFailed ? ' · refresh failed, showing last known data'
+        : win.inProgress ? ' · still collecting' : '';
+      el('nightSub').textContent = label + status;
+    }
+
     function render() {
       const win = nightWindow(nightOffset);
       const buckets = bucketsIn(win);
       const stats = nightStats(buckets, win);
       const dips = dipEvents(buckets);
       const enough = !!stats.coveredSec && stats.coveredSec >= 1800;
-      const label = win.start.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' });
       if (shownOffset !== nightOffset) { selectedDip = null; shownOffset = nightOffset; }
       el('nightKicker').textContent = nightOffset === 0 ? (win.inProgress ? 'Tonight' : 'Last night') : 'The night of';
-      el('nightSub').textContent = `${label}${win.inProgress ? ' · still collecting' : ''}`;
+      renderNightStatus(win);
       el('nightTitle').innerHTML = headline(stats, win, enough);
       el('lede').innerHTML = narrative(stats, dips, win.inProgress);
       el('nextNight').disabled = nightOffset === 0;
@@ -551,76 +541,37 @@
       if (again) again.focus({ preventScroll: true });
     }
 
-    let bootRetryMs = 5000, bootTimer = null, booted = false;
-    // Throws on any non-2xx so callers keep their last good data; a 401
-    // means the session ended, so go sign in again instead of showing stale numbers.
-    async function fetchJson(url) {
-      const res = await fetch(url);
-      if (res.status === 401) { window.location.assign('/login'); throw new Error('HTTP 401'); }
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      return res.json();
-    }
-
-    // The device list decides which sock's rollups to fetch. Never fall back
-    // to an unscoped request: on a two-sock account that mixes both socks.
-    async function fetchDevices(url) {
-      let wait = 500;
-      for (let attempt = 1; ; attempt++) {
-        try { return await fetchJson(url); }
-        catch (error) {
-          if (attempt >= 3) { const e = new Error('devices'); e.devices = true; throw e; }
-          await new Promise(resolve => setTimeout(resolve, wait));
-          wait *= 2;
-        }
-      }
-    }
-
     async function boot() {
-      let scopeQ = '';
-      try {
-        const accounts = await fetchJson('/api/accounts');
-        const list = accounts.accounts || [];
-        const account = window.owletActiveAccount ? window.owletActiveAccount(list) : list[0];
-        const accountId = account ? account.id : null;
-        const devUrl = accountId != null
-          ? `/api/devices?account=${encodeURIComponent(String(accountId))}`
-          : '/api/devices';
-        const devices = await fetchDevices(devUrl);
-        const devList = devices.devices || [];
-        const storedSerial = localStorage.getItem('owletSelectedDeviceSerial');
-        const chosenDev = (storedSerial && devList.find(d => d.serial === storedSerial)) || devList[0];
-        const deviceSerial = chosenDev ? chosenDev.serial : null;
-        scopeQ = window.owletScopeParams ? window.owletScopeParams(accountId, deviceSerial) : '';
-        const rollupData = await fetchJson(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQ}`);
+      await startReport(async ({ account }) => {
+        const rollupData = await fetchJson(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQuery()}`);
         rollups = rollupData.rollups || [];
         const prefs = (account && account.dashboard_preferences) || {};
-        if (prefs.baby_name) deviceName = prefs.baby_name;
+        deviceName = prefs.baby_name || 'your little one';
         O2 = window.owletO2(prefs);
-        NIGHT = nightWindowFrom(prefs);
-      } catch (error) {
+        NIGHT = window.OwletInsights.nightWindowFrom(prefs);
+      }, error => {
         el('nightSub').textContent = 'could not load — retrying';
         el('lede').textContent = error && error.devices
           ? 'Couldn’t load devices. Retrying…'
           : 'Could not load readings — is the collector running? Retrying…';
-        if (bootTimer) clearTimeout(bootTimer);
-        const wait = bootRetryMs;
-        bootRetryMs = Math.min(30000, bootRetryMs * 2);
-        bootTimer = setTimeout(boot, wait);
-        return;
-      }
-      bootRetryMs = 5000;
-      bootTimer = null;
+      }, 3);
       render();
-      if (booted) return;
-      booted = true;
       el('content').addEventListener('click', onDipClick);
       window.addEventListener('resize', layoutMarks);
       el('prevNight').addEventListener('click', () => { nightOffset = Math.min(6, nightOffset + 1); render(); });
       el('nextNight').addEventListener('click', () => { nightOffset = Math.max(0, nightOffset - 1); render(); });
       setInterval(async () => {   // keep "still collecting" nights fresh
         if (nightOffset !== 0 || document.hidden) return;
-        const data = await fetchJson(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQ}`).catch(() => null);
-        if (data) { rollups = data.rollups || rollups; render(); }
+        const request = beginNightRefresh();
+        const data = await fetchJson(`/api/rollups?bucket=5m&hours=336&limit=100000${scopeQuery()}`).catch(() => null);
+        if (!request.settle()) return;
+        refreshFailed = !data;
+        if (data) {
+          rollups = data.rollups || rollups;
+          render();
+        } else {
+          renderNightStatus(nightWindow(nightOffset));
+        }
       }, 300000);
     }
     boot();

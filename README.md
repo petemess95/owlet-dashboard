@@ -34,10 +34,10 @@ controller snooze).
 
 ![Today page showing live oxygen, pulse rate, movement, and sleep summary](docs/screenshots/today.png)
 
-| Tonight — Overnight Timeline | Rhythms — Two-Week Sleep Patterns | Data — Raw Vitals Workbench |
-|---|---|---|
-| ![Tonight page](docs/screenshots/tonight.png) | ![Rhythms page](docs/screenshots/rhythms.png) | ![Data workbench](docs/screenshots/data.png) |
-| Minute-by-minute sleep stages paired with 5-minute oxygen lows and dip summaries. | Half-hour sleep heatmap and day-night rhythm trend over two weeks. | Full zoomable raw-data trace, CSV export, daily insights, and O₂ challenge tracking. |
+| Tonight — Overnight Timeline | Rhythms — Two-Week Sleep Patterns |
+|---|---|
+| ![Tonight page](docs/screenshots/tonight.png) | ![Rhythms page](docs/screenshots/rhythms.png) |
+| Minute-by-minute sleep stages paired with 5-minute oxygen lows and dip summaries. | Half-hour sleep heatmap and day-night rhythm trend over two weeks. |
 
 ### Desktop Alert Overlays (Ambient Horizon)
 
@@ -61,8 +61,8 @@ controller snooze).
   stages with oxygen trends and a list of any oxygen dips below your thresholds.
 - **Rhythms:** A two-week, half-hour-by-half-hour sleep heatmap and day-night sleep share
   chart so you can see naps and nighttime sleep consolidate over time.
-- **Data Workbench:** Dense raw-data explorer with pan/zoom, smoothing options, sleep-color
-  overlays, CSV export, daily insights, and oxygen challenge windows.
+- **Reading traces:** Open readings around a dip, heatmap cell, or notification in the
+  focus modal. Export readings as CSV from Settings.
 - **Night-Sky Theme & PWA:** Modern light and dark themes across Today, Tonight, Rhythms,
   and sign-in pages, installable as a Progressive Web App on phones and tablets.
 
@@ -97,15 +97,10 @@ controller snooze).
 ### Option 1: Windows Desktop App
 
 [Download the latest installer](https://github.com/petemess95/owlet-dashboard/releases/latest).
-On first launch, choose how you want to run it:
-
-- **Connect to a live server (Recommended if you run Docker):** Uses the desktop app as a
-  **view-only** window for your always-on server, giving you uninterrupted 24/7 history
-  (view-only — no native PC alerts, widget, or alarm; use **Collect on this PC** for native
-  PC alerts).
-- **Collect on this PC:** Standalone mode with no server required. Records only while the
-  app is open and the PC is awake (sleep leaves permanent gaps), and enables native PC
-  alerts, the desktop widget, and the alarm.
+On first launch, sign in to your Owlet account to start collecting on this PC.
+The app provides native PC alerts, the desktop widget, and the alarm. It records
+while the app is open and the PC is awake. Sleep leaves permanent gaps.
+If your Owlet login already has a Docker collector, use its web dashboard.
 
 > [!IMPORTANT]
 > Run **only one collector per Owlet login**, or the collectors will sign each other out and

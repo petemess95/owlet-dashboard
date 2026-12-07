@@ -3,20 +3,31 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import aiosqlite
 
-from app.analytics import duration_cap
+from app.analytics import MAX_DURATION_GAP_SECONDS, PreparedHistory
 from app.models import OwletReading, newest_status_timestamp, raw_alert_mask_has, raw_flag_active
 from app.notifications import NotificationEvent, extract_notifications
-from app.oxygen_challenges import challenge_analysis, parse_time, reading_in_any_period
-from app.quality import FrozenVitalsDetector, is_offline_reading
+from app.quality import FrozenVitalsDetector, is_offline_reading, reading_in_any_period
 from app.security import protect_secret, unprotect_secret
+from app.timeutil import parse_time
 
 logger = logging.getLogger(__name__)
+
+_READING_COLUMNS = """device_serial, recorded_at, heart_rate, oxygen_saturation, battery,
+                      movement, sleep_state, skin_temperature"""
+_READING_STATUS_COLUMNS = "battery_minutes, movement_bucket, oxygen_10_av, signal_strength, charging"
+_OFFLINE_FLAG_COLUMNS = """json_extract(raw_json, '$.sock_disconnected'),
+                           json_extract(raw_json, '$.SOCK_DISCON_ALRT.value'),
+                           json_extract(raw_json, '$.sock_off'),
+                           json_extract(raw_json, '$.SOCK_OFF.value'),
+                           json_extract(raw_json, '$.alerts_mask'),
+                           json_extract(raw_json, '$.vitals_frozen')"""
 
 
 # Per-reading raw storage keeps only what changes and what downstream code
@@ -262,11 +273,15 @@ class ReadingStore:
                 """
             )
             await self._ensure_account_schema(db)
+            closed_challenges = await self._close_open_challenges(db)
+            await self._ensure_challenge_times_utc(db)
             if run_backfills:
                 await self._ensure_notification_backfill(db)
                 await self._ensure_frozen_vitals_backfill(db)
             await db.commit()
         self._schema_ready = True
+        if closed_challenges:
+            logger.info("Closed %d open oxygen challenges", closed_challenges)
 
     async def run_deferred_backfills(self) -> None:
         """Run non-blocking schema data backfills after startup begins serving."""
@@ -277,8 +292,6 @@ class ReadingStore:
                 await self._ensure_notification_backfill(db)
                 await self._ensure_frozen_vitals_backfill(db)
                 await db.commit()
-        except asyncio.CancelledError:
-            raise
         except Exception:
             logger.exception("Deferred database backfill failed")
 
@@ -290,7 +303,6 @@ class ReadingStore:
         await self._ensure_care_event_columns(db)
         await self._ensure_notifications_account_schema(db, default_account_id)
         await self._ensure_challenges_account_schema(db, default_account_id)
-        await self._ensure_challenge_times_utc(db)
         await db.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_readings_account_device_time_unique "
             "ON readings(account_id, device_serial, recorded_at)"
@@ -474,6 +486,22 @@ class ReadingStore:
         await db.execute("ALTER TABLE oxygen_challenges ADD COLUMN account_id INTEGER")
         await db.execute("UPDATE oxygen_challenges SET account_id = ? WHERE account_id IS NULL", (default_account_id,))
 
+    async def _close_open_challenges(self, db: aiosqlite.Connection) -> int:
+        """Pin each legacy open period at the latest stored reading for its account."""
+        cursor = await db.execute(
+            """
+            UPDATE oxygen_challenges
+            SET end_time = COALESCE(
+                (SELECT MAX(recorded_at) FROM readings
+                 WHERE readings.account_id = oxygen_challenges.account_id),
+                ?
+            )
+            WHERE end_time IS NULL OR end_time = ''
+            """,
+            (datetime.now(UTC).isoformat(),),
+        )
+        return cursor.rowcount
+
     async def _ensure_challenge_times_utc(self, db: aiosqlite.Connection) -> None:
         """Rewrite challenge times stored with another offset (or none) to UTC.
 
@@ -570,10 +598,7 @@ class ReadingStore:
                     return 0
             for table in ("readings", "notifications", "oxygen_challenges",
                           "care_events", "device_snapshots"):
-                try:
-                    await db.execute(f"DELETE FROM {table} WHERE account_id = ?", (account_id,))
-                except Exception:  # a table may not exist on very old DBs
-                    pass
+                await db.execute(f"DELETE FROM {table} WHERE account_id = ?", (account_id,))
             cursor = await db.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
             await db.commit()
             return cursor.rowcount or 0
@@ -898,32 +923,31 @@ class ReadingStore:
             "updated_at": row[4],
         }
 
-    async def _latest_timestamp(
+    async def _anchored_history_where(
         self,
-        device_serial: str | None = None,
-        account_id: int | None = None,
-        account_ids: list[int] | None = None,
-    ) -> str | None:
-        await self.init()
-        if account_ids is not None and not account_ids:
-            return None
-        where_parts: list[str] = []
-        params: list[Any] = []
-        if account_id is not None:
-            where_parts.append("account_id = ?")
-            params.append(account_id)
-        elif account_ids is not None:
-            placeholders = ",".join("?" for _ in account_ids)
-            where_parts.append(f"account_id IN ({placeholders})")
-            params.extend(account_ids)
-        if device_serial:
-            where_parts.append("device_serial = ?")
-            params.append(device_serial)
+        *,
+        hours: int | None,
+        device_serial: str | None,
+        account_id: int | None,
+        account_ids: list[int] | None,
+    ) -> tuple[str, list[Any]]:
+        where_parts, params = _reading_scope(device_serial, account_id, account_ids)
         where = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
         async with self._connect() as db:
             cursor = await db.execute(f"SELECT MAX(recorded_at) FROM readings {where}", params)
             row = await cursor.fetchone()
-            return row[0] if row and row[0] else None
+        if row and row[0]:
+            latest = parse_time(row[0])
+            now_utc = datetime.now(UTC)
+            max_allowed = now_utc + timedelta(seconds=120)
+            if latest > max_allowed:
+                where_parts.append("recorded_at <= ?")
+                params.append(max_allowed.isoformat())
+            if hours is not None:
+                cutoff = min(latest, now_utc) - timedelta(hours=int(hours))
+                where_parts.append("recorded_at >= ?")
+                params.append(cutoff.isoformat())
+        return (f"WHERE {' AND '.join(where_parts)}" if where_parts else ""), params
 
     async def get_readings(
         self,
@@ -933,61 +957,114 @@ class ReadingStore:
         account_id: int | None = None,
         account_ids: list[int] | None = None,
     ) -> list[OwletReading]:
+        return await self._get_anchored_readings(
+            hours=hours, limit=limit, device_serial=device_serial,
+            account_id=account_id, account_ids=account_ids, include_raw=True,
+        )
+
+    async def get_analysis_readings(
+        self,
+        hours: int | None = 24,
+        limit: int = 100_000,
+        device_serial: str | None = None,
+        account_id: int | None = None,
+        account_ids: list[int] | None = None,
+    ) -> list[OwletReading]:
+        """Return readings without materializing large raw payloads."""
+        return await self._get_anchored_readings(
+            hours=hours, limit=limit, device_serial=device_serial,
+            account_id=account_id, account_ids=account_ids, include_raw=False,
+        )
+
+    async def _get_anchored_readings(
+        self,
+        *,
+        hours: int | None,
+        limit: int,
+        device_serial: str | None,
+        account_id: int | None,
+        account_ids: list[int] | None,
+        include_raw: bool,
+    ) -> list[OwletReading]:
         await self.init()
         if account_ids is not None and not account_ids:
             return []
-        latest = await self._latest_timestamp(
-            device_serial=device_serial, account_id=account_id, account_ids=account_ids
+        where, params = await self._anchored_history_where(
+            hours=hours, device_serial=device_serial, account_id=account_id, account_ids=account_ids
         )
-        where_parts: list[str] = []
-        params: list[Any] = []
-        if account_id is not None:
-            where_parts.append("account_id = ?")
-            params.append(account_id)
-        elif account_ids is not None:
-            placeholders = ",".join("?" for _ in account_ids)
-            where_parts.append(f"account_id IN ({placeholders})")
-            params.extend(account_ids)
-        if device_serial:
-            where_parts.append("device_serial = ?")
-            params.append(device_serial)
-        if latest:
-            latest_dt = datetime.fromisoformat(latest)
-            if latest_dt.tzinfo is None:
-                latest_dt = latest_dt.replace(tzinfo=UTC)
-            else:
-                latest_dt = latest_dt.astimezone(UTC)
-            now_utc = datetime.now(UTC)
-            max_allowed = now_utc + timedelta(seconds=120)
-            if latest_dt > max_allowed:
-                where_parts.append("recorded_at <= ?")
-                params.append(max_allowed.isoformat())
-            if hours is not None:
-                anchor = min(latest_dt, now_utc)
-                cutoff = anchor - timedelta(hours=int(hours))
-                where_parts.append("recorded_at >= ?")
-                params.append(cutoff.isoformat())
-        where = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
-        params.append(limit)
-
+        raw_columns = "raw_json" if include_raw else _OFFLINE_FLAG_COLUMNS
+        reconstruct = self._row_to_reading if include_raw else self._row_to_analysis_reading
         async with self._connect() as db:
-            # DESC + reverse: when the window holds more rows than the limit,
-            # the NEWEST must survive — an ASC limit silently drops today.
+            # Take the newest rows when the window exceeds the limit, then
+            # restore chronological order for display and statistics.
             cursor = await db.execute(
                 f"""
-                SELECT device_serial, recorded_at, heart_rate, oxygen_saturation, battery,
-                       movement, sleep_state, skin_temperature, raw_json,
-                       battery_minutes, movement_bucket, oxygen_10_av, signal_strength, charging
+                SELECT {_READING_COLUMNS}, {raw_columns}, {_READING_STATUS_COLUMNS}
                 FROM readings
                 {where}
                 ORDER BY recorded_at DESC
                 LIMIT ?
                 """,
-                params,
+                [*params, limit],
             )
             rows = await cursor.fetchall()
+        return [reconstruct(row) for row in reversed(rows)]
 
-        return [self._row_to_reading(row) for row in reversed(rows)]
+    async def iter_reading_csv_batches(
+        self,
+        *,
+        account_ids: list[int],
+        device_serial: str | None,
+        since: datetime | None,
+        until: datetime,
+    ) -> AsyncIterator[list[tuple[Any, ...]]]:
+        """Read stored measurements in bounded batches without holding a connection between batches."""
+        if not account_ids:
+            return
+        await self.init()
+        # Bound the export to existing rows even when the collector keeps inserting.
+        async with self._connect() as db:
+            async with db.execute("SELECT MAX(id) FROM readings") as cursor:
+                (max_id,) = await cursor.fetchone()
+        if max_id is None:
+            return
+
+        placeholders = ",".join("?" for _ in account_ids)
+        filters = [f"account_id IN ({placeholders})", "id <= ?"]
+        params: list[Any] = [*account_ids, max_id]
+        if device_serial is not None:
+            filters.append("device_serial = ?")
+            params.append(device_serial)
+        if since is not None:
+            filters.append("recorded_at BETWEEN ? AND ?")
+            params.extend((since.isoformat(), until.isoformat()))
+
+        batch_size = 2000
+        where = " AND ".join(filters)
+        keyset = ""
+        batch_params = [*params, batch_size]
+        while True:
+            async with self._connect() as db:
+                async with db.execute(
+                    f"""
+                    SELECT recorded_at, id, device_serial, heart_rate, oxygen_saturation,
+                           movement, sleep_state, battery, skin_temperature
+                    FROM readings
+                    WHERE {where}{keyset}
+                    ORDER BY recorded_at, id
+                    LIMIT ?
+                    """,
+                    batch_params,
+                ) as cursor:
+                    rows = await cursor.fetchall()
+            if not rows:
+                break
+            latest_timestamp, latest_id, *_ = rows[-1]
+            yield [(timestamp, *values) for timestamp, _id, *values in rows]
+            if len(rows) < batch_size:
+                break
+            keyset = " AND (recorded_at, id) > (?, ?)"
+            batch_params = [*params, latest_timestamp, latest_id, batch_size]
 
     async def latest_reading_device(self, account_ids: list[int]) -> tuple[int, str] | None:
         """(account_id, device_serial) of the newest reading in these accounts."""
@@ -1024,14 +1101,9 @@ class ReadingStore:
         since_utc = since.replace(tzinfo=UTC) if since.tzinfo is None else since.astimezone(UTC)
         async with self._connect() as db:
             cursor = await db.execute(
-                """
+                f"""
                 SELECT recorded_at, oxygen_saturation,
-                       json_extract(raw_json, '$.sock_disconnected'),
-                       json_extract(raw_json, '$.SOCK_DISCON_ALRT.value'),
-                       json_extract(raw_json, '$.sock_off'),
-                       json_extract(raw_json, '$.SOCK_OFF.value'),
-                       json_extract(raw_json, '$.alerts_mask'),
-                       json_extract(raw_json, '$.vitals_frozen')
+                       {_OFFLINE_FLAG_COLUMNS}
                 FROM readings
                 WHERE account_id = ? AND device_serial = ? AND recorded_at >= ?
                   AND oxygen_saturation IS NOT NULL AND oxygen_saturation > 0
@@ -1088,14 +1160,9 @@ class ReadingStore:
         since_utc = _utc_iso(since)
         async with self._connect() as db:
             cursor = await db.execute(
-                """
+                f"""
                 SELECT recorded_at, sleep_state, charging, heart_rate, oxygen_saturation,
-                       json_extract(raw_json, '$.sock_disconnected'),
-                       json_extract(raw_json, '$.SOCK_DISCON_ALRT.value'),
-                       json_extract(raw_json, '$.sock_off'),
-                       json_extract(raw_json, '$.SOCK_OFF.value'),
-                       json_extract(raw_json, '$.alerts_mask'),
-                       json_extract(raw_json, '$.vitals_frozen')
+                       {_OFFLINE_FLAG_COLUMNS}
                 FROM readings
                 WHERE account_id = ? AND device_serial = ? AND recorded_at >= ?
                 ORDER BY recorded_at DESC
@@ -1125,103 +1192,53 @@ class ReadingStore:
         await self.init()
         if account_ids is not None and not account_ids:
             return []
-        where_parts = ["recorded_at >= ?", "recorded_at < ?"]
-        params: list[Any] = [_utc_iso(start), _utc_iso(end)]
-        if account_ids is not None:
-            placeholders = ",".join("?" for _ in account_ids)
-            where_parts.append(f"account_id IN ({placeholders})")
-            params.extend(account_ids)
-        if device_serial:
-            where_parts.append("device_serial = ?")
-            params.append(device_serial)
+        scope, scope_params = _reading_scope(device_serial, None, account_ids)
+        where_parts = ["recorded_at >= ?", "recorded_at < ?", *scope]
+        params = [_utc_iso(start), _utc_iso(end), *scope_params, limit]
         async with self._connect() as db:
             cursor = await db.execute(
                 f"""
-                SELECT device_serial, recorded_at, heart_rate, oxygen_saturation, battery,
-                       movement, sleep_state, skin_temperature, raw_json,
-                       battery_minutes, movement_bucket, oxygen_10_av, signal_strength, charging
+                SELECT {_READING_COLUMNS}, raw_json, {_READING_STATUS_COLUMNS}
                 FROM readings
                 WHERE {' AND '.join(where_parts)}
                 ORDER BY recorded_at ASC
                 LIMIT ?
                 """,
-                [*params, limit],
+                params,
             )
             rows = await cursor.fetchall()
         return [self._row_to_reading(row) for row in rows]
 
-    async def get_analysis_readings(
+    async def prepare_history(
         self,
         hours: int | None = 24,
-        limit: int = 100_000,
+        *,
         device_serial: str | None = None,
         account_id: int | None = None,
         account_ids: list[int] | None = None,
-    ) -> list[OwletReading]:
-        """Return readings for summaries without materializing large raw payloads."""
+        limit: int = 100_000,
+        max_gap_seconds: int = MAX_DURATION_GAP_SECONDS,
+    ) -> PreparedHistory:
+        """Load a projected window once and retain its challenge-excluded subset.
 
-        await self.init()
-        if account_ids is not None and not account_ids:
-            return []
-        latest = await self._latest_timestamp(
-            device_serial=device_serial, account_id=account_id, account_ids=account_ids
+        An empty account_ids list denies access. None leaves internal reads
+        unrestricted unless account_id selects a single account.
+        """
+        readings = await self.get_analysis_readings(
+            hours=hours, limit=limit, device_serial=device_serial,
+            account_id=account_id, account_ids=account_ids,
         )
-        where_parts: list[str] = []
-        params: list[Any] = []
-        if account_id is not None:
-            where_parts.append("account_id = ?")
-            params.append(account_id)
-        elif account_ids is not None:
-            placeholders = ",".join("?" for _ in account_ids)
-            where_parts.append(f"account_id IN ({placeholders})")
-            params.extend(account_ids)
-        if device_serial:
-            where_parts.append("device_serial = ?")
-            params.append(device_serial)
-        if latest:
-            latest_dt = datetime.fromisoformat(latest)
-            if latest_dt.tzinfo is None:
-                latest_dt = latest_dt.replace(tzinfo=UTC)
-            else:
-                latest_dt = latest_dt.astimezone(UTC)
-            now_utc = datetime.now(UTC)
-            max_allowed = now_utc + timedelta(seconds=120)
-            if latest_dt > max_allowed:
-                where_parts.append("recorded_at <= ?")
-                params.append(max_allowed.isoformat())
-            if hours is not None:
-                anchor = min(latest_dt, now_utc)
-                cutoff = anchor - timedelta(hours=int(hours))
-                where_parts.append("recorded_at >= ?")
-                params.append(cutoff.isoformat())
-        where = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
-        params.append(limit)
-
-        async with self._connect() as db:
-            # DESC + reverse: when the window holds more rows than the limit,
-            # the NEWEST must survive — an ASC limit silently drops today, which
-            # zeroed every rollup-driven widget on gapless 5s-cadence instances.
-            cursor = await db.execute(
-                f"""
-                SELECT device_serial, recorded_at, heart_rate, oxygen_saturation, battery,
-                       movement, sleep_state, skin_temperature,
-                       json_extract(raw_json, '$.sock_disconnected'),
-                       json_extract(raw_json, '$.SOCK_DISCON_ALRT.value'),
-                       json_extract(raw_json, '$.sock_off'),
-                       json_extract(raw_json, '$.SOCK_OFF.value'),
-                       json_extract(raw_json, '$.alerts_mask'),
-                       battery_minutes, movement_bucket, oxygen_10_av, signal_strength, charging,
-                       json_extract(raw_json, '$.vitals_frozen')
-                FROM readings
-                {where}
-                ORDER BY recorded_at DESC
-                LIMIT ?
-                """,
-                params,
-            )
-            rows = await cursor.fetchall()
-
-        return [self._row_to_analysis_reading(row) for row in reversed(rows)]
+        statistics_readings = await self.exclude_challenge_readings(
+            readings, account_id=account_id, account_ids=account_ids
+        )
+        return PreparedHistory(
+            hours=hours,
+            device_serial=device_serial,
+            account_id=account_id,
+            readings=readings,
+            statistics_readings=statistics_readings,
+            max_gap_seconds=max_gap_seconds,
+        )
 
     async def get_summary(
         self,
@@ -1230,25 +1247,28 @@ class ReadingStore:
         account_id: int | None = None,
         account_ids: list[int] | None = None,
     ) -> dict[str, Any]:
-        readings = await self.get_analysis_readings(
+        history = await self.prepare_history(
             hours=hours, device_serial=device_serial, account_id=account_id, account_ids=account_ids
         )
-        analysis_readings = await self.exclude_challenge_readings(
-            readings, account_id=account_id, account_ids=account_ids
-        )
-        valid_readings = [reading for reading in analysis_readings if not is_offline_reading(reading)]
+        return self.summary_from_history(history)
+
+    @staticmethod
+    def summary_from_history(history: PreparedHistory) -> dict[str, Any]:
+        readings = history.readings
+        statistics_readings = history.statistics_readings
+        valid_readings = [reading for reading in statistics_readings if not is_offline_reading(reading)]
         first_recorded_at = readings[0].recorded_at.isoformat() if readings else None
         last_recorded_at = readings[-1].recorded_at.isoformat() if readings else None
         return {
-            "hours": hours,
-            "window": "all" if hours is None else f"{hours}h",
-            "device_serial": device_serial,
-            "account_id": account_id,
-            "count": len(analysis_readings),
+            "hours": history.hours,
+            "window": "all" if history.hours is None else f"{history.hours}h",
+            "device_serial": history.device_serial,
+            "account_id": history.account_id,
+            "count": len(statistics_readings),
             "total_count": len(readings),
             "valid_count": len(valid_readings),
-            "offline_count": len(analysis_readings) - len(valid_readings),
-            "challenge_count": len(readings) - len(analysis_readings),
+            "offline_count": len(statistics_readings) - len(valid_readings),
+            "challenge_count": len(readings) - len(statistics_readings),
             "first_recorded_at": first_recorded_at,
             "last_recorded_at": last_recorded_at,
             "heart_rate": _metric_summary([r.heart_rate for r in valid_readings]),
@@ -1306,84 +1326,6 @@ class ReadingStore:
             }
             for row in rows
         ]
-
-    async def create_oxygen_challenge(
-        self,
-        start_time: str | datetime,
-        end_time: str | datetime | None = None,
-        label: str = "Oxygen challenge",
-        notes: str = "",
-        account_id: int | None = None,
-    ) -> dict[str, Any]:
-        await self.init()
-        if not account_id:
-            raise ValueError("account_id is required")
-        start = _utc_iso(start_time)
-        end = _utc_iso(end_time) if end_time else None
-        async with self._connect() as db:
-            cursor = await db.execute(
-                """
-                INSERT INTO oxygen_challenges (account_id, start_time, end_time, label, notes, updated_at)
-                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-                """,
-                (account_id, start, end, label or "Oxygen challenge", notes or ""),
-            )
-            await db.commit()
-            challenge_id = int(cursor.lastrowid)
-        return await self.get_oxygen_challenge(challenge_id)
-
-    async def update_oxygen_challenge(
-        self,
-        challenge_id: int,
-        *,
-        start_time: str | datetime | None = None,
-        end_time: str | datetime | None = None,
-        label: str | None = None,
-        notes: str | None = None,
-        clear_end_time: bool = False,
-    ) -> dict[str, Any]:
-        await self.init()
-        current = await self._get_oxygen_challenge_row(challenge_id)
-        if not current:
-            raise KeyError(challenge_id)
-        start = _utc_iso(start_time) if start_time else current[2]
-        end = None if clear_end_time else (_utc_iso(end_time) if end_time else current[3])
-        async with self._connect() as db:
-            await db.execute(
-                """
-                UPDATE oxygen_challenges
-                SET start_time = ?, end_time = ?, label = ?, notes = ?, updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
-                """,
-                (
-                    start,
-                    end,
-                    label if label is not None else current[4],
-                    notes if notes is not None else current[5],
-                    challenge_id,
-                ),
-            )
-            await db.commit()
-        return await self.get_oxygen_challenge(challenge_id)
-
-    async def delete_oxygen_challenge(
-        self,
-        challenge_id: int,
-        account_ids: list[int] | None = None,
-    ) -> int:
-        await self.init()
-        where = "WHERE id = ?"
-        params: list[Any] = [challenge_id]
-        if account_ids is not None:
-            if not account_ids:
-                return 0
-            placeholders = ",".join("?" for _ in account_ids)
-            where += f" AND account_id IN ({placeholders})"
-            params.extend(account_ids)
-        async with self._connect() as db:
-            cursor = await db.execute(f"DELETE FROM oxygen_challenges {where}", params)
-            await db.commit()
-            return cursor.rowcount or 0
 
     async def insert_custom_notification(
         self,
@@ -1510,75 +1452,6 @@ class ReadingStore:
             "duration_min": row[8] if len(row) > 8 else None,
         }
 
-    async def get_oxygen_challenges(
-        self,
-        hours: int | None = 24,
-        limit: int = 100,
-        offset: int = 0,
-        device_serial: str | None = None,
-        account_id: int | None = None,
-        account_ids: list[int] | None = None,
-    ) -> dict[str, Any]:
-        await self.init()
-        if account_ids is not None and not account_ids:
-            return {"items": [], "total": 0, "limit": limit, "offset": offset}
-        rows, total = await self._oxygen_challenge_rows(
-            hours=hours, limit=limit, offset=offset, account_id=account_id, account_ids=account_ids
-        )
-        analysis_hours = None if hours is None else min(24 * 365, max(int(hours) * 2, int(hours) + 24))
-        readings = await self.get_analysis_readings(
-            hours=analysis_hours,
-            limit=100_000,
-            device_serial=device_serial,
-            account_id=account_id,
-            account_ids=account_ids,
-        )
-        latest = readings[-1].recorded_at if readings else None
-        caps = await self._duration_caps({int(row[1]) for row in rows})
-        items = [
-            challenge_analysis(
-                self._row_to_challenge(row), readings, latest, max_gap_seconds=caps[int(row[1])]
-            )
-            for row in rows
-        ]
-        return {"items": items, "total": total, "limit": limit, "offset": offset}
-
-    async def get_oxygen_challenge(
-        self,
-        challenge_id: int,
-        account_id: int | None = None,
-        account_ids: list[int] | None = None,
-    ) -> dict[str, Any]:
-        await self.init()
-        row = await self._get_oxygen_challenge_row(
-            challenge_id, account_id=account_id, account_ids=account_ids
-        )
-        if not row:
-            raise KeyError(challenge_id)
-        challenge_account_id = int(row[1])
-        readings = await self.get_readings(hours=None, limit=100_000, account_id=challenge_account_id)
-        latest = readings[-1].recorded_at if readings else None
-        caps = await self._duration_caps({challenge_account_id})
-        payload = challenge_analysis(
-            self._row_to_challenge(row), readings, latest,
-            max_gap_seconds=caps[challenge_account_id],
-        )
-        start = parse_time(payload["start_time"])
-        end = parse_time(payload["effective_end_time"])
-        duration = end - start
-        prior_start = start - duration
-        payload["readings"] = [
-            reading.model_dump(mode="json", exclude={"raw"})
-            for reading in readings
-            if start <= reading.recorded_at <= end
-        ]
-        payload["prior_readings"] = [
-            reading.model_dump(mode="json", exclude={"raw"})
-            for reading in readings
-            if prior_start <= reading.recorded_at <= start
-        ]
-        return payload
-
     async def exclude_challenge_readings(
         self,
         readings: list[OwletReading],
@@ -1602,93 +1475,15 @@ class ReadingStore:
         await self.init()
         if account_ids is not None and not account_ids:
             return []
-        latest = await self._latest_timestamp(account_id=account_id, account_ids=account_ids)
-        fallback_end = parse_time(latest) if latest else datetime.now(UTC)
-        where = ""
-        params: list[Any] = []
-        if account_id is not None:
-            where = "WHERE account_id = ?"
-            params = [account_id]
-        elif account_ids is not None:
-            placeholders = ",".join("?" for _ in account_ids)
-            where = f"WHERE account_id IN ({placeholders})"
-            params = list(account_ids)
+        scope, params = _reading_scope(None, account_id, account_ids)
+        where = " AND ".join(["end_time IS NOT NULL", "end_time <> ''", *scope])
         async with self._connect() as db:
             cursor = await db.execute(
-                f"SELECT start_time, end_time FROM oxygen_challenges {where} ORDER BY start_time ASC",
+                f"SELECT start_time, end_time FROM oxygen_challenges WHERE {where} ORDER BY start_time ASC",
                 params,
             )
             rows = await cursor.fetchall()
-        return [(parse_time(row[0]), parse_time(row[1]) if row[1] else fallback_end) for row in rows]
-
-    async def _oxygen_challenge_rows(
-        self,
-        hours: int | None = 24,
-        limit: int = 100,
-        offset: int = 0,
-        account_id: int | None = None,
-        account_ids: list[int] | None = None,
-    ) -> tuple[list[tuple[Any, ...]], int]:
-        if account_ids is not None and not account_ids:
-            return [], 0
-        latest = await self._latest_timestamp(account_id=account_id, account_ids=account_ids)
-        where_parts: list[str] = []
-        params: list[Any] = []
-        if account_id is not None:
-            where_parts.append("account_id = ?")
-            params.append(account_id)
-        elif account_ids is not None:
-            placeholders = ",".join("?" for _ in account_ids)
-            where_parts.append(f"account_id IN ({placeholders})")
-            params.extend(account_ids)
-        if latest and hours is not None:
-            cutoff = parse_time(latest) - timedelta(hours=int(hours))
-            where_parts.append("(end_time IS NULL OR end_time >= ?)")
-            params.append(cutoff.isoformat())
-        where = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
-        async with self._connect() as db:
-            count_cursor = await db.execute(f"SELECT COUNT(*) FROM oxygen_challenges {where}", params)
-            count_row = await count_cursor.fetchone()
-            cursor = await db.execute(
-                f"""
-                SELECT id, account_id, start_time, end_time, label, notes, created_at, updated_at
-                FROM oxygen_challenges
-                {where}
-                ORDER BY start_time DESC, id DESC
-                LIMIT ? OFFSET ?
-                """,
-                [*params, limit, offset],
-            )
-            rows = await cursor.fetchall()
-        return rows, int(count_row[0] or 0)
-
-    async def _get_oxygen_challenge_row(
-        self,
-        challenge_id: int,
-        account_id: int | None = None,
-        account_ids: list[int] | None = None,
-    ) -> tuple[Any, ...] | None:
-        if account_ids is not None and not account_ids:
-            return None
-        where = "WHERE id = ?"
-        params: list[Any] = [challenge_id]
-        if account_id is not None:
-            where += " AND account_id = ?"
-            params.append(account_id)
-        elif account_ids is not None:
-            placeholders = ",".join("?" for _ in account_ids)
-            where += f" AND account_id IN ({placeholders})"
-            params.extend(account_ids)
-        async with self._connect() as db:
-            cursor = await db.execute(
-                f"""
-                SELECT id, account_id, start_time, end_time, label, notes, created_at, updated_at
-                FROM oxygen_challenges
-                {where}
-                """,
-                params,
-            )
-            return await cursor.fetchone()
+        return [(parse_time(start), parse_time(end)) for start, end in rows]
 
     async def get_notifications(
         self,
@@ -1702,38 +1497,9 @@ class ReadingStore:
         await self.init()
         if account_ids is not None and not account_ids:
             return {"items": [], "total": 0, "limit": limit, "offset": offset}
-        latest = await self._latest_timestamp(
-            device_serial=device_serial, account_id=account_id, account_ids=account_ids
+        where, params = await self._anchored_history_where(
+            hours=hours, device_serial=device_serial, account_id=account_id, account_ids=account_ids
         )
-        where_parts: list[str] = []
-        params: list[Any] = []
-        if account_id is not None:
-            where_parts.append("account_id = ?")
-            params.append(account_id)
-        elif account_ids is not None:
-            placeholders = ",".join("?" for _ in account_ids)
-            where_parts.append(f"account_id IN ({placeholders})")
-            params.extend(account_ids)
-        if device_serial:
-            where_parts.append("device_serial = ?")
-            params.append(device_serial)
-        if latest:
-            latest_dt = datetime.fromisoformat(latest)
-            if latest_dt.tzinfo is None:
-                latest_dt = latest_dt.replace(tzinfo=UTC)
-            else:
-                latest_dt = latest_dt.astimezone(UTC)
-            now_utc = datetime.now(UTC)
-            max_allowed = now_utc + timedelta(seconds=120)
-            if latest_dt > max_allowed:
-                where_parts.append("recorded_at <= ?")
-                params.append(max_allowed.isoformat())
-            if hours is not None:
-                anchor = min(latest_dt, now_utc)
-                cutoff = anchor - timedelta(hours=int(hours))
-                where_parts.append("recorded_at >= ?")
-                params.append(cutoff.isoformat())
-        where = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
 
         async with self._connect() as db:
             count_cursor = await db.execute(f"SELECT COUNT(*) FROM notifications {where}", params)
@@ -2020,12 +1786,12 @@ class ReadingStore:
             sock_disconnected=_sqlite_bool(row[8]) or _sqlite_bool(row[9]) or _mask_has(alerts_mask, 16),
             sock_off=_sqlite_bool(row[10]) or _sqlite_bool(row[11]) or _mask_has(alerts_mask, 64),
             skin_temperature=row[7],
-            battery_minutes=row[13],
-            movement_bucket=row[14],
-            oxygen_10_av=row[15],
-            signal_strength=row[16],
-            charging=bool(row[17]),
-            vitals_frozen=len(row) > 18 and _sqlite_bool(row[18]),
+            battery_minutes=row[14],
+            movement_bucket=row[15],
+            oxygen_10_av=row[16],
+            signal_strength=row[17],
+            charging=bool(row[18]),
+            vitals_frozen=_sqlite_bool(row[13]),
             raw={},
         )
 
@@ -2043,33 +1809,6 @@ class ReadingStore:
             sleep_state=row[9],
             details=json.loads(row[10]) if row[10] else {},
         )
-
-    async def _duration_caps(self, account_ids: set[int]) -> dict[int, int]:
-        """Per-account duration cap from each account's poll interval; an
-        account with no stored interval gets the 5 s-default fallback."""
-        intervals: dict[int, int | None] = {}
-        if account_ids:
-            marks = ",".join("?" for _ in account_ids)
-            async with self._connect() as db:
-                cursor = await db.execute(
-                    f"SELECT id, poll_interval_seconds FROM accounts WHERE id IN ({marks})",
-                    list(account_ids),
-                )
-                for row in await cursor.fetchall():
-                    intervals[int(row[0])] = None if row[1] is None else int(row[1])
-        return {aid: duration_cap(intervals.get(aid)) for aid in account_ids}
-
-    def _row_to_challenge(self, row: tuple[Any, ...]) -> dict[str, Any]:
-        return {
-            "id": row[0],
-            "account_id": row[1],
-            "start_time": row[2],
-            "end_time": row[3],
-            "label": row[4],
-            "notes": row[5],
-            "created_at": row[6],
-            "updated_at": row[7],
-        }
 
 
 def _deep_merge_preferences(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
@@ -2100,6 +1839,27 @@ def _utc_iso(value: datetime | str) -> str:
     """ISO text in UTC for anything stored or compared against recorded_at.
     Stored times compare as strings, so every boundary value must be UTC."""
     return parse_time(value).isoformat()
+
+
+def _reading_scope(
+    device_serial: str | None, account_id: int | None, account_ids: list[int] | None,
+) -> tuple[list[str], list[Any]]:
+    where_parts: list[str] = []
+    params: list[Any] = []
+    # An explicit empty scope denies access, even for an account_id-only query.
+    if account_ids is not None and not account_ids:
+        where_parts.append("0")
+    elif account_id is not None:
+        where_parts.append("account_id = ?")
+        params.append(account_id)
+    elif account_ids is not None:
+        placeholders = ",".join("?" for _ in account_ids)
+        where_parts.append(f"account_id IN ({placeholders})")
+        params.extend(account_ids)
+    if device_serial:
+        where_parts.append("device_serial = ?")
+        params.append(device_serial)
+    return where_parts, params
 
 
 def _flag_columns_offline(cols: tuple[Any, ...]) -> bool:

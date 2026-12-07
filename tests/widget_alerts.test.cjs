@@ -193,16 +193,13 @@ test('widget selects a red test device ahead of a normal real device', async () 
   assert.doesNotMatch(p.element('extras').innerHTML, /Test alert/);
 });
 
-for (const remote_mode of [true, false]) {
-  test(`widget describes ${remote_mode ? 'remote viewing' : 'an unlinked local account'}`, async () => {
-    const p = page('app/widget_page.py', { initial: state({
-      level: 'none', active_level: 'none', collecting: false, remote_mode, devices: [],
-    }) });
-    await flush();
-    assert.equal(p.element('status').textContent, remote_mode ?
-      'Alerts unavailable — viewing a remote server' : 'No Owlet account linked');
-  });
-}
+test('widget describes an unlinked local account', async () => {
+  const p = page('app/widget_page.py', { initial: state({
+    level: 'none', active_level: 'none', collecting: false, devices: [],
+  }) });
+  await flush();
+  assert.equal(p.element('status').textContent, 'No Owlet account linked');
+});
 
 test('widget disconnection warning respects the last snooze until it expires', async () => {
   const p = page('app/widget_page.py', { initial: state({ active_level: 'none', snoozed: true, snooze_seconds_left: 15 }) });

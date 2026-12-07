@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::alert_loop::{AlertState, DeviceAlertState};
 use crate::audio::{select_devices, AudioStatus, EndpointFacts};
 
 /// Polls before the server counts as unreachable (alert_loop's limit).
@@ -19,7 +20,7 @@ pub(crate) const UNREACHABLE_AFTER: u32 = 3;
 
 pub(crate) struct VerdictInputs<'a> {
     /// Last /api/alert-state; `None` while the server is unreachable.
-    pub(crate) state: Option<&'a Value>,
+    pub(crate) state: Option<&'a AlertState>,
     pub(crate) failures: u32,
     /// Endpoint presence/mute, or the error from querying them.
     pub(crate) endpoints: &'a Result<EndpointFacts, String>,
@@ -64,17 +65,12 @@ pub(crate) fn verdict(i: &VerdictInputs) -> Value {
     json!({ "armed": problems.is_empty(), "problems": problems })
 }
 
-fn server_checks(state: &Value, problems: &mut Vec<Value>) {
-    if state["collecting"].as_bool() == Some(false) {
-        let text = if state["remote_mode"].as_bool() == Some(true) {
-            "Viewing a remote server"
-        } else {
-            "No Owlet account linked"
-        };
-        problems.push(problem("not_collecting", text));
+fn server_checks(state: &AlertState, problems: &mut Vec<Value>) {
+    if state.collecting == Some(false) {
+        problems.push(problem("not_collecting", "No Owlet account linked"));
     }
     let mut collector_fault = false;
-    match state["collector_status"].as_str() {
+    match state.collector_status.as_deref() {
         Some("needs_signin") => {
             problems.push(problem("collector", "Owlet sign-in needed"));
             collector_fault = true;
@@ -89,18 +85,15 @@ fn server_checks(state: &Value, problems: &mut Vec<Value>) {
         }
         _ => {}
     }
-    let devices: Vec<&Value> = state["devices"]
-        .as_array()
-        .map(|a| a.iter().filter(|d| d["device_serial"].as_str() != Some("TEST")).collect())
-        .unwrap_or_default();
-    if state["collecting"].as_bool() == Some(true) && devices.is_empty() && !collector_fault {
+    let devices: Vec<_> = state.real_devices().collect();
+    if state.collecting == Some(true) && devices.is_empty() && !collector_fault {
         problems.push(problem("collector", "Waiting for first reading"));
     }
-    if state["recording_fault"].as_bool() == Some(true) {
+    if state.recording_fault == Some(true) {
         problems.push(problem("recording", "Not saving readings"));
     }
-    if state["collecting"].as_bool() == Some(true) {
-        if let Some(secs) = state["poll_interval_seconds"].as_u64().filter(|&s| s > 30) {
+    if state.collecting == Some(true) {
+        if let Some(secs) = state.poll_interval_seconds.filter(|&s| s > 30) {
             let worst = 2 * secs;
             let delay = if worst >= 120 {
                 format!("{}m", (worst + 30) / 60)
@@ -111,29 +104,29 @@ fn server_checks(state: &Value, problems: &mut Vec<Value>) {
         }
     }
     let multi = devices.len() > 1;
-    let name_of = |d: &Value| d["account_name"].as_str().unwrap_or("Sock").to_string();
+    let name_of = |d: &DeviceAlertState| d.account_name.as_deref().unwrap_or("Sock").to_string();
     for d in &devices {
         let prefix = if multi {
             let name = name_of(d);
             // Two socks on one account share a name; tell them apart by serial.
             let shared = devices.iter().filter(|o| name_of(o) == name).count() > 1;
-            match d["device_serial"].as_str() {
+            match d.device_serial.as_deref() {
                 Some(serial) if shared => format!("{name} ({serial}): "),
                 _ => format!("{name}: "),
             }
         } else {
             String::new()
         };
-        if d["stale"].as_bool() == Some(true) {
-            let text = match d["age_seconds"].as_f64() {
+        if d.stale == Some(true) {
+            let text = match d.age_seconds {
                 Some(age) => format!("No data for {}m", ((age / 60.0).floor() as i64).max(1)),
                 None => "No recent data".into(),
             };
             problems.push(problem("stale", format!("{prefix}{text}")));
-        } else if d["signal_lost"].as_bool() == Some(true) {
+        } else if d.signal_lost == Some(true) {
             problems.push(problem("stale", format!("{prefix}Signal lost")));
-        } else if d["sock_reporting"].as_bool() == Some(false) {
-            let text = if d["charging"].as_bool() == Some(true) { "Charging" } else { "Sock off" };
+        } else if d.sock_reporting == Some(false) {
+            let text = if d.charging == Some(true) { "Charging" } else { "Sock off" };
             problems.push(problem("not_collecting", format!("{prefix}{text}")));
         }
     }
@@ -277,7 +270,7 @@ mod tests {
     }
 
     struct Case {
-        state: Option<Value>,
+        state: Option<AlertState>,
         failures: u32,
         endpoints: Result<EndpointFacts, String>,
         audio: AudioStatus,
@@ -291,7 +284,7 @@ mod tests {
     impl Case {
         fn new(state: Value) -> Self {
             Case {
-                state: Some(state),
+                state: Some(AlertState::from_json(&state)),
                 failures: 0,
                 endpoints: ok_audio(),
                 audio: AudioStatus::default(),
@@ -326,6 +319,31 @@ mod tests {
 
     fn healthy() -> Value {
         json!({ "collecting": true, "devices": [{ "device_serial": "A1", "account_name": "Baby", "sock_reporting": true }] })
+    }
+
+    #[test]
+    fn shared_fixtures_preserve_armed_verdicts() {
+        let fixtures = crate::alert_loop::alert_state_fixtures();
+        for (name, expected_codes, expected_texts) in [
+            ("idle", &["not_collecting"][..], &["No Owlet account linked"][..]),
+            ("starting", &["collector"], &["Connecting to Owlet"]),
+            ("sock_off", &["not_collecting"], &["Sock off"]),
+            ("malformed_devices", &["collector"], &["Waiting for first reading"]),
+            ("fresh", &[], &[]),
+            ("red", &[], &[]),
+            ("missing", &[], &[]),
+            ("mistyped", &[], &[]),
+            ("unknown", &[], &[]),
+            ("malformed_device_entries", &[], &[]),
+            ("malformed_red", &[], &[]),
+        ] {
+            let mut case = Case::new(fixtures[name].clone());
+            case.collecting = case.state.as_ref().unwrap().collecting == Some(true);
+            let result = case.run();
+            assert_eq!(result["armed"], expected_codes.is_empty(), "{name}");
+            assert_eq!(codes(&result), expected_codes, "{name}");
+            assert_eq!(texts(&result), expected_texts, "{name}");
+        }
     }
 
     #[test]
@@ -517,8 +535,6 @@ mod tests {
 
     #[test]
     fn not_collecting_texts() {
-        let v = Case::new(json!({ "collecting": false, "remote_mode": true, "devices": [] })).run();
-        assert_eq!(texts(&v), ["Viewing a remote server"]);
         let v = Case::new(json!({ "collecting": false, "devices": [] })).run();
         assert_eq!(codes(&v), ["not_collecting"]);
         assert_eq!(texts(&v), ["No Owlet account linked"]);

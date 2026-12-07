@@ -40,14 +40,15 @@ def _outside_template(page: str) -> str:
     return re.sub(r"\s+", " ", markup)
 
 
-def test_shell_links_its_assets_in_load_order():
+@pytest.mark.parametrize("page_name", ["now", "night", "rhythms"])
+def test_shell_links_its_assets_in_load_order(page_name):
     page = shell.render_shell(view="now", title="Today", body="<p>body</p>",
-                              scripts='<script src="/static/pages/now.js"></script>')
+                              scripts=f'<script src="/static/pages/{page_name}.js"></script>')
     css = '<link rel="stylesheet" href="/static/pages/shell-settings.css" />'
     assert page.index('<link rel="stylesheet" href="/theme.css" />') < page.index(css) < page.index("</head>")
     # The desktop helpers, then the shell (window.owletO2 etc.), then the page's own script.
     order = [page.index(f'<script src="/static/pages/{name}"></script>')
-             for name in ("shell-desktop-settings.js", "shell.js", "now.js")]
+             for name in ("shell-desktop-settings.js", "shell.js", f"{page_name}.js")]
     assert order == sorted(order)
     assert page.index("</main>") < order[0] and order[-1] < page.index("</body>")
 
@@ -245,4 +246,50 @@ assert.equal(ds.DEFAULTS.disconnect_notice_minutes, 0);
 console.log('ok');
 """.replace("SOURCE", json.dumps(source))
     result = subprocess.run([NODE, "-e", harness], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+@pytest.mark.parametrize("page_name", ["now", "night", "rhythms"])
+def test_pages_scope_requests_to_selected_account_and_device(page_name):
+    harness = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const [runtimePath, insightsPath, pagePath] = process.argv.slice(1);
+const urls = [];
+const node = { addEventListener() {}, querySelectorAll() { return []; },
+  classList: { add() {}, remove() {}, toggle() {} }, style: {} };
+const ctx = {
+  window: { owletO2: () => ({ warn: 90, critical: 86 }), addEventListener() {} },
+  document: { getElementById: () => node, querySelectorAll: () => [], addEventListener() {} },
+  localStorage: { getItem: key => ({ owletSelectedAccountId: '2', owletSelectedDeviceSerial: 'SOCK B' })[key] || null },
+  setTimeout() {}, clearTimeout() {}, setInterval() {},
+  fetch: async url => {
+    urls.push(url);
+    if (url === '/api/accounts') return { ok: true, json: async () => ({ accounts: [{ id: 1 }, { id: 2 }] }) };
+    if (url.startsWith('/api/devices')) return { ok: true, json: async () => ({ devices: [{ serial: 'SOCK A' }, { serial: 'SOCK B' }] }) };
+    // Stop at data fetching, before chart rendering or refresh timers.
+    return new Promise(() => {});
+  },
+};
+vm.runInNewContext(fs.readFileSync(runtimePath, 'utf8'), ctx);
+vm.runInNewContext(fs.readFileSync(insightsPath, 'utf8'), ctx);
+vm.runInNewContext(fs.readFileSync(pagePath, 'utf8'), ctx);
+setImmediate(() => {
+  assert.ok(urls.includes('/api/devices?account=2'), JSON.stringify(urls));
+  const data = urls.filter(url => !url.startsWith('/api/devices') && url !== '/api/accounts');
+  assert.ok(data.length > 0, JSON.stringify(urls));
+  for (const url of data) {
+    const parsed = new URL(url, 'http://localhost');
+    assert.equal(parsed.searchParams.get('account'), '2', url);
+    assert.equal(parsed.searchParams.get('device'), parsed.pathname === '/api/events' ? null : 'SOCK B', url);
+  }
+});
+"""
+    result = subprocess.run(
+        [NODE, "-e", harness, str(PAGES / "runtime.js"),
+         str(PAGES.parent / "insights.js"), str(PAGES / f"{page_name}.js")],
+        capture_output=True, text=True, timeout=60,
+    )
     assert result.returncode == 0, result.stdout + result.stderr
