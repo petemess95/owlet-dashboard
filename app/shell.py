@@ -491,10 +491,10 @@ def render_shell(
                 reading turns amber, then red — across every chart, report and number in the
                 app.</small></div>
               <div class="set-tiers">
-                <label><span class="tier-swatch warn"></span>Oxygen amber below
-                  <input id="o2WarnSetting" type="number" min="70" max="99" step="1" inputmode="numeric" />%</label>
-                <label><span class="tier-swatch bad"></span>Oxygen red below
-                  <input id="o2CritSetting" type="number" min="70" max="99" step="1" inputmode="numeric" />%</label>
+                <label><span class="tier-swatch warn"></span><span class="tier-name">Amber below</span>
+                  <input id="o2WarnSetting" type="number" min="70" max="99" step="1" inputmode="numeric" /><span class="pp-to">%</span></label>
+                <label><span class="tier-swatch bad"></span><span class="tier-name">Red below</span>
+                  <input id="o2CritSetting" type="number" min="70" max="99" step="1" inputmode="numeric" /><span class="pp-to">%</span></label>
               </div>
             </div>
             <div class="set-row">

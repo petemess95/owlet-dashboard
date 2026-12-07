@@ -3,7 +3,7 @@
 .set-lab .set-warn[hidden] { display: none; }
 .ds-ctl { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .ds-inline { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.ds-inline > input[type="number"] { flex: 1; min-width: 0; }
+.ds-inline > input[type="number"] { flex: 0 0 96px; width: 96px; min-width: 0; text-align: center; }
 .ds-msg { display: block; font-size: 12px; line-height: 1.4; color: var(--dim); }
 .ds-msg.bad { color: var(--bad); }
 .ds-msg.good { color: var(--good); }
