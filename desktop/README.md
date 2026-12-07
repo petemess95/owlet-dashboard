@@ -1,47 +1,46 @@
-# Owlet Dashboard — Windows desktop app (Tauri)
+# Owlet Dashboard for Windows: user guide
 
-A native Windows shell around the same app: a frozen `owlet-server.exe` sidecar
-(FastAPI + SQLite, data in `%LOCALAPPDATA%\owlet-dashboard\`) plus a Tauri window
-pointed at it. There is **no login** — it's a single-user local app bound to
-127.0.0.1, so every request is implicitly the local user and the app opens
-straight into the dashboard.
+The Windows app shows your baby's Owlet readings on your PC and adds extra low-oxygen
+alerts: a screen flash, an alarm sound, and a small always-on-top window with live
+readings.
 
-Unlike the hosted version, desktop mode **stores your Owlet login locally**
-(in the SQLite file under `%LOCALAPPDATA%`). That way a refresh token that died
-while the PC was off never strands collection — the app just signs in again.
-Nothing leaves your machine.
+It runs entirely on your PC. There's no separate login: you just connect your Owlet
+account the first time. Your Owlet password is saved encrypted on this PC, locked to
+your Windows user account, so the app can sign itself back in after the PC has been off.
+Nothing is sent anywhere except to Owlet.
 
-> ## Not a medical alarm
+> [!CAUTION]
+> ### This is not a medical alarm
 >
-> The alerts in this app are an **extra** layer on your PC. They are **not a medical
-> alarm** and must never be your only way of knowing your baby is in trouble.
+> The alerts are an **extra** layer on your PC. Never rely on them as your only way of
+> knowing your baby is in trouble.
 >
-> - They depend on **Owlet's cloud, your internet connection and this PC**. If any of
->   them fails (Owlet has an outage, the Wi-Fi drops, the PC sleeps, restarts or crashes,
->   the app is closed), alerts stop and the app may not be able to tell you.
-> - **The Owlet base station stays the primary alarm.** Keep it plugged in, in the
->   room, and turned up. This app does not replace it or the Owlet app.
-> - The **armed** indicator means "this PC's alert path is working" and nothing more.
->   It does not mean your baby is fine, and it cannot see problems on Owlet's side or
->   in your network.
-> - Exclusive-fullscreen games can hide every window on their monitor, and headphones
->   can hide the alarm from the room. There is no alert path independent of this PC.
+> - They need **Owlet's servers, your internet and this PC** to all be working. If any
+>   of them stops (an Owlet outage, the Wi-Fi drops, the PC sleeps, restarts or crashes,
+>   or the app is closed), alerts stop, and the app may not be able to tell you.
+> - **Your Owlet base station is still the main alarm.** Keep it plugged in, in the
+>   room, and turned up. This app doesn't replace it or the Owlet app.
+> - The green **armed** light only means "the alert system on this PC is working". It
+>   doesn't mean your baby is fine, and it can't see problems with Owlet or your network.
+> - Some full-screen games can cover every window on their screen, and headphones can
+>   stop the alarm being heard in the room.
 
-> **Important limitation — read before relying on it**
-> The desktop app only collects readings **while it is running**. If you close it
-> or your PC sleeps overnight, those readings are gone for good (Owlet's API has no
-> backfill). Gaps are shown honestly in the charts as "collector off" bands.
-> For uninterrupted 24/7 history, run the Docker/server version instead.
+> [!IMPORTANT]
+> **Readings are only saved while the app is running.** If you close it, or your PC
+> sleeps overnight, those readings are missed for good, because Owlet doesn't keep them
+> for later. Missed time shows as a gap in the charts. For round-the-clock history, run
+> the [home server version](../README.md#option-2-home-server-with-docker-for-247-history)
+> instead.
 >
-> Use the server's web dashboard if it already collects from your Owlet login. Running
-> both collectors for one Owlet login can sign them out and leave gaps on both sides.
+> If you already have a home server collecting from your Owlet account, open it in your
+> browser rather than using this app. Two collectors on one Owlet account keep signing
+> each other out and leave gaps in both.
 
-## Using the alerts (version 0.2)
+## Using the alerts
 
-Everything below is in the dashboard's **Settings** (profile menu, then Settings).
-**Alerts** settings are saved to your profile; **This PC** settings exist only in this
-desktop app (they are hidden when you use the dashboard in a browser) and are saved on
-this PC.
+Everything below is in **Settings** (open the profile menu, then Settings).
+**Alerts** settings are saved with your profile. **This PC** settings only appear in the
+Windows app and only affect this PC.
 
 ### First run: test your alerts
 
@@ -54,15 +53,14 @@ path, so you hear the volume you chose.
 
 ### What triggers PC alerts (and what doesn't)
 
-- **Oxygen-only flash and alarm:** Amber/red screen flashes and the WASAPI alarm are driven by
-  oxygen only (two consecutive readings below your thresholds, or Owlet's low/critical oxygen
-  flags). Owlet low/high heart-rate flags are recorded as warning notifications in the bell
-  menu only and do not flash or sound the PC alarm.
-- **Single-reading custom Low-O₂ notification:** The optional **Low-O₂ alert** under Settings →
-  Alerts & reports rings the bell and shows a toast/ping on a single reading below the chosen
-  threshold, unlike the two-reading rule for amber/red PC alerts.
-- **Sidecar restarts:** Active alert, snooze, and acknowledge state are kept in memory on the
-  local server, so a sidecar restart briefly resets them until the next fresh readings arrive.
+- **Only low oxygen flashes the screen and sounds the alarm.** That means two readings in
+  a row below your limits, or Owlet itself reporting low oxygen. Owlet's high or low heart
+  rate warnings appear in the bell menu only; they don't flash or sound the alarm.
+- **Optional single-reading notification:** the **Low-O₂ alert** under Settings → Alerts &
+  reports shows a notification after just one reading below the level you choose. It
+  doesn't flash the screen or sound the alarm.
+- **If the app's background server restarts**, any alert, snooze or "I'm checking" in
+  progress is forgotten until the next fresh readings arrive.
 
 ### Settings: Alerts
 
@@ -134,9 +132,9 @@ button (or hold the combination) you want in the capture field.
   A button already held when the alert appears doesn't count until you let go and press
   again.
 - The game still receives the press; the app can't hide it.
-- Supported: Xbox pads and anything that appears as one (XInput); Sony pads (DualShock 4,
-  DualSense, DualSense Edge) read directly over USB or Bluetooth, including through
-  DS4Windows' virtual DualShock 4. Switch pads need Steam Input or similar.
+- Works with Xbox controllers (and anything Windows treats as one), and PlayStation
+  controllers (DualShock 4, DualSense, DualSense Edge) over USB or Bluetooth, including
+  through DS4Windows. Switch controllers need Steam Input or similar.
 
 PlayStation buttons map onto the Xbox names: Cross = A, Circle = B, Square = X,
 Triangle = Y, L1/R1 = LB/RB, L3/R3 = stick clicks, Options = Menu, Share/Create = View,
@@ -186,7 +184,7 @@ shown in words:
 | Windows is muted | Windows is muted and "Unmute and raise volume on red" is off. Unmute, or turn that setting on. |
 | PC may sleep | The app isn't holding the PC awake. Turn "Keep this PC awake" on, or check the Windows power settings. |
 | No data for Nm / No recent data / Signal lost | No new reading for longer than the stale timeout, or the sock lost signal. Check the sock, the base station, the Owlet app and your internet. |
-| Not saving readings | Readings are still arriving for live alerts, but writing to the local SQLite history database failed (disk full or file locked). |
+| Not saving readings | Live alerts still work, but readings can't be saved to your history (for example, the disk is full). |
 | Slow polling (up to Nm delay) | Update interval is above 30 seconds, so a two-reading low-oxygen alert can take up to `2 × interval` to fire. Lower **Update every** in Settings → Display for faster alerts. |
 | Not monitoring: No Owlet account linked / Sock off / Charging | Shown in grey, not as a fault: this PC isn't the one watching right now, or the sock isn't reporting. Link an account, or check the sock is on and not charging. |
 
@@ -194,7 +192,16 @@ With more than one baby or account, a problem is prefixed with the account name.
 armed check can only notice a problem on Owlet's side or in your network when data goes
 stale, which is why the base station remains the primary alarm.
 
-## Build prerequisites (one-time)
+## For developers
+
+Everything from here on is about building the app yourself. You don't need it to use
+the app.
+
+The app is a [Tauri](https://v2.tauri.app/) window around the same web dashboard. The
+dashboard's server is bundled as `owlet-server.exe` (a frozen FastAPI + SQLite "sidecar")
+and listens only on `127.0.0.1:8877`; its data lives in `%LOCALAPPDATA%\owlet-dashboard\`.
+
+### Build prerequisites (one-time)
 
 1. Rust toolchain: `winget install Rustlang.Rustup` then `rustup default stable-msvc`
 2. Visual Studio Build Tools with the "Desktop development with C++" workload:
@@ -202,7 +209,7 @@ stale, which is why the base station remains the primary alarm.
 3. Tauri CLI: `cargo install tauri-cli --version "^2"`
 4. Python deps (repo venv): `.venv\Scripts\python -m pip install -e ".[dev]" pyinstaller`
 
-## Build
+### Build
 
 From the repository root:
 
@@ -229,7 +236,7 @@ them with `cargo tauri icon` as in the build steps above.
 For iterating without an installer: `cargo tauri dev` (spawns the sidecar and opens
 the window; it reuses an already-running server on port 8877 if one exists).
 
-## How it fits together
+### How it fits together
 
 - `server_entry.py` — sidecar entry point; sets desktop mode (`OWLET_DESKTOP=1`,
   `SEED_DEFAULT_ADMIN=true`, DB in `%LOCALAPPDATA%`) and runs uvicorn on `127.0.0.1:8877`.

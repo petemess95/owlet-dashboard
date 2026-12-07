@@ -151,43 +151,70 @@ jobs:
         name: windows-installer
         path: dist-installer
 
+    - uses: actions/checkout@v4
+      with:
+        sparse-checkout: docs/release-notes
+
+    # The page starts with docs/release-notes/<version>.md when that file exists,
+    # followed by the standard install instructions below.
+    - name: Write release page
+      shell: bash
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+        REPO: ${{ github.repository }}
+        IMAGE: ${{ env.IMAGE_NAME }}
+      run: |
+        {
+          if [ -f "docs/release-notes/$VERSION.md" ]; then
+            cat "docs/release-notes/$VERSION.md"
+            printf '\n---\n\n'
+          fi
+          cat <<'EOF'
+        ## How to install or update
+
+        > **Not a medical alarm.** Your Owlet base station is still the main alarm. Keep it
+        > plugged in, in the room, and turned up.
+
+        ### Windows app
+
+        Download **Owlet-Dashboard-__VERSION__-windows-setup.exe** below and run it. Installing
+        over an older version keeps your history and settings.
+
+        The app saves readings only while it's open and your PC is awake. For round-the-clock
+        history, use the home server version below and open it in your browser.
+
+        ### Home server (Docker)
+
+        **Unraid:** on the Docker tab, click "Check for Updates", then "Update" on the
+        owlet-dashboard container.
+
+        **Other servers:** pull the new image and recreate the container:
+
+        ```bash
+        docker pull ghcr.io/__REPO__:latest
+        docker stop owlet-dashboard && docker rm owlet-dashboard
+        docker run -d --name owlet-dashboard \
+          -p 8888:8888 \
+          -v /path/to/appdata/owlet-dashboard:/data \
+          ghcr.io/__REPO__:latest
+        ```
+
+        Your data is kept in the folder you map to `/data`. The image is also on Docker Hub as
+        `__IMAGE__:__VERSION__` when publishing there is enabled.
+
+        New to the server version? The
+        [server setup guide](https://github.com/__REPO__/blob/main/docs/deployment.md) covers
+        first-time setup, HTTPS and backups.
+        EOF
+        } | sed -e "s|__VERSION__|$VERSION|g" -e "s|__REPO__|$REPO|g" -e "s|__IMAGE__|$IMAGE|g" \
+          > release-page.md
+
     - name: Create GitHub Release
       uses: softprops/action-gh-release@v1
       with:
-        name: Release ${{ steps.version.outputs.version }}
+        name: Owlet Dashboard ${{ steps.version.outputs.version }}
         files: |
           dist-installer/*.exe
-        body: |
-          ## Desktop app (Windows)
-
-          Download **Owlet-Dashboard-${{ steps.version.outputs.version }}-windows-setup.exe** below
-          and run it. It collects on this PC (no sign-in; the server listens on 127.0.0.1
-          only). Readings are only collected **while the app is running**; for gapless
-          24/7 history run the Docker version instead and open it in a browser.
-
-          ## Docker Image
-
-          - **GHCR** (published from the default branch): `ghcr.io/${{ github.repository }}:latest`
-          - **Docker Hub** (when enabled): `${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}` / `${{ env.IMAGE_NAME }}:latest`
-
-          ### Unraid update instructions
-          1. In the Unraid dashboard, click "Check for Updates" on the owlet-dashboard container
-          2. Click "Update" when available
-
-          **New install**: add a container with repository `ghcr.io/${{ github.repository }}:latest`,
-          map port `8888`, and map `/data` to an appdata share (optionally `PUID=99` / `PGID=100`
-          so files are owned by `nobody:users`). Put your reverse proxy in front with HTTPS
-          and set `FORWARDED_ALLOW_IPS` to the proxy's address: `X-Forwarded-*` is trusted
-          only from those addresses (default: loopback). Sockets are polled every 5 s by
-          default (`POLL_INTERVAL_SECONDS`). Do **not** set `SEED_DEFAULT_ADMIN` on an
-          internet-facing instance — create your account through the signup page instead.
-
-          ### Manual Docker commands
-          ```bash
-          docker run -d --name owlet-dashboard \
-            -p 8888:8888 \
-            -v /path/to/appdata/owlet-dashboard:/data \
-            ghcr.io/${{ github.repository }}:latest
-          ```
+        body_path: release-page.md
         draft: false
         prerelease: false
