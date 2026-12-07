@@ -146,14 +146,16 @@ jobs:
       id: version
       run: echo "version=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
 
+    # Check out first: actions/checkout cleans the workspace, so running it
+    # after the download would delete the installer before it's attached.
+    - uses: actions/checkout@v4
+      with:
+        sparse-checkout: docs/release-notes
+
     - uses: actions/download-artifact@v4
       with:
         name: windows-installer
         path: dist-installer
-
-    - uses: actions/checkout@v4
-      with:
-        sparse-checkout: docs/release-notes
 
     # The page starts with docs/release-notes/<version>.md when that file exists,
     # followed by the standard install instructions below.
@@ -215,6 +217,7 @@ jobs:
         name: Owlet Dashboard ${{ steps.version.outputs.version }}
         files: |
           dist-installer/*.exe
+        fail_on_unmatched_files: true
         body_path: release-page.md
         draft: false
         prerelease: false
