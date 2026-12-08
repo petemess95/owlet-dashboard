@@ -9,8 +9,20 @@
 .ds-msg.good { color: var(--good); }
 .set-row .ds-switch { display: flex; align-items: center; gap: 10px; cursor: pointer;
   font-size: 13px; font-weight: 600; color: var(--dim); }
-.set-row .ds-switch input { width: 18px; height: 18px; margin: 0; padding: 0; flex: none;
-  accent-color: var(--accent); cursor: pointer; }
+.set-row .ds-switch input { appearance: none; -webkit-appearance: none; position: relative;
+  width: 44px; height: 24px; margin: 0; padding: 0; flex: none; cursor: pointer;
+  border-radius: 999px; border: 1px solid var(--surface-line); background: var(--surface-line);
+  transition: background-color .15s ease, border-color .15s ease; }
+.set-row .ds-switch input::before { content: ""; position: absolute; top: 2px; left: 2px;
+  width: 18px; height: 18px; border-radius: 50%; background: var(--dim);
+  transition: transform .15s ease, background-color .15s ease; }
+.set-row .ds-switch input:checked { background: var(--accent); border-color: var(--accent); }
+.set-row .ds-switch input:checked::before { transform: translateX(20px); background: var(--bg, #fff); }
+.set-row .ds-switch input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.set-row .ds-switch input:checked + span { color: var(--accent); }
+@media (prefers-reduced-motion: reduce) {
+  .set-row .ds-switch input, .set-row .ds-switch input::before { transition: none; }
+}
 .set-row input[type="range"] { flex: 1; min-width: 0; padding: 0; border: 0; background: none;
   accent-color: var(--accent); }
 .set-row input:disabled, .set-row select:disabled { opacity: .5; cursor: default; }
