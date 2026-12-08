@@ -20,6 +20,16 @@ pub(crate) fn set_tooltip(app: &AppHandle, text: &str) {
 
 pub(crate) fn tooltip_for(state: &AlertState, dev: Option<&DeviceAlertState>) -> String {
     let active = state.active_level.as_deref().unwrap_or("none");
+    if dev.is_some_and(|d| d.disconnected == Some(true)) {
+        let suffix = if state.snoozed == Some(true) {
+            " (snoozed)"
+        } else if state.acknowledged == Some(true) {
+            " (acknowledged)"
+        } else {
+            ""
+        };
+        return format!("Owlet \u{2014} Sock not reporting{suffix}");
+    }
     if state.snoozed == Some(true) {
         return "Owlet \u{2014} alert snoozed".into();
     }

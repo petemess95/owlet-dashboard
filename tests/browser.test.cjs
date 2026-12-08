@@ -18,6 +18,43 @@ function bootApi({ method, url }) {
   }
 }
 
+test('widget renders a sock warning at grace, gives oxygen priority, and clears on reconnect', async t => {
+  const now = Date.UTC(2026, 0, 15, 12);
+  let clock;
+  const { window, document, advance } = await loadPage(t, 'widget', {
+    query: '?size=compact',
+    now,
+    api({ url }) {
+      assert.equal(url.pathname, '/api/alert-state');
+      assert.equal(url.searchParams.get('supports'), 'disconnected');
+      const elapsed = (clock ? clock() : now) - now;
+      const disconnected = elapsed >= 90_000 && elapsed < 94_000;
+      const mixed = disconnected && elapsed >= 92_000;
+      const offline = elapsed < 94_000;
+      const sock = {
+        account_id: 1, device_serial: 'A1', disconnect_id: disconnected ? 'outage-1' : null,
+        level: disconnected ? 'amber' : 'none', disconnected, sock_reporting: !offline,
+        spo2: 97, heart_rate: 120,
+      };
+      const oxygen = { level: 'amber', sock_reporting: true, spo2: 88, heart_rate: 130 };
+      return { json: {
+        level: sock.level, active_level: sock.level, disconnected, collecting: true,
+        devices: mixed ? [sock, oxygen] : [sock],
+      } };
+    },
+  });
+  clock = () => window.Date.now();
+  await advance(89_999);
+  assert.match(document.getElementById('status').textContent, /^Sock off$/);
+  await advance(1);
+  assert.equal(document.getElementById('spo2').textContent, 'Sock not reporting');
+  await advance(2000);
+  assert.match(document.getElementById('status').textContent, /^Oxygen warning/);
+  await advance(2000);
+  assert.equal(document.getElementById('spo2').textContent, '97%');
+  assert.equal(document.getElementById('snooze').hidden, true);
+});
+
 test('shell boots and refreshes with fake time', async t => {
   let widgetPolls = 0;
   const { document, requests, advance } = await loadPage(t, 'shell', {
@@ -257,6 +294,38 @@ function scopedApi(request) {
   }
   return bootApi(request);
 }
+
+test('sock warning settings show defaults and save to the selected account', async t => {
+  const prefs = {};
+  const { document, window, requests, advance } = await loadPage(t, 'shell', {
+    now: scopedNow,
+    storage: selectedStorage,
+    api(request) {
+      if (request.method === 'PATCH' && request.url.pathname === '/api/accounts/2') {
+        Object.assign(prefs, JSON.parse(request.body).dashboard_preferences);
+        return { json: { account: { id: 2, poll_interval_seconds: 60, dashboard_preferences: prefs } } };
+      }
+      return scopedApi(request);
+    },
+  });
+  const enabled = document.getElementById('alertDisconnectSetting');
+  const grace = document.getElementById('alertDisconnectGraceSetting');
+  assert.equal(enabled.checked, true);
+  assert.equal(grace.value, '90');
+  enabled.click();
+  await advance(0);
+  grace.value = '120';
+  grace.dispatchEvent(new window.Event('change', { bubbles: true }));
+  await advance(0);
+  assert.equal(enabled.checked, false);
+  assert.equal(grace.value, '120');
+  assert.deepEqual(requests.filter(({ method }) => method === 'PATCH').map(({ url, body }) => [
+    url.pathname, JSON.parse(body).dashboard_preferences,
+  ]), [
+    ['/api/accounts/2', { alert_disconnect_enabled: false }],
+    ['/api/accounts/2', { alert_disconnect_seconds: 120 }],
+  ]);
+});
 
 for (const { page, nameSelector, pageData } of [
   { page: 'shell', nameSelector: '#profileMenuSubtitle', pageData: [] },

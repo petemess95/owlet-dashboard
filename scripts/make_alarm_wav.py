@@ -14,6 +14,7 @@ All files: 16-bit signed PCM, mono, 22050 Hz, little-endian, sine tones.
 - awake_chime.wav: exactly 1.6 s. Note A 523.25 Hz (0 to 700 ms) and note B
   659.25 Hz (500 ms to 1600 ms), overlapping and summed. Amplitude 0.251 (-12 dBFS)
   per note. Each note fades in over 10 ms and fades out over its last 50%.
+- disconnect_chime.wav: two descending notes, then silence for a six-second loop.
 """
 
 import math
@@ -132,6 +133,14 @@ def build_chime():
     return render(CHIME_FRAMES, tones)
 
 
+def build_disconnect_chime():
+    tones = [
+        (0, round(0.35 * SAMPLE_RATE), CHIME_NOTE_B_HZ, CHIME_AMPLITUDE, chime_envelope),
+        (round(0.3 * SAMPLE_RATE), round(0.55 * SAMPLE_RATE), CHIME_NOTE_A_HZ, CHIME_AMPLITUDE, chime_envelope),
+    ]
+    return render(6 * SAMPLE_RATE, tones)
+
+
 def write_wav(path, samples):
     with wave.open(path, "wb") as w:
         w.setnchannels(1)
@@ -147,6 +156,7 @@ def main():
         ("alarm_two_tone.wav", build_two_tone()),
         ("alarm_pulse.wav", build_pulse()),
         ("awake_chime.wav", build_chime()),
+        ("disconnect_chime.wav", build_disconnect_chime()),
     ]
     for name, samples in outputs:
         path = os.path.join(ASSETS_DIR, name)

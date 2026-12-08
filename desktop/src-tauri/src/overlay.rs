@@ -183,12 +183,20 @@ pub(crate) fn overlay_payload(state: &Value, dev: Option<&Value>, t: Target) -> 
     let signal_lost = dev.map_or(state["signal_lost"].as_bool() == Some(true), |d| {
         d["signal_lost"].as_bool() == Some(true)
     });
+    let disconnected = dev.is_some_and(|d| d["disconnected"].as_bool() == Some(true));
+    let disconnect = dev.filter(|_| disconnected).map(|d| json!({
+        "account_id": d["account_id"],
+        "device_serial": d["device_serial"],
+        "disconnect_id": d["disconnect_id"],
+    }));
     json!({
         "level": state["active_level"],
-        "spo2": if signal_lost { None } else { dev.and_then(|d| d["spo2"].as_i64()) },
+        "spo2": if signal_lost || disconnected { None } else { dev.and_then(|d| d["spo2"].as_i64()) },
         "mode": if t.border { "border" } else { "fullscreen" },
         "device_name": dev.and_then(|d| d["account_name"].as_str()).unwrap_or(""),
         "signal_lost": signal_lost,
+        "disconnected": disconnected,
+        "disconnect": disconnect,
         "message": state["message"].as_str().unwrap_or(""),
         "snooze_seconds": snooze_seconds_of(state).unwrap_or(DEFAULT_SNOOZE_SECONDS),
         "can_acknowledge": true,

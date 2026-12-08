@@ -131,9 +131,8 @@ DESKTOP_SETTINGS_TEMPLATE = """  <template id="desktopSettingsTpl">
       </div>
       <div class="set-row">
         <div class="set-lab"><b><label for="dsDisconnectNotice">Monitoring-loss notice</label></b><small
-          id="dsDisconnectNoticeHint">Shows a Windows notification and gentle chime once if readings
-          stop arriving or the sock disconnects (excluding charging) while no oxygen alert is
-          active.</small></div>
+          id="dsDisconnectNoticeHint">Shows a Windows notification and gentle chime once if the
+          dashboard server or Owlet is unreachable, or Owlet needs you to sign in again.</small></div>
         <div class="ds-ctl">
           <select id="dsDisconnectNotice" data-key="disconnect_notice_minutes"
             aria-describedby="dsDisconnectNoticeHint"></select>
@@ -522,6 +521,30 @@ def render_shell(
                   <span class="pp-to">sec</span>
                 </div>
                 <small class="ds-msg" id="alertStaleMsg" aria-live="polite"></small>
+              </div>
+            </div>
+            <div class="set-row">
+              <div class="set-lab"><b id="alertDisconnectLab">Sock not reporting warning</b><small
+                id="alertDisconnectHint">Warns when a previously reporting sock goes offline and
+                stays offline past the grace period.</small></div>
+              <div class="ds-ctl">
+                <label class="ds-switch"><input id="alertDisconnectSetting" type="checkbox" role="switch"
+                  aria-labelledby="alertDisconnectLab" aria-describedby="alertDisconnectHint" /><span
+                  id="alertDisconnectState">On</span></label>
+                <small class="ds-msg" id="alertDisconnectMsg" aria-live="polite"></small>
+              </div>
+            </div>
+            <div class="set-row">
+              <div class="set-lab"><b><label for="alertDisconnectGraceSetting">Disconnect grace period</label></b>
+                <small id="alertDisconnectGraceHint">Starts when the sock goes offline, or after the
+                  stale timeout if readings simply stop. Default 90 seconds.</small></div>
+              <div class="ds-ctl">
+                <div class="ds-inline">
+                  <input id="alertDisconnectGraceSetting" type="number" min="30" max="300" step="1"
+                    inputmode="numeric" aria-describedby="alertDisconnectGraceHint alertDisconnectGraceMsg" />
+                  <span class="pp-to">sec</span>
+                </div>
+                <small class="ds-msg" id="alertDisconnectGraceMsg" aria-live="polite"></small>
               </div>
             </div>
             <div class="set-row">

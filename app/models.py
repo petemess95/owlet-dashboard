@@ -226,6 +226,13 @@ def status_timestamp(reading: OwletReading) -> tuple[datetime, bool]:
     return reading.recorded_at, reading.timestamp_synthesized
 
 
+def disconnect_timestamp(reading: OwletReading) -> tuple[datetime, bool]:
+    """Date an active disconnect flag by its own property on Smart Sock 2."""
+    raw = reading.raw or {}
+    active = tuple(key for key in ("SOCK_OFF", "SOCK_DISCON_ALRT") if raw_flag_active(raw, key))
+    return _prop_timestamp(raw, active) or (reading.recorded_at, reading.timestamp_synthesized)
+
+
 def real_time_vitals(raw: dict[str, Any]) -> dict[str, Any]:
     """Decode the REAL_TIME_VITALS value string — the one property whose payload
     carries the actual sensor data. Fallback source for fields pyowletapi

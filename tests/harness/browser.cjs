@@ -7,7 +7,7 @@ const { JSDOM, ResourceLoader, VirtualConsole } = require('jsdom');
 
 const ROOT = path.resolve(__dirname, '../..');
 const ORIGIN = 'https://owlet.test';
-const PAGE_PATHS = { shell: '/', today: '/', tonight: '/night', rhythms: '/rhythms' };
+const PAGE_PATHS = { shell: '/', today: '/', tonight: '/night', rhythms: '/rhythms', widget: '/widget' };
 const PAGE_ASSET = /^\/static\/pages\/[a-z0-9_-]+\.(?:css|js)$/;
 
 function renderPage(page) {

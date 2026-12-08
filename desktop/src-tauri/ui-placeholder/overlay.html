@@ -204,10 +204,17 @@
 
   function $(id) { return document.getElementById(id); }
   function alerting() { return !!state && (state.level === "amber" || state.level === "red"); }
-  function invoke(cmd) { if (T) T.core.invoke(cmd).catch(function () {}); }
+  function silence(cmd) {
+    var disconnect = state.disconnect || null;
+    if (state.disconnected && !disconnect) return;
+    if (!disconnect) hide();
+    if (T) (disconnect ? T.core.invoke(cmd, { disconnect: disconnect }) : T.core.invoke(cmd)).catch(function () {});
+  }
 
   function apply(s) {
     var fresh = !alerting() || !s || state.level !== s.level || state.mode !== s.mode;
+    if (fresh || (state.disconnect && state.disconnect.disconnect_id) !==
+        (s.disconnect && s.disconnect.disconnect_id)) pressed = false;
     if (fresh) lit = true;
     state = s;
     if (!alerting()) { el.className = ""; return; }
@@ -220,16 +227,17 @@
     // Full screen already says "Signal lost" in big type below the status line;
     // the border label has only the status line, so it says it there.
     $("status").textContent = (red ? "RED ALERT" : "WARNING") + " — " +
-      (!s.signal_lost ? "Low oxygen" : s.mode === "border" ? "Signal lost" : "No oxygen readings");
-    var hasNum = !s.signal_lost && s.spo2 != null;
+      (s.disconnected ? "Sock not reporting" :
+        !s.signal_lost ? "Low oxygen" : s.mode === "border" ? "Signal lost" : "No oxygen readings");
+    var hasNum = !s.signal_lost && !s.disconnected && s.spo2 != null;
     $("reading").hidden = !hasNum;
     $("num").textContent = hasNum ? s.spo2 : "";
     $("bigtext").hidden = hasNum;
-    $("bigtext").textContent = s.signal_lost ? "Signal lost" : "Low oxygen";
-    $("msg").textContent = s.message || "";
+    $("bigtext").textContent = s.disconnected ? "Sock not reporting" : s.signal_lost ? "Signal lost" : "Low oxygen";
+    $("msg").textContent = s.disconnected ? "Check sock placement, battery, and base station" : s.message || "";
     $("dev").textContent = s.device_name && s.device_name !== s.message ? s.device_name : "";
     $("hint").textContent = "Click anywhere to snooze " + Math.round(secs) + " s";
-    $("ack-note").textContent = s.signal_lost
+    $("ack-note").textContent = s.signal_lost || s.disconnected
       ? "Silences until this alert clears, up to 10 minutes"
       : "Silences until oxygen recovers, up to 10 minutes";
     paint();
@@ -238,7 +246,7 @@
   function paint() {
     if (!alerting()) return;
     el.className = "on " + state.level + " " + (state.mode === "border" ? "border" : "full") +
-      (state.signal_lost ? " signal-lost" : "") + (lit ? " lit" : "");
+      (state.signal_lost || state.disconnected ? " signal-lost" : "") + (lit ? " lit" : "");
     ack.hidden = state.mode === "border" || state.can_acknowledge !== true;
     ack.className = "ack" + (Date.now() < armUntil ? " arming" : "");
   }
@@ -254,8 +262,7 @@
   // except a left press on the live "I'm checking" button (stopped below).
   document.addEventListener("mousedown", function () {
     if (!alerting() || state.mode === "border") return;
-    hide();
-    invoke("snooze_alert");
+    silence("snooze_alert");
   });
 
   // Acknowledge needs a whole left click on the button: press and release both
@@ -273,8 +280,7 @@
     var ok = pressed;
     pressed = false;
     if (!ok || !alerting() || state.mode === "border" || state.can_acknowledge !== true) return;
-    hide();
-    invoke("acknowledge_alert");
+    silence("acknowledge_alert");
   });
 
   if (T) {

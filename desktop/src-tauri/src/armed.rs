@@ -322,6 +322,19 @@ mod tests {
     }
 
     #[test]
+    fn disconnect_warning_preserves_the_underlying_armed_verdict() {
+        let fixtures = crate::alert_loop::alert_state_fixtures();
+        let warning = fixtures["disconnected"].clone();
+        let mut offline = warning.clone();
+        offline["disconnected"] = json!(false);
+        offline["active_level"] = json!("none");
+        offline["level"] = json!("none");
+        offline["devices"][0]["disconnected"] = json!(false);
+        offline["devices"][0]["level"] = json!("none");
+        assert_eq!(Case::new(warning).run(), Case::new(offline).run());
+    }
+
+    #[test]
     fn shared_fixtures_preserve_armed_verdicts() {
         let fixtures = crate::alert_loop::alert_state_fixtures();
         for (name, expected_codes, expected_texts) in [

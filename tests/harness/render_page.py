@@ -6,6 +6,7 @@ from app.night_page import render_night_page
 from app.now_page import render_now_page
 from app.rhythms_page import render_rhythms_page
 from app.shell import render_shell
+from app.widget_page import render as render_widget
 
 
 def render_page(page: str) -> str:
@@ -15,6 +16,7 @@ def render_page(page: str) -> str:
         "today": render_now_page,
         "tonight": render_night_page,
         "rhythms": render_rhythms_page,
+        "widget": render_widget,
     }[page]()
 
 

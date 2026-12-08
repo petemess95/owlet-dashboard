@@ -39,6 +39,7 @@ function page(path, {
   };
   const intervals = new Map();
   const calls = [];
+  const actionBodies = [];
   let response = initial;
   let armedAnswer = armed;
   let failure = false;
@@ -51,9 +52,12 @@ function page(path, {
     response = { ...response, active_level: 'none', snoozed: true, snooze_seconds_left: 15 };
   };
   const tauri = {
-    core: { invoke: async (command) => {
+    core: { invoke: async (command, args) => {
       calls.push(command);
-      if (command === 'snooze_alert') snooze();
+      if (command === 'snooze_alert') {
+        actionBodies.push(args && args.disconnect);
+        snooze();
+      }
       if (command === 'overlay_state') return initial;
       if (command === 'armed_state') {
         if (armedAnswer === 'hang') return new Promise(() => {});
@@ -79,13 +83,16 @@ function page(path, {
       calls.push(`${options.method || 'GET'} ${url}`);
       if (hanging) return new Promise(() => {});
       if (failure) throw new Error('Server disconnected');
-      if (options.method === 'POST') snooze();
+      if (options.method === 'POST') {
+        actionBodies.push(options.body ? JSON.parse(options.body) : null);
+        snooze();
+      }
       if (url.startsWith('/api/widget-series')) return { ok: true, json: async () => series };
       return { ok: true, json: async () => response };
     },
   });
   return {
-    element, calls, intervals,
+    element, calls, actionBodies, intervals,
     respond: (value) => { response = value; failure = false; },
     disconnect: () => { failure = true; },
     hang: () => { hanging = true; },
@@ -116,9 +123,38 @@ for (const desktop of [true, false]) {
     assert.equal(p.element('snooze').hidden, true);
     assert.ok(p.calls.includes(desktop ? 'snooze_alert' : 'POST /api/alert/snooze'));
     if (desktop) assert.ok(!p.calls.includes('POST /api/alert/snooze'));
-    assert.equal(p.calls.filter((c) => c === 'GET /api/alert-state').length, 2);
+    assert.equal(p.calls.filter((c) => c === 'GET /api/alert-state?supports=disconnected').length, 2);
   });
 }
+
+for (const desktop of [true, false]) {
+  test(`disconnect snooze sends the warning shown via ${desktop ? 'Tauri' : 'HTTP'}`, async () => {
+    const scope = { account_id: 1, device_serial: 'A1', disconnect_id: 'outage-1' };
+    const offline = device({ ...scope, level: 'amber', stale: true, disconnected: true });
+    const initial = state({ level: 'amber', active_level: 'amber', disconnected: true, devices: [offline] });
+    const p = page('app/widget_page.py', { initial, desktop });
+    await flush();
+    assert.equal(p.element('spo2').innerHTML, 'Sock not reporting');
+    assert.equal(p.element('frame').className, 'alert-amber');
+    p.element('snooze').onclick();
+    await flush();
+    assert.deepEqual(JSON.parse(JSON.stringify(p.actionBodies)), [scope]);
+    p.disconnect();
+    await p.poll();
+    assert.equal(p.element('status').textContent, 'Dashboard server not responding');
+    assert.equal(p.element('spo2').textContent, '--');
+  });
+}
+
+test('widget uses oxygen copy when oxygen and disconnect are both amber', async () => {
+  const p = page('app/widget_page.py', { initial: state({
+    level: 'amber', active_level: 'amber', disconnected: true,
+    devices: [device({ level: 'amber', disconnected: true }), device({ level: 'amber', spo2: 88 })],
+  }) });
+  await flush();
+  assert.match(p.element('status').textContent, /^Oxygen warning/);
+  assert.match(p.element('spo2').innerHTML, /^88/);
+});
 
 test('widget shows signal loss for the alerting device and preserves snooze status', async () => {
   const normal = device({ level: 'none', spo2: 97, account_name: 'Other baby' });
@@ -370,6 +406,20 @@ test('overlay wording differs by tier, not only colour', async () => {
   assert.equal(p.element('status').textContent, 'RED ALERT — Low oxygen');
   assert.equal(p.element('icon-amber').attrs.hidden, true);
   assert.equal(p.element('icon-red').attrs.hidden, false);
+});
+
+test('overlay names the warning and scopes both silence controls to it', async () => {
+  const disconnect = { account_id: 1, device_serial: 'A1', disconnect_id: 'outage-1' };
+  const p = overlayPage({ initial: full({ level: 'amber', disconnected: true, disconnect }) });
+  await flush();
+  assert.equal(p.element('bigtext').textContent, 'Sock not reporting');
+  assert.equal(p.element('msg').textContent, 'Check sock placement, battery, and base station');
+  assert.equal(p.element('reading').hidden, true);
+  p.click(null);
+  p.advance(ARM);
+  p.click('ack-btn');
+  const args = JSON.stringify({ disconnect });
+  assert.deepEqual(p.actions(), [`snooze_alert ${args}`, `acknowledge_alert ${args}`]);
 });
 
 test('overlay "I\'m checking" click invokes acknowledge_alert only and hides the overlay', async () => {
@@ -1257,7 +1307,7 @@ for (const [name, initial, spo2, micro] of [
       p.intervals.get(2000)();   // never settles: not awaited
       p.intervals.get(1000)();
       await flush();
-      gets = p.calls.filter((c) => c === 'GET /api/alert-state').length;
+      gets = p.calls.filter((c) => c === 'GET /api/alert-state?supports=disconnected').length;
     }
     assert.equal(gets, 2, 'one request in flight at a time');
     assert.equal(p.element('spo2').textContent, spo2);

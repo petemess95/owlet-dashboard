@@ -26,6 +26,58 @@ async def _default_account_id(store: ReadingStore):
     return (await store.create_account(email="seed@example.test"))["id"]
 
 
+@pytest.mark.parametrize(("action", "until_key"), [
+    ("snooze", "snoozed_until"), ("acknowledge", "acknowledged_until"),
+])
+async def test_disconnect_warning_opt_in_and_scoped_action_race(app_bundle, monkeypatch, action, until_key):
+    app, store, auth = app_bundle
+    await store.init()
+    owner, session = await make_user(auth, "owner-disconnect@example.test")
+    other, other_session = await make_user(auth, "other-disconnect@example.test")
+    account = await store.create_account(email="sock@example.test", user_id=owner["id"])
+    await store.create_account(email="other-sock@example.test", user_id=other["id"])
+    account_id = account["id"]
+    now = 1_800_000_000.0
+    monkeypatch.setattr("app.main.monotonic_now", lambda: now)
+
+    def observe(spo2, sock_off=False):
+        reading = OwletReading(
+            device_serial="A1", recorded_at=datetime.fromtimestamp(now, UTC),
+            oxygen_saturation=spo2, heart_rate=120, sock_off=sock_off,
+        )
+        app.state.alert_monitor.observe(account_id, "Baby", reading, 90, 86, now)
+
+    observe(97)
+    now += 1
+    observe(97, sock_off=True)
+    now += 90
+    url = "/api/alert-state?supports=disconnected"
+    path = f"/api/alert/{action}"
+    with client_for(app, session) as client:
+        legacy = client.get("/api/alert-state").json()
+        assert legacy["level"] == "none" and not legacy["disconnected"]
+        warning = client.get(url).json()
+        assert warning["active_level"] == "amber" and warning["disconnected"]
+        device = warning["devices"][0]
+        assert device["reason"] == "disconnected"
+        scope = {key: device[key] for key in ("account_id", "device_serial", "disconnect_id")}
+
+        with client_for(app, other_session) as unrelated:
+            assert unrelated.get(url).json()["devices"] == []
+            assert unrelated.post(path, json=scope).json()[until_key] is None
+        assert client.post(path).json()[until_key] is None
+        for _ in range(2):
+            now += 1
+            observe(80)
+        assert client.post(path, json=scope).json()[until_key] is None
+        assert client.get(url).json()["active_level"] == "red"
+        prefs = client.patch(
+            f"/api/accounts/{account_id}",
+            json={"dashboard_preferences": {"alert_disconnect_enabled": False, "alert_disconnect_seconds": 12}},
+        ).json()["account"]["dashboard_preferences"]
+        assert prefs["alert_disconnect_enabled"] is False and prefs["alert_disconnect_seconds"] == 30
+
+
 async def _seed_reading(
     store: ReadingStore,
     timestamp: str,
@@ -2596,6 +2648,7 @@ def env_pollers(monkeypatch):
         def __init__(self, account_id):
             self.account_id = account_id
             self.status = "ok"
+            self.account_read_failures = 0
             self.interval_seconds = 30
             self.recording_fault = False
 

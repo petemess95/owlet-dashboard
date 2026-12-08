@@ -17,6 +17,7 @@ from app.alerts import (
     _to_utc,
     effective_stale_after,
     monotonic_now,
+    resolve_disconnect_warning,
 )
 from app.analytics import duration_cap, iter_device_intervals, resolve_o2_thresholds
 from app.models import OwletReading, raw_flag_active, vitals_timestamp
@@ -124,6 +125,7 @@ class Poller:
         self.reauth = reauth
         self._connected = connect is None
         self.consecutive_failures = 0
+        self.account_read_failures = 0
         self.has_succeeded = False
         self.needs_signin = False
         self._auth_failures = 0
@@ -215,13 +217,19 @@ class Poller:
         readings, failures, expected = result.readings, result.failures, result.expected
         if expected:
             self._sync_expected(expected)
+        rediscover = self._track_sock_failures(failures)
         for reading in readings:
             try:
                 await self._process_reading(reading)
             except Exception:
                 logger.exception("Could not process reading serial=%s", reading.device_serial)
+            serial = str(reading.device_serial)
+            self._sock_failures[serial] = 0
+            if self.account_id is not None:
+                self.alert_monitor.set_read_failures(self.account_id, serial, 0)
         await self._on_success()
-        await self._track_sock_failures(readings, failures)
+        if rediscover:
+            await self._rediscover_failed_socks(failures)
 
     def _sync_expected(self, serials: list[str]) -> None:
         """Record every sock discovery found and give never-seen socks a
@@ -246,18 +254,11 @@ class Poller:
             if serials:
                 self._sync_expected(serials)
 
-    async def _track_sock_failures(
-        self, readings: list[OwletReading], failures: dict[str, Exception]
-    ) -> None:
+    def _track_sock_failures(self, failures: dict[str, Exception]) -> bool:
         """One healthy sock must not hide another's failure: count failures per
         serial and re-run discovery every REDISCOVER_AFTER_FAILURES in a row.
         Rediscovery runs inline and a failure there is only logged, so the
         healthy socks keep being read and alerted on."""
-        for reading in readings:
-            serial = str(reading.device_serial)
-            self._sock_failures[serial] = 0
-            if self.account_id is not None:
-                self.alert_monitor.set_read_failures(self.account_id, serial, 0)
         rediscover = False
         for serial in failures:
             count = self._sock_failures.get(serial, 0) + 1
@@ -266,7 +267,10 @@ class Poller:
                 self.alert_monitor.set_read_failures(self.account_id, serial, count)
             if count % REDISCOVER_AFTER_FAILURES == 0:
                 rediscover = True
-        if not rediscover or self.connect is None or self._stop.is_set():
+        return rediscover
+
+    async def _rediscover_failed_socks(self, failures: dict[str, Exception]) -> None:
+        if self.connect is None or self._stop.is_set():
             return
         logger.warning(
             "Owlet sock(s) %s failed %d+ reads in a row for account_id=%s; rediscovering devices",
@@ -336,6 +340,7 @@ class Poller:
 
     async def _on_success(self) -> None:
         self.consecutive_failures = 0
+        self.account_read_failures = 0
         self.has_succeeded = True
         self.needs_signin = False
         self._auth_failures = 0
@@ -351,6 +356,7 @@ class Poller:
         sign-in failure (outage, rate limit, HTML error page) is an ordinary
         failure: it retries and can trigger rediscovery."""
         self.consecutive_failures += 1
+        self.account_read_failures += 1
         if is_auth_error(exc):
             if is_rate_limited(exc):
                 self._note_rate_limit()
@@ -483,6 +489,7 @@ class Poller:
             warn, critical = resolve_o2_thresholds(prefs)
             # A slow poll interval mustn't make every device look stale.
             stale_after = effective_stale_after(prefs, self.interval_seconds)
+            disconnect_enabled, disconnect_grace = resolve_disconnect_warning(prefs)
             if self._stop.is_set():
                 return
             # Freshness is monotonic; Owlet timestamps are compared only with
@@ -490,6 +497,8 @@ class Poller:
             self.alert_monitor.observe(
                 self.account_id, name, reading, warn, critical, monotonic_now(),
                 stale_after=stale_after,
+                disconnect_enabled=disconnect_enabled,
+                disconnect_grace=disconnect_grace,
                 awake_chime=prefs.get("awake_chime") is True,
                 wall_now=self._wall_clock(),
             )
@@ -782,6 +791,12 @@ class CollectorRegistry:
             if worst in statuses:
                 return True, worst
         return True, "ok"
+
+    def alert_health(self, account_id: int) -> tuple[str, int]:
+        entry = self.get(account_id)
+        if entry is None:
+            return "none", 0
+        return entry.status, entry.poller.account_read_failures
 
     def recording_fault(self, ids: list[int]) -> bool:
         return any(entry.poller.recording_fault for entry in self._scoped(ids))

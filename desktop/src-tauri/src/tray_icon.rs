@@ -26,6 +26,7 @@ pub(crate) enum Tier {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IconChoice {
     Static,
+    Disconnect,
     Number { value: u8, tier: Tier },
 }
 
@@ -66,9 +67,7 @@ fn inside_rounded_square(x: usize, y: usize) -> bool {
     (px - cx).powi(2) + (py - cy).powi(2) <= r * r
 }
 
-/// 32x32 RGBA: navy rounded square with the value in the tier colour. Values
-/// 0-99 are one or two wide digits; 100 is three narrower digits ("100").
-pub(crate) fn render_spo2_icon(value: u8, tier: Tier) -> Vec<u8> {
+fn icon_background() -> Vec<u8> {
     let mut px = vec![0u8; SIZE * SIZE * 4];
     for y in 0..SIZE {
         for x in 0..SIZE {
@@ -79,6 +78,24 @@ pub(crate) fn render_spo2_icon(value: u8, tier: Tier) -> Vec<u8> {
             }
         }
     }
+    px
+}
+
+fn render_disconnect_icon() -> Vec<u8> {
+    let mut px = icon_background();
+    for y in (6..20).chain(22..26) {
+        for x in 14..18 {
+            let i = (y * SIZE + x) * 4;
+            px[i..i + 3].copy_from_slice(&WARN);
+        }
+    }
+    px
+}
+
+/// 32x32 RGBA: navy rounded square with the value in the tier colour. Values
+/// 0-99 are one or two wide digits; 100 is three narrower digits ("100").
+pub(crate) fn render_spo2_icon(value: u8, tier: Tier) -> Vec<u8> {
+    let mut px = icon_background();
     let digits: Vec<usize> = value.min(100).to_string().bytes().map(|b| (b - b'0') as usize).collect();
     let cols = 4 * digits.len() - 1;
     // Even-sized cells at even offsets, so Windows' 2x downscale to 16x16 lands
@@ -119,6 +136,9 @@ pub(crate) fn icon_choice(state: &Value, dev: Option<&Value>) -> IconChoice {
         return IconChoice::Static;
     }
     let Some(d) = dev else { return IconChoice::Static };
+    if d["disconnected"].as_bool() == Some(true) {
+        return IconChoice::Disconnect;
+    }
     if d["stale"].as_bool() == Some(true)
         || d["signal_lost"].as_bool() == Some(true)
         || d["sock_reporting"].as_bool() == Some(false)
@@ -169,6 +189,7 @@ pub(crate) fn update(app: &AppHandle, state: &Value, dev: Option<&Value>) {
         let Some(tray) = handle.tray_by_id(TRAY_ID) else { return };
         let image = match next {
             IconChoice::Static => handle.default_window_icon().cloned(),
+            IconChoice::Disconnect => Some(Image::new_owned(render_disconnect_icon(), SIZE as u32, SIZE as u32)),
             IconChoice::Number { value, tier } => {
                 Some(Image::new_owned(render_spo2_icon(value, tier), SIZE as u32, SIZE as u32))
             }

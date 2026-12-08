@@ -1747,13 +1747,9 @@
         detail = `The numbers below are the last known values, from <b>${fmtClock(new Date(latest.at))}</b>. Check that the collector is running.`;
       } else if (offline) {
         headline = sockLabel === 'charging' ? `${name}'s sock is charging.`
-          : sockLabel === 'disconnected' ? `${name}'s sock has lost its signal.`
-          : sockLabel === 'base off' ? `${name}'s base station is off.`
-          : `${name}'s sock isn't reporting.`;
+          : `${name}'s sock is not reporting.`;
         detail = sockLabel === 'charging' ? 'No readings arrive while it charges.'
-          : sockLabel === 'disconnected' ? 'The sock is not connected, so no readings are arriving.'
-          : sockLabel === 'base off' ? 'Owlet is not monitoring. The sock is repeating its last numbers, so they are hidden.'
-          : 'It may be off, or not on properly.';
+          : 'Check sock placement, battery, and base station.';
       } else {
         const sessionText = liveRun
           ? `${liveRun.asleep ? 'asleep' : 'awake'} for <b>${fmtDur((Date.now() - liveRun.start) / 1000)}</b>`
@@ -1789,9 +1785,8 @@
         noteTone = 'warn';
       } else if (offline) {
         if (sockLabel === 'charging') note = 'Sock charging · not monitoring';
-        else if (sockLabel === 'base off') { note = ICON_WARN + 'Base station off · not monitoring'; noteTone = 'warn'; }
         else {
-          note = ICON_WARN + (sockLabel === 'disconnected' ? 'Sock signal lost · no readings' : 'Sock off · no readings');
+          note = ICON_WARN + 'Sock not reporting';
           noteTone = 'warn';
         }
       } else if (tierState.o2 === 'critical') {
@@ -1820,7 +1815,7 @@
       else if (stale) { sockSub = ICON_CLOCK + `No new data for ${fmtDur(latest.ageMs / 1000)}`; sockTone = 'warn'; }
       else if (offline) {
         if (sockLabel === 'charging') sockSub = 'Charging · not monitoring';
-        else { sockSub = ICON_WARN + (sockLabel === 'disconnected' ? 'Signal lost' : sockLabel === 'base off' ? 'Base off · not monitoring' : 'Sock off'); sockTone = 'warn'; }
+        else { sockSub = ICON_WARN + 'Sock not reporting'; sockTone = 'warn'; }
       } else sockSub = 'Receiving readings';
       setHtml(el('sockSub'), sockSub);
       el('sockSub').className = 'note' + (sockTone ? ' ' + sockTone : '');

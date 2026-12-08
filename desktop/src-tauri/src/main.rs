@@ -92,6 +92,8 @@ impl Default for Shell {
             applied: Mutex::new(AppliedState {
                 key: "none".into(),
                 level: "none".into(),
+                o2_device: None,
+                disconnect: None,
                 snoozed_until: None,
                 ack_until: None,
                 last_seen: None,

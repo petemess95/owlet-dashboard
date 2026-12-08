@@ -9,9 +9,12 @@ import pytest
 from app.alerts import (
     ACK_GRACE_SECONDS,
     ACK_MAX_SECONDS,
+    DISCONNECT_SECONDS,
     SIGNAL_LOST_SECONDS,
     AlertMonitor,
     DeviceAlertTracker,
+    DisconnectScope,
+    resolve_disconnect_warning,
 )
 from app.main import create_app
 from app.models import OwletReading, normalize_reading
@@ -337,16 +340,16 @@ def test_signal_lost_expires_after_ten_minutes():
     s = m.state(1, [1], True, lost_until)
     assert s["active_level"] == "red" and s["signal_lost"] is True
     s = m.state(1, [1], True, lost_until + 1)
-    assert s["level"] == s["active_level"] == "none"
+    assert s["level"] == s["active_level"] == "amber"
     assert s["signal_lost"] is False
     d = s["devices"][0]
-    assert d["stale"] is True and d["signal_lost"] is False and d["reason"] is None
+    assert d["stale"] is True and d["signal_lost"] is False and d["reason"] == "disconnected"
 
 
 def test_new_sample_after_expiry_resumes_the_held_alert():
     m = _red_monitor()
     later = T0 + 10 + 60 + SIGNAL_LOST_SECONDS + 30
-    assert m.state(1, [1], True, later)["active_level"] == "none"
+    assert m.state(1, [1], True, later)["active_level"] == "amber"
     m.observe(1, "Baby", reading(50, 80), 90, 86, later)
     assert m.state(1, [1], True, later)["active_level"] == "red"
 
@@ -713,12 +716,14 @@ DEVICE_KEYS = {
     "account_id", "account_name", "device_serial", "level", "reason", "spo2", "heart_rate",
     "recorded_at", "age_seconds", "stale", "sock_reporting", "charging", "warn_threshold",
     "critical_threshold", "signal_lost", "read_failures",
+    "disconnected", "disconnect_id", "collector_status",
 }
 STATE_KEYS = {
     "generated_at", "collecting", "level", "active_level", "snoozed", "snoozed_until",
     "snooze_seconds_left", "snooze_seconds", "test", "devices", "signal_lost",
     "acknowledged", "acknowledged_until", "ack_seconds_left", "awake_event_id",
     "collector_status", "recording_fault", "poll_interval_seconds",
+    "disconnected",
 }
 
 
@@ -1111,6 +1116,8 @@ def test_changing_setting_does_not_alter_running_snooze(app_bundle):
     ("alert_stale_seconds", 5, 30),
     ("alert_stale_seconds", 1000, 300),
     ("alert_stale_seconds", 90, 90),
+    ("alert_disconnect_seconds", 5, 30),
+    ("alert_disconnect_seconds", 1000, 300),
 ])
 def test_preferences_api_clamps_alert_seconds(app_bundle, key, sent, stored):
     app, token, ids = _user_with_accounts(app_bundle, [{}])
@@ -1120,7 +1127,7 @@ def test_preferences_api_clamps_alert_seconds(app_bundle, key, sent, stored):
         assert r.json()["account"]["dashboard_preferences"][key] == stored
 
 
-@pytest.mark.parametrize("key", ["alert_snooze_seconds", "alert_stale_seconds"])
+@pytest.mark.parametrize("key", ["alert_snooze_seconds", "alert_stale_seconds", "alert_disconnect_seconds"])
 def test_preferences_api_ignores_bad_types_and_none_resets(app_bundle, key):
     app, token, ids = _user_with_accounts(app_bundle, [{}])
     url = f"/api/accounts/{ids[0]}"
@@ -1720,7 +1727,134 @@ def test_signal_lost_expiry_unchanged():
     t.observe(reading(2, 80, sock_disconnected=True), 90, 86, T0 + 20)
     assert t.is_signal_lost(T0 + 20 + SIGNAL_LOST_SECONDS)
     assert not t.is_signal_lost(T0 + 21 + SIGNAL_LOST_SECONDS)
-    assert t.as_dict(T0 + 21 + SIGNAL_LOST_SECONDS)["level"] == "none"
+    assert t.as_dict(T0 + 21 + SIGNAL_LOST_SECONDS)["reason"] == "disconnected"
+
+
+@pytest.mark.parametrize("flag", ["sock_off", "sock_disconnected", "vitals_frozen"])
+def test_disconnect_grace_and_distinct_reconnect(flag):
+    t = feed(DeviceAlertTracker(1, "AC1"), [97])
+    t.observe(reading(1, 97, **{flag: True}), 90, 86, T0 + 10, stale_after=615)
+    due = T0 + 10 + DISCONNECT_SECONDS
+    assert not t.as_dict(due - 1)["disconnected"]
+    warning = t.as_dict(due)
+    assert warning["disconnected"] and warning["reason"] == "disconnected"
+    t.observe(reading(0, 97), 90, 86, due, stale_after=615)
+    assert t.as_dict(due)["disconnect_id"] == warning["disconnect_id"]
+    t.observe(reading(10, 97), 90, 86, due, stale_after=615)
+    assert t.as_dict(due)["level"] == "none"
+
+
+@pytest.mark.parametrize("flag", ["SOCK_OFF", "SOCK_DISCON_ALRT"])
+def test_fresh_disconnect_property_starts_grace_with_stale_oxygen(flag):
+    t = feed(DeviceAlertTracker(1, "AC1"), [97])
+    packet_at = BASE + timedelta(seconds=70)
+    packet = normalize_reading({
+        "OXYGEN_LEVEL": {"value": 97, "data_updated_at": BASE.isoformat()},
+        "CHARGE_STATUS": {"value": 0, "data_updated_at": BASE.isoformat()},
+        flag: {"value": 1, "data_updated_at": packet_at.isoformat()},
+    }, "AC1")
+    t.observe(packet, 90, 86, T0 + 70)
+    assert not t.as_dict(T0 + 70 + DISCONNECT_SECONDS - 1)["disconnected"]
+    assert t.as_dict(T0 + 70 + DISCONNECT_SECONDS)["disconnected"]
+
+
+def test_disconnect_warning_excludes_docked_and_never_reporting_socks():
+    m = AlertMonitor()
+    m.expect_devices(1, "Baby", ["placeholder", "docked", "off"])
+    m.observe(1, "Baby", reading(0, 97, charging=True, serial="docked"), 90, 86, T0)
+    m.observe(1, "Baby", reading(0, 97, sock_off=True, serial="off"), 90, 86, T0)
+    assert m.state(1, [1], True, T0 + 1000)["level"] == "none"
+    t = feed(DeviceAlertTracker(1, "AC1"), [97])
+    t.observe(reading(1, 97, charging=True), 90, 86, T0 + 10)
+    assert not t.as_dict(T0 + 1000)["disconnected"]
+
+
+def test_silent_sock_warning_starts_after_stale_timeout_and_grace():
+    t = feed(DeviceAlertTracker(1, "AC1"), [97])
+    due = T0 + t.stale_after + DISCONNECT_SECONDS
+    assert not t.as_dict(due - 1)["disconnected"]
+    disconnected = t.as_dict(due)
+    assert disconnected["disconnected"]
+    t.observe(reading(16, 97, sock_off=True), 90, 86, T0 + 160)
+    assert t.as_dict(T0 + 160)["disconnect_id"] == disconnected["disconnect_id"]
+    t.observe(reading(16, 97, sock_off=True), 90, 86, T0 + 161, disconnect_enabled=False)
+    assert not t.as_dict(T0 + 161)["disconnected"]
+    assert resolve_disconnect_warning({"alert_disconnect_enabled": False, "alert_disconnect_seconds": 1}) == (False, 30)
+    assert resolve_disconnect_warning({"alert_disconnect_seconds": 1000}) == (True, 300)
+
+
+def test_in_alert_dropout_hands_off_to_warning_even_with_repeated_offline_packets():
+    t = feed(DeviceAlertTracker(1, "AC1"), [80, 80])
+    for i in range(2, 63):
+        t.observe(reading(i, 0, 0), 90, 86, T0 + 10 * i)
+    assert t.as_dict(T0 + 620)["reason"] == "signal_lost"
+    d = t.as_dict(T0 + 621)
+    assert not d["stale"] and not d["signal_lost"] and d["reason"] == "disconnected"
+
+
+def _disconnect_scope_from(state, index=0):
+    d = state["devices"][index]
+    return DisconnectScope(d["account_id"], d["device_serial"], d["disconnect_id"])
+
+
+@pytest.mark.parametrize("action", ["snooze", "acknowledge"])
+@pytest.mark.parametrize(("spo2", "level"), [(88, "amber"), (80, "red")])
+def test_oxygen_breaks_through_a_disconnect_silence(action, spo2, level):
+    m = AlertMonitor()
+    m.observe(1, "A", reading(0, 97), 90, 86, T0)
+    m.observe(1, "A", reading(1, 97, sock_off=True), 90, 86, T0 + 10)
+    due = T0 + 100
+    scope = _disconnect_scope_from(m.state(1, [1], True, due))
+    assert getattr(m, action)(1, [1], due, disconnect=scope) > due
+    assert m.state(1, [1], True, due)["active_level"] == "none"
+    for n in (11, 12):
+        m.observe(1, "A", reading(n, spo2), 90, 86, due + n - 10)
+    assert m.state(1, [1], True, due + 2)["active_level"] == level
+
+
+def test_other_sock_disconnect_leaves_oxygen_acknowledgement_in_force():
+    m = _red_monitor()
+    m.observe(1, "A", reading(1, 97, serial="second"), 90, 86, T0 + 10)
+    m.acknowledge(1, [1], T0 + 10)
+    m.observe(1, "A", reading(2, 97, serial="second", sock_off=True), 90, 86, T0 + 20)
+    s = m.state(1, [1], True, T0 + 110)
+    assert s["disconnected"] and s["signal_lost"] and s["acknowledged"] and s["active_level"] == "none"
+
+
+@pytest.mark.parametrize("poll_at_expiry", [False, True])
+def test_disconnect_cannot_extend_recovering_oxygen_ack(poll_at_expiry):
+    m = _red_monitor()
+    m.acknowledge(1, [1], T0 + 10)
+    for n in (2, 3):
+        m.observe(1, "A", reading(n, 97), 90, 86, T0 + 10 * n)
+    assert m.state(1, [1], True, T0 + 30)["acknowledged"]
+    m.observe(1, "A", reading(4, 97, sock_off=True), 90, 86, T0 + 40)
+    during_grace = m.state(1, [1], True, T0 + 130)
+    assert during_grace["disconnected"] and during_grace["active_level"] == "none"
+    if poll_at_expiry:
+        assert not m.state(1, [1], True, T0 + 30 + ACK_GRACE_SECONDS)["acknowledged"]
+    for n in (22, 23):
+        m.observe(1, "A", reading(n, 88), 90, 86, T0 + 10 * n)
+    s = m.state(1, [1], True, T0 + 230)
+    assert not s["acknowledged"] and s["active_level"] == "amber"
+
+
+@pytest.mark.parametrize(("status", "account_failures", "sock_failures"), [
+    ("starting", 0, 0), ("retrying", 3, 0), ("needs_signin", 3, 0), ("ok", 1, 0), ("ok", 0, 1),
+])
+def test_collector_fault_filters_disconnect_state_and_actions(status, account_failures, sock_failures):
+    health = ("ok", 0)
+    m = AlertMonitor(lambda account_id: health if account_id == 1 else ("ok", 0))
+    for aid in (1, 2):
+        m.observe(aid, "A", reading(0, 97), 90, 86, T0)
+    when = T0 + 150
+    scope = _disconnect_scope_from(m.state(1, [1], True, when))
+    health = (status, account_failures)
+    m.set_read_failures(1, "AC1", sock_failures)
+    state = m.state(1, [1, 2], True, when)
+    assert not state["devices"][0]["disconnected"] and state["devices"][1]["disconnected"]
+    assert m.snooze(1, [1, 2], when, disconnect=scope) is None
+    assert m.acknowledge(1, [1, 2], when, disconnect=scope) is None
 
 
 # Item 6: a sock that never reported is visible.

@@ -11,6 +11,7 @@
 //! a stop.
 
 use std::ops::Range;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -25,6 +26,7 @@ static SOUND_BEEP: &[u8] = include_bytes!("../assets/alarm.wav");
 static SOUND_TWO_TONE: &[u8] = include_bytes!("../assets/alarm_two_tone.wav");
 static SOUND_PULSE: &[u8] = include_bytes!("../assets/alarm_pulse.wav");
 static SOUND_CHIME: &[u8] = include_bytes!("../assets/awake_chime.wav");
+static SOUND_DISCONNECT: &[u8] = include_bytes!("../assets/disconnect_chime.wav");
 
 const STOP_WAIT: Duration = Duration::from_secs(2);
 const RESTORE_WAIT: Duration = Duration::from_secs(2);
@@ -205,7 +207,6 @@ fn note_problem(msg: &str) {
 // ---------------------------------------------------------------------------
 
 struct Cfg {
-    sound: &'static [u8],
     device: String,
     unmute: bool,
     volume: u8,
@@ -214,10 +215,21 @@ struct Cfg {
 pub(crate) struct Shared {
     stop: AtomicBool,
     fallback_on: AtomicBool,
-    sound: &'static [u8],
+    sound: Cow<'static, [u8]>,
+    disconnect: bool,
     /// Endpoints we changed. `None` once stop has taken them for restore; a
     /// late worker that finds `None` restores its own change immediately.
     adjusted: Mutex<Option<Vec<Adjusted>>>,
+}
+
+impl Shared {
+    fn problem(&self, message: &str) {
+        if self.disconnect {
+            log_line(&format!("disconnect chime: {message}"));
+        } else {
+            note_problem(message);
+        }
+    }
 }
 
 pub(crate) struct Active {
@@ -231,8 +243,10 @@ static FALLBACK: Mutex<()> = Mutex::new(());
 /// Switch to PlaySoundW looping on the default device (once per alarm),
 /// unless the alarm has already been stopped.
 fn fallback(shared: &Shared, reason: &str) {
-    note_problem(reason);
-    lock(&STATUS).using_fallback = true;
+    shared.problem(reason);
+    if !shared.disconnect {
+        lock(&STATUS).using_fallback = true;
+    }
     let _g = lock(&FALLBACK);
     if shared.stop.load(Ordering::SeqCst) || shared.fallback_on.swap(true, Ordering::SeqCst) {
         return;
@@ -280,7 +294,34 @@ fn join_bounded(handle: JoinHandle<()>, limit: Duration) -> bool {
 /// Idempotent: called every poll while red. Settings are read only when an
 /// alarm actually starts.
 pub(crate) fn start_alarm(settings: impl FnOnce() -> Settings) {
+    start_playback(false, settings);
+}
+
+pub(crate) fn start_disconnect_chime(settings: impl FnOnce() -> Settings) {
+    start_playback(true, settings);
+}
+
+fn disconnect_sound(volume: u8) -> Cow<'static, [u8]> {
+    let mut bytes = SOUND_DISCONNECT.to_vec();
+    let wav = parse_wav(&bytes).expect("embedded disconnect chime WAV");
+    let volume = alarm_level(volume);
+    for sample in bytes[wav.data].chunks_exact_mut(2) {
+        let value = i16::from_le_bytes([sample[0], sample[1]]);
+        sample.copy_from_slice(&((f32::from(value) * volume).round() as i16).to_le_bytes());
+    }
+    Cow::Owned(bytes)
+}
+
+fn start_playback(disconnect: bool, settings: impl FnOnce() -> Settings) {
     let mut guard = lock(&ALARM);
+    if let Some(active) = guard.as_ref().filter(|a| a.shared.disconnect != disconnect) {
+        // A chime can never replace a red alarm until the caller has stepped
+        // down from red. Red always preempts the chime.
+        if !active.shared.disconnect {
+            return;
+        }
+        stop_playback(&mut guard);
+    }
     if guard.as_ref().is_some_and(|a| a.handle.as_ref().is_some_and(|h| h.is_finished())) {
         crate::log_line("alarm audio worker exited unexpectedly; relaunching");
         // Put back what the dead worker changed before the new one reads the
@@ -298,12 +339,15 @@ pub(crate) fn start_alarm(settings: impl FnOnce() -> Settings) {
         return;
     }
     let s = settings();
-    let cfg = Cfg { sound: sound_for(&s.alarm_sound), device: s.alarm_device, unmute: s.unmute_on_red, volume: s.alarm_volume };
-    *lock(&STATUS) = AudioStatus::default();
+    let cfg = Cfg { device: s.alarm_device, unmute: !disconnect && s.unmute_on_red, volume: s.alarm_volume };
+    if !disconnect {
+        *lock(&STATUS) = AudioStatus::default();
+    }
     let shared = Arc::new(Shared {
         stop: AtomicBool::new(false),
         fallback_on: AtomicBool::new(false),
-        sound: cfg.sound,
+        sound: if disconnect { disconnect_sound(s.alarm_volume) } else { Cow::Borrowed(sound_for(&s.alarm_sound)) },
+        disconnect,
         adjusted: Mutex::new(Some(Vec::new())),
     });
     let worker_shared = shared.clone();
@@ -355,6 +399,25 @@ pub(crate) fn play_chime() -> bool {
 pub(crate) fn stop_alarm() {
     let mut guard = lock(&ALARM);
     lock(&STATUS).using_fallback = false;
+    stop_playback(&mut guard);
+}
+
+pub(crate) fn stop_disconnect_chime() {
+    let mut guard = lock(&ALARM);
+    if guard.as_ref().is_some_and(|a| a.shared.disconnect) {
+        stop_playback(&mut guard);
+    }
+}
+
+pub(crate) fn stop_red_alarm() {
+    let mut guard = lock(&ALARM);
+    if guard.as_ref().is_some_and(|a| !a.shared.disconnect) {
+        lock(&STATUS).using_fallback = false;
+        stop_playback(&mut guard);
+    }
+}
+
+fn stop_playback(guard: &mut Option<Active>) {
     let Some(mut active) = guard.take() else { return };
     {
         let _g = lock(&FALLBACK);
@@ -373,7 +436,6 @@ pub(crate) fn stop_alarm() {
         }
     }
     restore_changed(&active.shared);
-    drop(guard);
 }
 
 /// Take the endpoints an alarm changed (leaving `None`, so a late worker
@@ -711,14 +773,14 @@ mod native {
     }
 
     fn play(cfg: &Cfg, shared: &Shared) {
-        let wav = match parse_wav(cfg.sound) {
+        let wav = match parse_wav(&shared.sound) {
             Ok(w) => w,
             Err(err) => {
                 fallback(shared, &format!("alarm sound unreadable: {err}"));
                 return wait_for_stop(shared);
             }
         };
-        let data = &cfg.sound[wav.data.clone()];
+        let data = &shared.sound[wav.data.clone()];
         let block_align = usize::from(wav.block_align);
         let e = match enumerator() {
             Ok(e) => e,
@@ -728,14 +790,16 @@ mod native {
             }
         };
         let devices = active_devices(&e).unwrap_or_else(|err| {
-            note_problem(&format!("could not list audio outputs: {err}"));
+            shared.problem(&format!("could not list audio outputs: {err}"));
             Vec::new()
         });
         let ids: Vec<String> = devices.iter().map(|(id, _)| id.clone()).collect();
         let sel = select_devices(&cfg.device, &ids, default_id(&e).as_deref());
         if sel.device_missing {
-            lock(&STATUS).device_missing = true;
-            note_problem(&format!("selected output {} not found; using the default output", cfg.device));
+            if !shared.disconnect {
+                lock(&STATUS).device_missing = true;
+            }
+            shared.problem(&format!("selected output {} not found; using the default output", cfg.device));
         }
         let mut streams: Vec<Stream> = Vec::new();
         let multi = sel.ids.len() > 1;
@@ -751,7 +815,7 @@ mod native {
                 Ok(d) => d,
                 Err(err) => {
                     let msg = format!("could not open output {id}: {err}");
-                    if multi { note_problem(&msg) } else { fallback(shared, &msg) }
+                    if multi { shared.problem(&msg) } else { fallback(shared, &msg) }
                     continue;
                 }
             };
@@ -765,7 +829,7 @@ mod native {
                 Ok(s) => streams.push(s),
                 Err(err) => {
                     let msg = format!("WASAPI playback failed on {id}: {err}");
-                    if multi { note_problem(&msg) } else { fallback(shared, &msg) }
+                    if multi { shared.problem(&msg) } else { fallback(shared, &msg) }
                 }
             }
         }
@@ -776,7 +840,7 @@ mod native {
             for s in streams.iter_mut().filter(|s| !s.failed) {
                 if let Err(err) = s.fill(data, block_align) {
                     s.failed = true;
-                    note_problem(&format!("playback failed mid-alarm on {}: {err}", s.id));
+                    shared.problem(&format!("playback failed on {}: {err}", s.id));
                 }
             }
             if !streams.is_empty() && !streams.iter().any(|s| !s.failed) {
@@ -944,7 +1008,8 @@ mod tests {
         let shared = Shared {
             stop: AtomicBool::new(false),
             fallback_on: AtomicBool::new(false),
-            sound: SOUND_CHIME,
+            sound: Cow::Borrowed(SOUND_CHIME),
+            disconnect: false,
             adjusted: Mutex::new(Some(vec![original])),
         };
         let mut restored = Vec::new();
@@ -966,7 +1031,8 @@ mod tests {
         let shared = Shared {
             stop: AtomicBool::new(false),
             fallback_on: AtomicBool::new(false),
-            sound: SOUND_CHIME,
+            sound: Cow::Borrowed(SOUND_CHIME),
+            disconnect: false,
             adjusted: Mutex::new(Some(vec![untouched])),
         };
         let mut called = false;

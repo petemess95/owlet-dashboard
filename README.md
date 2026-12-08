@@ -17,6 +17,8 @@ community project. It is **not made by or affiliated with Owlet**.
 >
 > - It needs Owlet's servers, your internet and your PC (or home server) to all be
 >   working. If any of them stops, alerts stop too.
+> - The best-effort “Sock not reporting” warning is suppressed during Owlet or
+>   internet outages. The Windows app reports those failures separately when it can.
 > - **Your Owlet base station is still the main alarm.** Keep it plugged in, in the
 >   room, and turned up.
 > - The green "armed" light only means the alert system on your PC is working. It says

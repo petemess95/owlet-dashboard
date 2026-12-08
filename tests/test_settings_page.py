@@ -119,12 +119,16 @@ def test_alerts_pane_rows_for_every_mode():
     visible = _outside_template(_page())
     assert re.search(r'id="alertSnoozeSetting" type="number" min="5" max="120"', visible)
     assert re.search(r'id="alertStaleSetting" type="number" min="30" max="300"', visible)
+    assert re.search(r'id="alertDisconnectGraceSetting" type="number" min="30" max="300"', visible)
+    assert 'id="alertDisconnectSetting" type="checkbox" role="switch"' in visible
     assert 'id="awakeChimeSetting" type="checkbox" role="switch"' in visible
     assert "shortest snooze applies" in visible
     js = SHELL_JS
     assert "key: 'alert_snooze_seconds', min: 5, max: 120, def: 15" in js
     assert "key: 'alert_stale_seconds', min: 30, max: 300, def: 60" in js
-    assert "patchSelectedAccount({ dashboard_preferences: { awake_chime: wanted } })" in js
+    assert "key: 'alert_disconnect_seconds', min: 30, max: 300, def: 90" in js
+    assert "key: 'alert_disconnect_enabled', def: true" in js
+    assert "key: 'awake_chime', def: false" in js
 
 
 def test_poll_interval_explains_low_oxygen_alert_delay(app_bundle):
@@ -242,7 +246,7 @@ assert.equal(ds.DEFAULTS.unmute_on_red, true);
 assert.equal(ds.DEFAULTS.alarm_volume, 60);
 assert.equal(ds.DEFAULTS.controller_mode, 'off');
 assert.equal(ds.DEFAULTS.keep_awake, true);
-assert.equal(ds.DEFAULTS.disconnect_notice_minutes, 0);
+assert.equal(ds.DEFAULTS.disconnect_notice_minutes, 5);
 console.log('ok');
 """.replace("SOURCE", json.dumps(source))
     result = subprocess.run([NODE, "-e", harness], capture_output=True, text=True, timeout=60)

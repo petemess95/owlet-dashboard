@@ -9,7 +9,9 @@ use crate::armed::{
     first_fault, pending_verdict, prune_history, set_execution_state, verdict, want_keep_awake, watchdog_decision,
     KeepAwake, VerdictInputs, Watch,
 };
-use crate::audio::{audio_status, endpoint_facts, start_alarm, stop_alarm};
+use crate::audio::{
+    audio_status, endpoint_facts, start_alarm, start_disconnect_chime, stop_alarm, stop_red_alarm,
+};
 use crate::gamemode::Chime;
 use crate::http::http_json;
 use crate::overlay::{
@@ -38,6 +40,7 @@ pub(crate) struct AlertState {
     level: Option<String>,
     pub(crate) active_level: Option<String>,
     pub(crate) signal_lost: Option<bool>,
+    pub(crate) disconnected: Option<bool>,
     pub(crate) snoozed: Option<bool>,
     pub(crate) acknowledged: Option<bool>,
     pub(crate) message: Option<String>,
@@ -61,6 +64,7 @@ impl AlertState {
             level: text("level"),
             active_level: text("active_level"),
             signal_lost: flag("signal_lost"),
+            disconnected: flag("disconnected"),
             snoozed: flag("snoozed"),
             acknowledged: flag("acknowledged"),
             message: text("message"),
@@ -83,13 +87,56 @@ impl AlertState {
     pub(crate) fn real_devices(&self) -> impl Iterator<Item = &DeviceAlertState> {
         self.devices().iter().filter(|device| device.device_serial.as_deref() != Some("TEST"))
     }
+
+    fn driving_index(&self) -> Option<usize> {
+        let active = self.active_level.as_deref().unwrap_or("none");
+        let alerting = matches!(active, "amber" | "red");
+        let level = if alerting { active } else { self.level.as_deref().unwrap_or("none") };
+        let devices = self.devices();
+        let driving = |d: &DeviceAlertState| {
+            level != "none" && d.level.as_deref() == Some(level)
+                && (!alerting || d.disconnect_silenced != Some(true))
+        };
+        devices.iter().position(|d| driving(d) && d.signal_lost == Some(true))
+            .or_else(|| devices.iter().position(|d| driving(d) && d.disconnected != Some(true)))
+            .or_else(|| devices.iter().position(driving))
+            .or_else(|| (!devices.is_empty()).then_some(0))
+    }
+
+    fn o2_level(&self) -> &str {
+        if self.disconnected != Some(true) {
+            return self.level.as_deref().unwrap_or("none");
+        }
+        self.devices().iter().filter(|d| d.disconnected != Some(true))
+            .filter_map(|d| d.level.as_deref()).max_by_key(|level| rank(level)).unwrap_or("none")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct DisconnectScope {
+    account_id: u64,
+    device_serial: String,
+    disconnect_id: String,
+}
+
+pub(crate) struct HeldDevice {
+    account_id: u64,
+    device_serial: String,
+    recorded_at: Option<String>,
 }
 
 pub(crate) struct DeviceAlertState {
+    account_id: Option<u64>,
     pub(crate) device_serial: Option<String>,
     pub(crate) account_name: Option<String>,
     level: Option<String>,
     pub(crate) signal_lost: Option<bool>,
+    pub(crate) disconnected: Option<bool>,
+    disconnect_id: Option<String>,
+    disconnect_silenced: Option<bool>,
+    collector_status: Option<String>,
+    read_failures: Option<u64>,
+    recorded_at: Option<String>,
     pub(crate) sock_reporting: Option<bool>,
     pub(crate) stale: Option<bool>,
     pub(crate) charging: Option<bool>,
@@ -104,10 +151,17 @@ impl DeviceAlertState {
         let text = |key| value.get(key).and_then(Value::as_str).map(String::from);
         let integer = |key| value.get(key).and_then(Value::as_i64);
         Self {
+            account_id: value.get("account_id").and_then(Value::as_u64),
             device_serial: text("device_serial"),
             account_name: text("account_name"),
             level: text("level"),
             signal_lost: flag("signal_lost"),
+            disconnected: flag("disconnected"),
+            disconnect_id: text("disconnect_id"),
+            disconnect_silenced: flag("disconnect_silenced"),
+            collector_status: text("collector_status"),
+            read_failures: value.get("read_failures").and_then(Value::as_u64),
+            recorded_at: text("recorded_at"),
             sock_reporting: flag("sock_reporting"),
             stale: flag("stale"),
             charging: flag("charging"),
@@ -116,11 +170,32 @@ impl DeviceAlertState {
             heart_rate: integer("heart_rate"),
         }
     }
+
+    fn disconnect_scope(&self) -> Option<DisconnectScope> {
+        if self.disconnected != Some(true) {
+            return None;
+        }
+        Some(DisconnectScope {
+            account_id: self.account_id?,
+            device_serial: self.device_serial.clone()?,
+            disconnect_id: self.disconnect_id.clone()?,
+        })
+    }
+
+    fn held_device(&self) -> Option<HeldDevice> {
+        Some(HeldDevice {
+            account_id: self.account_id?,
+            device_serial: self.device_serial.clone()?,
+            recorded_at: self.recorded_at.clone(),
+        })
+    }
 }
 
 pub(crate) struct AppliedState {
     pub(crate) key: String,
     pub(crate) level: String,
+    pub(crate) o2_device: Option<HeldDevice>,
+    pub(crate) disconnect: Option<DisconnectScope>,
     pub(crate) snoozed_until: Option<Instant>,
     pub(crate) ack_until: Option<Instant>,
     /// When the server last answered; bounds the unreachable warning.
@@ -156,7 +231,9 @@ struct DeviceSilence {
 /// monitoring goes silent for `threshold_minutes` while `level == "none"`.
 #[derive(Default)]
 pub(crate) struct DisconnectNoticeTracker {
-    monitored: BTreeMap<String, DeviceSilence>,
+    monitored: BTreeMap<(u64, String), DeviceSilence>,
+    server_quiet_since: Option<Instant>,
+    server_notified: bool,
 }
 
 impl DisconnectNoticeTracker {
@@ -168,31 +245,18 @@ impl DisconnectNoticeTracker {
         now: Instant,
     ) -> Vec<(String, String)> {
         if threshold_minutes == 0 {
-            for entry in self.monitored.values_mut() {
-                entry.quiet_since = None;
-                entry.notified = false;
-            }
+            *self = Self::default();
             return Vec::new();
         }
         let threshold = Duration::from_secs(u64::from(threshold_minutes) * 60);
         let Some(state) = state else {
             if applied_level != "none" || self.monitored.is_empty() {
-                for entry in self.monitored.values_mut() {
-                    entry.quiet_since = None;
-                }
+                self.server_quiet_since = None;
                 return Vec::new();
             }
-            let mut should_notify = false;
-            for entry in self.monitored.values_mut() {
-                let since = *entry.quiet_since.get_or_insert(now);
-                if !entry.notified && now.saturating_duration_since(since) >= threshold {
-                    should_notify = true;
-                }
-            }
-            if should_notify {
-                for entry in self.monitored.values_mut() {
-                    entry.notified = true;
-                }
+            let since = *self.server_quiet_since.get_or_insert(now);
+            if !self.server_notified && now.saturating_duration_since(since) >= threshold {
+                self.server_notified = true;
                 return vec![(
                     "Owlet monitoring stopped".into(),
                     format!("Dashboard server not responding for {threshold_minutes} min."),
@@ -200,68 +264,56 @@ impl DisconnectNoticeTracker {
             }
             return Vec::new();
         };
+        self.server_quiet_since = None;
+        self.server_notified = false;
 
         if state.collecting != Some(true) {
             self.monitored.clear();
             return Vec::new();
         }
-        if state.level.as_deref().unwrap_or("none") != "none" {
-            for entry in self.monitored.values_mut() {
-                entry.quiet_since = None;
+        let devices: BTreeMap<_, _> = state.real_devices().filter_map(|d| {
+            Some(((d.account_id.unwrap_or_default(), d.device_serial.clone()?), d))
+        }).collect();
+        let fault = |d: &DeviceAlertState| {
+            match d.collector_status.as_deref().or(state.collector_status.as_deref()) {
+                Some("needs_signin") => Some("Owlet sign-in needed"),
+                Some("retrying") => Some("Can't reach Owlet"),
+                _ if d.read_failures.unwrap_or(0) > 0 => Some("Can't read the sock from Owlet"),
+                _ => None,
             }
-            return Vec::new();
-        }
-
-        let devices: Vec<_> = state.real_devices().collect();
-        let collector_status = state.collector_status.as_deref().unwrap_or("ok");
-        let collector_fault = matches!(collector_status, "retrying" | "needs_signin");
-
-        for d in &devices {
-            let Some(serial) = d.device_serial.as_deref() else { continue };
-            let reporting = !collector_fault
+        };
+        for (key, d) in &devices {
+            if d.charging == Some(true) && d.disconnected != Some(true) {
+                self.monitored.remove(key);
+                continue;
+            }
+            let reporting = fault(d).is_none()
                 && d.sock_reporting == Some(true)
                 && d.stale != Some(true)
-                && d.charging != Some(true);
+                && d.disconnected != Some(true);
             if reporting {
                 let account_name = d.account_name.clone();
                 self.monitored.insert(
-                    serial.to_string(),
+                    key.clone(),
                     DeviceSilence { account_name, quiet_since: None, notified: false },
                 );
             }
         }
 
-        let keys: Vec<String> = self.monitored.keys().cloned().collect();
-        for serial in &keys {
-            let dev = devices.iter().find(|d| d.device_serial.as_deref() == Some(serial.as_str())).copied();
-            if dev.is_some_and(|d| d.charging == Some(true)) {
-                self.monitored.remove(serial);
-            }
-        }
-
         let multi = self.monitored.len() > 1;
         let mut notices = Vec::new();
-        for (serial, entry) in &mut self.monitored {
-            let dev = devices.iter().find(|d| d.device_serial.as_deref() == Some(serial.as_str())).copied();
-            let healthy = dev.is_some_and(|d| {
-                !collector_fault
-                    && d.sock_reporting == Some(true)
-                    && d.stale != Some(true)
-            });
-            if healthy {
+        for (key, entry) in &mut self.monitored {
+            let reason = devices.get(key).and_then(|d| fault(d));
+            let Some(reason) = reason else {
+                entry.quiet_since = None;
+                entry.notified = false;
+                continue;
+            };
+            if applied_level != "none" {
+                entry.quiet_since = None;
                 continue;
             }
-            let since = *entry.quiet_since.get_or_insert_with(|| {
-                if let Some(age) = dev
-                    .filter(|d| d.stale == Some(true))
-                    .and_then(|d| d.age_seconds)
-                    .filter(|a| a.is_finite() && *a > 0.0)
-                {
-                    now.checked_sub(Duration::from_secs_f64(age.min(86400.0))).unwrap_or(now)
-                } else {
-                    now
-                }
-            });
+            let since = *entry.quiet_since.get_or_insert(now);
             if !entry.notified && now.saturating_duration_since(since) >= threshold {
                 entry.notified = true;
                 let prefix = if multi {
@@ -273,15 +325,6 @@ impl DisconnectNoticeTracker {
                         .unwrap_or_default()
                 } else {
                     String::new()
-                };
-                let reason = if collector_status == "needs_signin" {
-                    "Owlet sign-in needed".to_string()
-                } else if collector_status == "retrying" {
-                    "Can't reach Owlet".to_string()
-                } else if dev.is_some_and(|d| d.stale == Some(true)) {
-                    format!("No new readings for {threshold_minutes} min")
-                } else {
-                    format!("Sock disconnected or off for {threshold_minutes} min")
                 };
                 notices.push(("Owlet monitoring stopped".to_string(), format!("{prefix}{reason}")));
             }
@@ -300,7 +343,7 @@ pub(crate) fn alert_loop(app: AppHandle) {
         let mut chime_poll: Option<(Option<i64>, String)> = None;
         let generation = app.state::<Shell>().snooze_generation.load(Ordering::SeqCst);
         let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            match http_json("GET", "/api/alert-state", None) {
+            match http_json("GET", "/api/alert-state?supports=disconnected", None) {
                 Ok(payload) => {
                     let state = AlertState::from_json(&payload);
                     if failures >= FAILS_BEFORE_GIVING_UP {
@@ -332,6 +375,7 @@ pub(crate) fn alert_loop(app: AppHandle) {
                     if failures >= FAILS_BEFORE_GIVING_UP {
                         let shell = app.state::<Shell>();
                         if let Some(mut applied) = shell.poll_state(generation) {
+                            applied.holding = recent_alert(&applied, Instant::now());
                             let mut state = unreachable_state(&applied, Instant::now());
                             state["snooze_seconds"] = json!(shell.snooze_secs());
                             apply_ui(&app, &AlertState::from_json(&state), &state, &mut applied);
@@ -383,17 +427,16 @@ pub(crate) fn alert_loop(app: AppHandle) {
                 .disconnect_notice_minutes;
             let reachable = failures < FAILS_BEFORE_GIVING_UP;
             let notice_state = if reachable { tracker.last_state.as_ref() } else { None };
-            let applied_level = if let Some(s) = notice_state {
-                s.level.as_deref().unwrap_or("none").to_string()
+            let now = Instant::now();
+            let shell = app.state::<Shell>();
+            let applied = shell.applied.lock().unwrap_or_else(|e| e.into_inner());
+            let applied_level = if recent_alert(&applied, now) && (!reachable || applied.holding) {
+                applied.level.clone()
             } else {
-                app.state::<Shell>()
-                    .applied
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .level
-                    .clone()
+                notice_state.and_then(|s| s.level.clone()).unwrap_or_else(|| "none".into())
             };
-            let notices = disconnect_notice.on_poll(notice_state, &applied_level, notice_minutes, Instant::now());
+            drop(applied);
+            let notices = disconnect_notice.on_poll(notice_state, &applied_level, notice_minutes, now);
             if !notices.is_empty() {
                 let mut chime_played = false;
                 for (title, body) in notices {
@@ -500,10 +543,18 @@ fn recent_alert(applied: &AppliedState, now: Instant) -> bool {
         && matches!(applied.level.as_str(), "amber" | "red")
 }
 
+fn rank(level: &str) -> u8 {
+    match level {
+        "red" => 2,
+        "amber" => 1,
+        _ => 0,
+    }
+}
+
 pub(crate) fn unreachable_state(applied: &AppliedState, now: Instant) -> Value {
-    let snoozed = applied.snoozed_until.is_some_and(|until| now < until);
-    let acked = applied.ack_until.is_some_and(|until| now < until);
     let had_alert = recent_alert(applied, now);
+    let snoozed = had_alert && applied.snoozed_until.is_some_and(|until| now < until);
+    let acked = had_alert && applied.ack_until.is_some_and(|until| now < until);
     let held_level = if had_alert { applied.level.as_str() } else { "none" };
     let active_level = if had_alert && !snoozed && !acked { held_level } else { "none" };
     json!({
@@ -525,11 +576,23 @@ pub(crate) fn unreachable_state(applied: &AppliedState, now: Instant) -> Value {
 /// Snooze and acknowledge stay the local ones (the new server has lost them).
 fn held_through_restart(applied: &mut AppliedState, state: &AlertState, now: Instant) -> Option<Value> {
     let devices = state.devices();
-    let fresh = devices.iter().any(|d| d.stale == Some(false));
-    let collector = state.collector_status.as_deref().unwrap_or("ok");
+    let held = applied.o2_device.as_ref();
+    let same_device = |d: &DeviceAlertState| held.is_some_and(|h| {
+        d.account_id == Some(h.account_id) && d.device_serial.as_deref() == Some(h.device_serial.as_str())
+    });
+    let fresh = devices.iter().any(|d| {
+        if d.stale != Some(false) || d.disconnected == Some(true) || d.signal_lost == Some(true) {
+            return false;
+        }
+        held.map_or(true, |h| {
+            same_device(d) && d.sock_reporting == Some(true) && d.recorded_at > h.recorded_at
+        })
+    });
+    let collector = devices.iter().find(|d| same_device(d)).and_then(|d| d.collector_status.as_deref())
+        .or(state.collector_status.as_deref()).unwrap_or("ok");
     let blind = devices.is_empty() || matches!(collector, "starting" | "retrying" | "needs_signin");
-    let server_level = state.level.as_deref().unwrap_or("none");
-    if server_level != "none" || fresh || !(blind || applied.holding) {
+    let server_o2 = state.o2_level();
+    if rank(server_o2) >= rank(&applied.level) || fresh || !(blind || applied.holding) {
         applied.holding = false;
         return None;
     }
@@ -553,14 +616,16 @@ fn apply_state(app: &AppHandle, state: &AlertState, payload: &Value, generation:
         apply_ui(app, &AlertState::from_json(&held), &held, &mut applied);
         return;
     }
-    applied.level = state.level.as_deref().unwrap_or("none").into();
+    applied.level = state.o2_level().into();
+    applied.o2_device = state.driving_index().and_then(|i| state.devices()[i].held_device())
+        .filter(|_| applied.level != "none");
     applied.last_seen = Some(Instant::now());
-    applied.snoozed_until = if state.snoozed == Some(true) {
+    applied.snoozed_until = if applied.level != "none" && state.snoozed == Some(true) {
         Some(Instant::now() + Duration::from_secs(state.snooze_seconds_left.unwrap_or(0)))
     } else {
         None
     };
-    applied.ack_until = if state.acknowledged == Some(true) {
+    applied.ack_until = if applied.level != "none" && state.acknowledged == Some(true) {
         Some(Instant::now() + Duration::from_secs(state.ack_seconds_left.unwrap_or(0)))
     } else {
         None
@@ -570,16 +635,9 @@ fn apply_state(app: &AppHandle, state: &AlertState, payload: &Value, generation:
 
 fn apply_ui(app: &AppHandle, state: &AlertState, payload: &Value, applied: &mut AppliedState) {
     let active = state.active_level.as_deref().unwrap_or("none").to_string();
-    let level = state.level.as_deref().unwrap_or("none");
-    let devices = state.devices();
-    // Show the device driving the alert, else the first device.
-    let driving = |d: &DeviceAlertState| level != "none" && d.level.as_deref() == Some(level);
-    let index = devices
-        .iter()
-        .position(|d| driving(d) && d.signal_lost == Some(true))
-        .or_else(|| devices.iter().position(driving))
-        .or_else(|| (!devices.is_empty()).then_some(0));
-    let dev = index.map(|i| &devices[i]);
+    let index = state.driving_index();
+    let dev = index.map(|i| &state.devices()[i]);
+    applied.disconnect = if active == "amber" { dev.and_then(DeviceAlertState::disconnect_scope) } else { None };
     // Overlay and tray icon still consume JSON. Forward the original device
     // and payload, including fields outside the desktop alert contract.
     let device_payload = index.and_then(|i| payload.get("devices")?.get(i));
@@ -594,6 +652,9 @@ fn apply_ui(app: &AppHandle, state: &AlertState, payload: &Value, applied: &mut 
     if active == "amber" || active == "red" {
         if active == "red" {
             start_alarm(|| app.state::<crate::settings::DesktopSettings>().get());
+        } else if disconnect_chime(&active, dev, game) {
+            stop_red_alarm();
+            start_disconnect_chime(|| settings.clone());
         } else {
             stop_alarm();
         }
@@ -648,6 +709,10 @@ fn apply_ui(app: &AppHandle, state: &AlertState, payload: &Value, applied: &mut 
     }
 }
 
+fn disconnect_chime(active: &str, dev: Option<&DeviceAlertState>, game: bool) -> bool {
+    active == "amber" && !game && dev.is_some_and(|d| d.disconnected == Some(true))
+}
+
 #[cfg(test)]
 pub(crate) fn alert_state_fixtures() -> Value {
     serde_json::from_str(include_str!("../../../tests/fixtures/alert_state/payloads.json")).unwrap()
@@ -700,6 +765,8 @@ mod tests {
             let applied = AppliedState {
                 key: level.into(),
                 level: level.into(),
+                o2_device: None,
+                disconnect: None,
                 snoozed_until: Some(now + Duration::from_secs(15)),
                 ack_until: None,
                 last_seen: Some(now),
@@ -720,6 +787,8 @@ mod tests {
         let applied = AppliedState {
             key: "red".into(),
             level: "red".into(),
+            o2_device: None,
+            disconnect: None,
             snoozed_until: None,
             ack_until: None,
             last_seen: Some(now),
@@ -739,6 +808,8 @@ mod tests {
         let applied = AppliedState {
             key: "none".into(),
             level: "red".into(),
+            o2_device: None,
+            disconnect: None,
             snoozed_until: None,
             ack_until: Some(now + Duration::from_secs(120)),
             last_seen: Some(now),
@@ -835,39 +906,40 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_notice_fires_once_on_stale_or_disconnect_and_resets_on_recovery() {
+    fn disconnect_notice_requires_a_collector_or_device_fault_and_resets_on_recovery() {
         let now = Instant::now();
         let mut tracker = DisconnectNoticeTracker::default();
         let live = reporting_state("A1", "Baby");
         assert!(tracker.on_poll(Some(&live), "none", 2, now).is_empty());
 
-        // Stale with age_seconds=90 backdates quiet_since by 90s; 30s later reaches 2m.
-        let stale = AlertState::from_json(&json!({
+        let mut payload = json!({
             "collecting": true,
             "collector_status": "ok",
             "level": "none",
-            "devices": [{ "device_serial": "A1", "account_name": "Baby", "sock_reporting": true, "stale": true, "age_seconds": 90.0 }]
-        }));
-        assert!(tracker.on_poll(Some(&stale), "none", 2, now + Duration::from_secs(100)).is_empty());
-        let fired = tracker.on_poll(Some(&stale), "none", 2, now + Duration::from_secs(130));
+            "devices": [{ "device_serial": "A1", "account_name": "Baby", "sock_reporting": true, "stale": true }]
+        });
+        let stale = AlertState::from_json(&payload);
+        assert!(tracker.on_poll(Some(&stale), "none", 2, now + Duration::from_secs(5)).is_empty());
+        assert!(tracker.on_poll(Some(&stale), "none", 2, now + Duration::from_secs(150)).is_empty());
+
+        payload["devices"][0]["read_failures"] = json!(1);
+        let failed = AlertState::from_json(&payload);
+        assert!(tracker.on_poll(Some(&failed), "none", 2, now + Duration::from_secs(160)).is_empty());
+        let fired = tracker.on_poll(Some(&failed), "none", 2, now + Duration::from_secs(280));
         assert_eq!(fired.len(), 1);
         assert_eq!(fired[0].0, "Owlet monitoring stopped");
-        assert_eq!(fired[0].1, "No new readings for 2 min");
+        assert_eq!(fired[0].1, "Can't read the sock from Owlet");
         // Subsequent polls during the same outage do not repeat.
-        assert!(tracker.on_poll(Some(&stale), "none", 2, now + Duration::from_secs(300)).is_empty());
+        assert!(tracker.on_poll(Some(&failed), "none", 2, now + Duration::from_secs(300)).is_empty());
 
-        // Recovery resets the tracker so a later sock-off can notify once again.
+        // Recovery resets the tracker so a later collector fault can notify again.
         assert!(tracker.on_poll(Some(&live), "none", 2, now + Duration::from_secs(310)).is_empty());
-        let sock_off = AlertState::from_json(&json!({
-            "collecting": true,
-            "collector_status": "ok",
-            "level": "none",
-            "devices": [{ "device_serial": "A1", "account_name": "Baby", "sock_reporting": false, "stale": false, "charging": false }]
-        }));
-        assert!(tracker.on_poll(Some(&sock_off), "none", 2, now + Duration::from_secs(320)).is_empty());
-        let fired_again = tracker.on_poll(Some(&sock_off), "none", 2, now + Duration::from_secs(440));
+        payload["collector_status"] = json!("needs_signin");
+        let signin = AlertState::from_json(&payload);
+        assert!(tracker.on_poll(Some(&signin), "none", 2, now + Duration::from_secs(320)).is_empty());
+        let fired_again = tracker.on_poll(Some(&signin), "none", 2, now + Duration::from_secs(440));
         assert_eq!(fired_again.len(), 1);
-        assert_eq!(fired_again[0].1, "Sock disconnected or off for 2 min");
+        assert_eq!(fired_again[0].1, "Owlet sign-in needed");
     }
 
     #[test]
@@ -909,15 +981,100 @@ mod tests {
         assert!(tracker.on_poll(None, "none", 3, now + Duration::from_secs(300)).is_empty());
     }
 
+    #[test]
+    fn collector_notice_names_only_the_faulted_account() {
+        let now = Instant::now();
+        let mut tracker = DisconnectNoticeTracker::default();
+        let mut state = json!({
+            "collecting": true, "collector_status": "ok", "level": "none",
+            "devices": [
+                { "account_id": 1, "account_name": "A", "device_serial": "sock",
+                  "collector_status": "ok", "sock_reporting": true },
+                { "account_id": 2, "account_name": "B", "device_serial": "sock",
+                  "collector_status": "ok", "sock_reporting": true },
+            ],
+        });
+        tracker.on_poll(Some(&AlertState::from_json(&state)), "none", 1, now);
+        state["collector_status"] = json!("retrying");
+        state["devices"][1]["collector_status"] = json!("retrying");
+        let fault = AlertState::from_json(&state);
+        assert!(tracker.on_poll(Some(&fault), "none", 1, now).is_empty());
+        let notices = tracker.on_poll(Some(&fault), "none", 1, now + Duration::from_secs(60));
+        assert_eq!(notices, [("Owlet monitoring stopped".into(), "B: Can't reach Owlet".into())]);
+    }
+
     fn held_red(now: Instant) -> AppliedState {
         AppliedState {
             key: "red".into(),
             level: "red".into(),
+            o2_device: None,
+            disconnect: None,
             snoozed_until: None,
             ack_until: None,
             last_seen: Some(now),
             holding: false,
         }
+    }
+
+    #[test]
+    fn disconnect_warning_has_its_own_copy_icon_and_sound() {
+        let fixtures = alert_state_fixtures();
+        let warning = &fixtures["disconnected"];
+        let amber = AlertState::from_json(warning);
+        let i = amber.driving_index().unwrap();
+        let dev = &amber.devices()[i];
+        assert!(disconnect_chime("amber", Some(dev), false));
+        assert!(!disconnect_chime("amber", Some(dev), true));
+        assert!(!disconnect_chime("red", Some(dev), false));
+        assert_eq!(tooltip_for(&amber, Some(dev)), "Owlet \u{2014} Sock not reporting");
+        assert_eq!(
+            crate::tray_icon::icon_choice(warning, Some(&warning["devices"][i])),
+            crate::tray_icon::IconChoice::Disconnect,
+        );
+        let t = Target { pos: PhysicalPosition::new(0, 0), size: PhysicalSize::new(1920, 1080), border: false };
+        let overlay = overlay_payload(warning, Some(&warning["devices"][i]), t);
+        assert_eq!(overlay["disconnected"], true);
+        assert!(overlay["spo2"].is_null());
+        assert_eq!(overlay["disconnect"]["disconnect_id"], warning["devices"][i]["disconnect_id"]);
+
+        let acked = AlertState::from_json(&fixtures["disconnected_ack"]);
+        assert_eq!(acked.disconnected, Some(true));
+        assert_eq!(acked.active_level.as_deref(), Some("none"));
+        let fault = AlertState::from_json(&fixtures["disconnected_fault"]);
+        assert_eq!(fault.disconnected, Some(false));
+        let mixed = AlertState::from_json(&fixtures["mixed_amber"]);
+        let dev = &mixed.devices()[mixed.driving_index().unwrap()];
+        assert_eq!(dev.device_serial.as_deref(), Some("B1"));
+        assert!(!disconnect_chime("amber", Some(dev), false));
+    }
+
+    #[test]
+    fn disconnect_warning_cannot_release_outage_hold_but_follows_normal_signal_loss_expiry() {
+        let now = Instant::now();
+        let fixtures = alert_state_fixtures();
+        let disconnect = AlertState::from_json(&fixtures["disconnected"]);
+        let mut red = held_red(now);
+        red.o2_device = Some(HeldDevice {
+            account_id: 1, device_serial: "other".into(), recorded_at: None,
+        });
+        // With uninterrupted healthy polling, the server owns the handoff.
+        assert!(held_through_restart(&mut red, &disconnect, now).is_none());
+        // The previous outage poll started a hold. Another sock's warning or
+        // a lower oxygen alert cannot replace it.
+        red.holding = true;
+        for fixture in ["disconnected", "mixed_amber"] {
+            let s = AlertState::from_json(&fixtures[fixture]);
+            assert_eq!(held_through_restart(&mut red, &s, now).unwrap()["active_level"], "red");
+        }
+        assert!(held_through_restart(&mut red, &disconnect, now + SIGNAL_LOST_WINDOW).is_none());
+
+        // Losing the server during a disconnect starts the normal fault path.
+        let mut warning = held_red(now);
+        warning.level = disconnect.o2_level().into();
+        let state = unreachable_state(&warning, now);
+        assert_eq!(state["active_level"], "none");
+        assert_eq!(state["signal_lost"], false);
+        assert_eq!(state["message"], "Dashboard server not responding");
     }
 
     #[test]
@@ -1024,8 +1181,8 @@ mod tests {
         assert!(held_through_restart(&mut applied, &fresh, now).is_none());
         assert!(!applied.holding);
 
-        let amber = AlertState::from_json(&json!({ "level": "amber", "collector_status": "starting", "devices": [] }));
-        assert!(held_through_restart(&mut held_red(now), &amber, now).is_none());
+        let red = AlertState::from_json(&json!({ "level": "red", "collector_status": "starting", "devices": [] }));
+        assert!(held_through_restart(&mut held_red(now), &red, now).is_none());
         // A normal answer with stale devices and a healthy collector (the
         // server's own signal-lost expiry) is not a restart: not held.
         let expired = AlertState::from_json(&json!({ "level": "none", "collector_status": "ok", "devices": [{ "stale": true }] }));
