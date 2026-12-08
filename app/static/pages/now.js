@@ -1542,6 +1542,17 @@
     let sleepSessionText = 'watching for the first session';
     let tierState = { o2: '', hr: '', stale: false };
     let fetchFailing = false;   // the last live refresh failed
+    // "Below/Above usual" only shows once the reading has stayed out of the
+    // typical band for OUT_OF_BAND_MS, so one noisy sample can't flag it.
+    // (The fixed Low / Very low oxygen tiers are not delayed.)
+    const OUT_OF_BAND_MS = 30000;
+    const outSince = { o2: { tier: '', at: 0 }, hr: { tier: '', at: 0 } };
+    function heldOut(key, tier) {
+      const s = outSince[key];
+      if (!tier) { s.tier = ''; return ''; }
+      if (s.tier !== tier) { s.tier = tier; s.at = Date.now(); }
+      return Date.now() - s.at >= OUT_OF_BAND_MS ? tier : '';
+    }
     function updateHeroLive() {
       if (el('card-o2').classList.contains('inspecting')) return;
       el('o2Value').textContent = latest.o2 != null ? Math.round(latest.o2) : '—';
@@ -1575,11 +1586,12 @@
       const hrLow = bands.hr && latest.hr != null && Math.round(latest.hr) < Math.round(bands.hr.low);
       const hrHigh = bands.hr && latest.hr != null && Math.round(latest.hr) > Math.round(bands.hr.high);
       const stale = latest.ageMs != null && latest.ageMs > staleMs();
+      const o2Held = heldOut('o2', o2Out ? 'out' : '');
       const o2Tier = latest.o2 == null ? ''
         : latest.o2 < O2.critical ? 'critical'
         : latest.o2 < O2.warn ? 'low'
-        : o2Out ? 'out' : '';
-      const hrTier = hrLow ? 'below' : hrHigh ? 'above' : '';
+        : o2Held;
+      const hrTier = heldOut('hr', hrLow ? 'below' : hrHigh ? 'above' : '');
       tierState = { o2: o2Tier, hr: hrTier, stale };
       // Stale numbers go grey and say "last known"; a low tier keeps its colour.
       setVitalState('o2', o2Tier || (stale && latest.o2 != null ? 'stale' : ''));
