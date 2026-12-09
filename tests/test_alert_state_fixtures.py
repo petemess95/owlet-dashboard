@@ -7,9 +7,11 @@ import json
 import os
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 from app.models import OwletReading
 from tests.conftest import client_for, make_user
@@ -27,13 +29,15 @@ async def test_shared_alert_state_fixtures(app_bundle, monkeypatch):
     monitor = app.state.alert_monitor
     now = START.timestamp()
     monkeypatch.setattr("app.main.monotonic_now", lambda: now)
+    uuids = count(1)
+    monkeypatch.setattr("app.alerts.uuid4", lambda: UUID(int=next(uuids)))
 
-    def observe(spo2):
+    def observe(spo2, serial="A1"):
         monitor.observe(
             account_id,
             "Baby",
             OwletReading(
-                device_serial="A1", oxygen_saturation=spo2, heart_rate=120,
+                device_serial=serial, oxygen_saturation=spo2, heart_rate=120,
                 recorded_at=START + timedelta(seconds=now - START.timestamp()),
             ),
             90, 86, now, wall_now=now,
@@ -41,13 +45,14 @@ async def test_shared_alert_state_fixtures(app_bundle, monkeypatch):
 
     with client_for(app, session) as client:
         def snapshot():
-            response = client.get("/api/alert-state")
+            response = client.get("/api/alert-state?supports=disconnected")
             assert response.status_code == 200
             return response.json()
 
         idle = snapshot()
         collector = SimpleNamespace(
             account_id=account_id, status="starting",
+            account_read_failures=0,
             recording_fault=False, interval_seconds=5, start=lambda: None, stop=AsyncMock(),
         )
         app.state.collectors.start(collector, SimpleNamespace(close=AsyncMock()))
@@ -58,6 +63,20 @@ async def test_shared_alert_state_fixtures(app_bundle, monkeypatch):
         now += 1
         observe(None)
         sock_off = snapshot()
+        now += 90
+        disconnected = snapshot()
+        warning = disconnected["devices"][0]
+        silence = {key: warning[key] for key in ("account_id", "device_serial", "disconnect_id")}
+        assert client.post("/api/alert/acknowledge", json=silence).json()["acknowledged_until"]
+        disconnected_ack = snapshot()
+        collector.status = "retrying"
+        disconnected_fault = snapshot()
+        collector.status = "ok"
+        now += 600
+        observe(88, "B1")
+        now += 1
+        observe(88, "B1")
+        mixed_amber = snapshot()
         for _ in range(3):
             now += 1
             observe(80)
@@ -87,6 +106,10 @@ async def test_shared_alert_state_fixtures(app_bundle, monkeypatch):
         "starting": starting,
         "fresh": fresh,
         "sock_off": sock_off,
+        "disconnected": disconnected,
+        "disconnected_ack": disconnected_ack,
+        "disconnected_fault": disconnected_fault,
+        "mixed_amber": mixed_amber,
         "red": red,
         "missing": missing,
         "mistyped": mistyped,
@@ -97,5 +120,5 @@ async def test_shared_alert_state_fixtures(app_bundle, monkeypatch):
     }
     if os.environ.get("UPDATE_ALERT_STATE_FIXTURES") == "1":
         FIXTURES.parent.mkdir(parents=True, exist_ok=True)
-        FIXTURES.write_text(json.dumps(payloads, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        FIXTURES.write_text(json.dumps(payloads, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     assert json.loads(FIXTURES.read_text(encoding="utf-8")) == payloads

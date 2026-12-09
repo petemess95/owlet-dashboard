@@ -53,7 +53,7 @@ define_settings! {
     widget_size: String = "compact".into(),
     widget_opacity: u8 = 100,
     first_run_test_done: bool = false,
-    disconnect_notice_minutes: u8 = 0,
+    disconnect_notice_minutes: u8 = 5,
 }
 
 /// A rejected patch: the offending key (empty for I/O errors) and why.
@@ -393,7 +393,7 @@ mod tests {
             "widget_size": "compact",
             "widget_opacity": 100,
             "first_run_test_done": false,
-            "disconnect_notice_minutes": 0,
+            "disconnect_notice_minutes": 5,
         });
         let settings = Settings::default();
         assert_eq!(settings.to_json(), expected);

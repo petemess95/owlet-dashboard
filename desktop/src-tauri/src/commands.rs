@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tauri::{AppHandle, Manager};
 
-use crate::audio::stop_alarm;
+use crate::alert_loop::DisconnectScope;
+use crate::audio::{stop_alarm, stop_disconnect_chime};
 use crate::autostart;
 use crate::http::http_json;
 use crate::overlay::{hide_overlay, payload_for};
@@ -41,7 +42,48 @@ pub(crate) fn do_toggle_widget(app: &AppHandle) {
 }
 
 pub(crate) fn do_snooze(app: &AppHandle) {
+    silence_alert(app, false, None, true);
+}
+
+pub(crate) fn do_acknowledge(app: &AppHandle) {
+    silence_alert(app, true, None, true);
+}
+
+fn silence_alert(app: &AppHandle, acknowledge: bool, shown: Option<DisconnectScope>, native: bool) {
     let shell = app.state::<Shell>();
+    let disconnect = if native {
+        shell.applied.lock().unwrap_or_else(|e| e.into_inner()).disconnect.clone()
+    } else {
+        shown
+    };
+    if let Some(disconnect) = disconnect {
+        // A poll that already applied an oxygen alert (or another disconnect)
+        // owns the current overlay and audio. Leave them running.
+        if let Ok(mut applied) = shell.applied.try_lock() {
+            if applied.disconnect.as_ref() == Some(&disconnect) {
+                hide_overlay(app);
+                stop_disconnect_chime();
+                applied.key.clear();
+            }
+        }
+        let path = if acknowledge { "/api/alert/acknowledge" } else { "/api/alert/snooze" };
+        let body = serde_json::to_string(&disconnect).expect("disconnect scope contains strings and an integer");
+        if let Err(err) = http_json("POST", path, Some(&body)) {
+            log_line(&format!("disconnect silence failed: {err}"));
+        }
+        return;
+    }
+    if acknowledge {
+        acknowledge_on(
+            &shell,
+            || {
+                hide_overlay(app);
+                stop_alarm();
+            },
+            || http_json("POST", "/api/alert/acknowledge", None),
+        );
+        return;
+    }
     let secs = shell.snooze_secs();
     // Silence locally before doing any HTTP or waiting on `applied`.
     hide_overlay(app);
@@ -57,22 +99,6 @@ pub(crate) fn do_snooze(app: &AppHandle) {
             }
         },
         |_applied, _| {},
-    );
-}
-
-/// "I'm checking": silence every overlay and the alarm, then POST
-/// acknowledge. The server then reports active_level "none" until recovery
-/// plus grace, and ends it itself on escalation, so the next poll fires red
-/// normally. If the POST fails, act exactly like snooze.
-pub(crate) fn do_acknowledge(app: &AppHandle) {
-    let shell = app.state::<Shell>();
-    acknowledge_on(
-        &shell,
-        || {
-            hide_overlay(app);
-            stop_alarm();
-        },
-        || http_json("POST", "/api/alert/acknowledge", None),
     );
 }
 
@@ -119,13 +145,13 @@ pub(crate) fn do_test_alert(level: &str) {
 }
 
 #[tauri::command]
-pub(crate) async fn snooze_alert(app: AppHandle) {
-    do_snooze(&app);
+pub(crate) async fn snooze_alert(app: AppHandle, disconnect: Option<DisconnectScope>) {
+    silence_alert(&app, false, disconnect, false);
 }
 
 #[tauri::command]
-pub(crate) async fn acknowledge_alert(app: AppHandle) {
-    do_acknowledge(&app);
+pub(crate) async fn acknowledge_alert(app: AppHandle, disconnect: Option<DisconnectScope>) {
+    silence_alert(&app, true, disconnect, false);
 }
 
 #[tauri::command]
@@ -377,6 +403,8 @@ mod tests {
         let later = crate::alert_loop::AppliedState {
             key: String::new(),
             level: "red".into(),
+            o2_device: None,
+            disconnect: None,
             snoozed_until: None,
             ack_until: applied.ack_until,
             last_seen: Some(until),

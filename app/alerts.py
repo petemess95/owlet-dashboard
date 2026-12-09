@@ -10,11 +10,19 @@ from __future__ import annotations
 import logging
 import math
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
+from uuid import uuid4
 
-from app.models import OwletReading, raw_flag_active, status_timestamp, vitals_timestamp
+from app.models import (
+    OwletReading,
+    disconnect_timestamp,
+    raw_flag_active,
+    status_timestamp,
+    vitals_timestamp,
+)
 from app.quality import is_offline_reading
 
 ENTER_READINGS = 2     # consecutive distinct readings needed to enter a level
@@ -23,7 +31,7 @@ HYSTERESIS = 1         # to leave a level SpO2 must reach threshold + HYSTERESIS
 STALE_SECONDS = 60     # no new reading for this long -> device is stale
 SNOOZE_SECONDS = 15
 # A device that goes quiet mid-alert warns "signal lost" for this long after it
-# turns stale, then falls back to plain "no data" so the overlay can't run forever.
+# turns stale, then releases the oxygen alert.
 SIGNAL_LOST_SECONDS = 600
 # Per-account overrides (dashboard_preferences) are clamped into these ranges on
 # write and again on read, so a bad stored value can never disable an alert.
@@ -31,6 +39,9 @@ SNOOZE_MIN_SECONDS = 5
 SNOOZE_MAX_SECONDS = 120
 STALE_MIN_SECONDS = 30
 STALE_MAX_SECONDS = 300
+DISCONNECT_SECONDS = 90
+DISCONNECT_MIN_SECONDS = 30
+DISCONNECT_MAX_SECONDS = 300
 TEST_DEFAULT_SECONDS = 20
 TEST_MIN_SECONDS = 5
 TEST_MAX_SECONDS = 120
@@ -112,6 +123,15 @@ def effective_stale_after(preferences: object, interval_seconds: float | int | N
     return max(stale, int(2 * interval_seconds + 15))
 
 
+def resolve_disconnect_warning(preferences: object) -> tuple[bool, int]:
+    prefs = preferences if isinstance(preferences, dict) else {}
+    seconds = clamp_setting_seconds(
+        prefs.get("alert_disconnect_seconds"), DISCONNECT_SECONDS,
+        DISCONNECT_MIN_SECONDS, DISCONNECT_MAX_SECONDS,
+    )
+    return prefs.get("alert_disconnect_enabled") is not False, seconds
+
+
 def _worst(levels: list[str]) -> str:
     return max(levels, key=lambda lvl: _RANK[lvl], default="none")
 
@@ -147,6 +167,13 @@ class DeviceAlertTracker:
     warn_threshold: int = 90
     critical_threshold: int = 86
     stale_after: float = STALE_SECONDS
+    has_reported: bool = False
+    disconnect_enabled: bool = True
+    disconnect_grace: float = DISCONNECT_SECONDS
+    _last_reporting_mono: float | None = field(default=None, repr=False)
+    _offline_since: float | None = field(default=None, repr=False)
+    _warning_namespace: str = field(default_factory=lambda: uuid4().hex, repr=False)
+    _report_sequence: int = field(default=0, repr=False)
     # Consecutive per-sock read failures reported by the poller.
     read_failures: int = 0
     # consecutive-reading streaks
@@ -242,6 +269,8 @@ class DeviceAlertTracker:
         now: float,
         *,
         stale_after: float = STALE_SECONDS,
+        disconnect_enabled: bool = True,
+        disconnect_grace: float = DISCONNECT_SECONDS,
         wall_now: float | None = None,
     ) -> None:
         """Feed one polled packet. ``now`` is monotonic; ``wall_now`` is the wall
@@ -264,6 +293,8 @@ class DeviceAlertTracker:
         self.warn_threshold = warn
         self.critical_threshold = critical
         self.stale_after = stale_after
+        self.disconnect_enabled = disconnect_enabled
+        self.disconnect_grace = disconnect_grace
 
         # 1. Count distinct samples once, but always process status/alarm flags:
         # those properties can change without a new vitals timestamp. Freshness
@@ -292,6 +323,17 @@ class DeviceAlertTracker:
             )
             return
 
+        if source_stale and self._offline_since is None and (reading.sock_off or reading.sock_disconnected):
+            flag_dt, flag_synth = disconnect_timestamp(reading)
+            flag_utc = _to_utc(flag_dt)
+            flag_ts = flag_utc.timestamp()
+            if (
+                not flag_synth and wall - stale_after <= flag_ts <= wall + FUTURE_TIMESTAMP_SLACK_SECONDS
+                and (prev_rec_utc is None or flag_utc >= prev_rec_utc)
+                and (self._last_status_utc is None or flag_utc > self._last_status_utc)
+            ):
+                self._note_offline(now)
+
         if source_stale:
             # An old packet is not an observation: it changes no level, charging
             # or reporting state, and does not refresh last_observed_mono, so a
@@ -317,6 +359,7 @@ class DeviceAlertTracker:
         # 3. Unexpected offline/disconnect during an active alert enters
         # signal_lost and preserves the alert level.
         if is_offline_reading(reading) or reading.oxygen_saturation is None:
+            self._note_offline(now)
             self.sock_reporting = False
             self.charging = False
             if self.level in ("amber", "red"):
@@ -341,6 +384,10 @@ class DeviceAlertTracker:
 
         if not duplicate:
             self._accept_sample(sample_key, rec_utc, future_untrusted, fresh_mono)
+            self.has_reported = True
+            self._last_reporting_mono = fresh_mono
+            self._offline_since = None
+            self._report_sequence += 1
         self.sock_reporting = True
         self.charging = False
         self._end_signal_loss()
@@ -463,7 +510,11 @@ class DeviceAlertTracker:
             self.last_observed_mono = evidence
         self.heart_rate = reading.heart_rate if reading.heart_rate and reading.heart_rate > 0 else None
         self.sock_reporting = False
+        if not self.charging or self._offline_since is not None:
+            self._report_sequence += 1
         self.charging = True
+        self._offline_since = None
+        self._last_reporting_mono = None
 
         if self.level in ("amber", "red") and not fresh:
             self._start_signal_loss(now)
@@ -521,10 +572,30 @@ class DeviceAlertTracker:
     def _disconnect_expired(self, now: float) -> bool:
         return self._signal_lost_since is not None and (now - self._signal_lost_since) > SIGNAL_LOST_SECONDS
 
-    def as_dict(self, now: float) -> dict[str, Any]:
+    def _note_offline(self, now: float) -> None:
+        if self._offline_since is not None:
+            return
+        self._offline_since = now
+        if self._last_reporting_mono is not None:
+            silent_since = self._last_reporting_mono + self.stale_after
+            if now - silent_since >= self.disconnect_grace:
+                # An existing silence warning survives a later explicit flag.
+                self._offline_since = silent_since
+
+    def as_dict(self, now: float, *, suppress_disconnect: bool = False) -> dict[str, Any]:
         stale = self.is_stale(now)
         signal_lost = self.is_signal_lost(now)
         expired = self._disconnect_expired(now)
+        level = self.level if signal_lost or not (stale or expired) else "none"
+        reason = "signal_lost" if signal_lost else self.reason if level != "none" else None
+        quiet_since = self._offline_since
+        if quiet_since is None and self._last_reporting_mono is not None:
+            quiet_since = self._last_reporting_mono + self.stale_after
+        disconnected = (
+            self.disconnect_enabled and not suppress_disconnect and self.has_reported
+            and (not self.charging or self._offline_since is not None) and level == "none"
+            and quiet_since is not None and now - quiet_since >= self.disconnect_grace
+        )
         ref = self.last_new_reading_mono
         if ref is None and not self.sock_reporting:
             ref = self.last_observed_mono
@@ -533,20 +604,39 @@ class DeviceAlertTracker:
             "account_id": self.account_id,
             "account_name": self.account_name,
             "device_serial": self.device_serial,
-            "level": self.level if signal_lost else "none" if (stale or expired) else self.level,
-            "reason": "signal_lost" if signal_lost else None if (stale or expired) else self.reason,
+            "level": "amber" if disconnected else level,
+            "reason": "disconnected" if disconnected else reason,
             "spo2": None if self.spo2 is None else round(self.spo2),
             "heart_rate": None if self.heart_rate is None else round(self.heart_rate),
             "recorded_at": _iso_dt(self.recorded_at),
             "age_seconds": age,
             "stale": stale,
             "signal_lost": signal_lost,
+            "disconnected": disconnected,
+            "disconnect_id": f"{self._warning_namespace}:{self._report_sequence}" if disconnected else None,
             "sock_reporting": self.sock_reporting,
-            "charging": self.charging,
+            "charging": self.charging and not disconnected,
             "warn_threshold": self.warn_threshold,
             "critical_threshold": self.critical_threshold,
             "read_failures": self.read_failures,
         }
+
+
+@dataclass(frozen=True)
+class DisconnectScope:
+    account_id: int
+    device_serial: str
+    disconnect_id: str
+
+
+def _disconnect_scope(device: dict[str, Any]) -> DisconnectScope:
+    return DisconnectScope(device["account_id"], device["device_serial"], device["disconnect_id"])
+
+
+@dataclass(frozen=True)
+class _DisconnectSilence:
+    until: float
+    acknowledged: bool
 
 
 @dataclass
@@ -562,6 +652,7 @@ class _UserAlerts:
     acknowledged_test_only: bool = False
     acknowledged_devices: dict[tuple[int, str], str] = field(default_factory=dict)
     recovered_at: float | None = None
+    disconnect_silences: dict[DisconnectScope, _DisconnectSilence] = field(default_factory=dict)
 
     def ack_until(self) -> float | None:
         if self.acknowledged_at is None:
@@ -586,7 +677,7 @@ def _device_levels(devices: list[dict[str, Any]]) -> dict[tuple[int, str], str]:
     return {
         (int(d["account_id"]), str(d["device_serial"])): str(d["level"])
         for d in devices
-        if d.get("device_serial") != TEST_SERIAL and d["level"] != "none"
+        if d.get("device_serial") != TEST_SERIAL and d["level"] != "none" and not d["disconnected"]
     }
 
 
@@ -596,16 +687,16 @@ def _device_broke_through(
     if not silenced:
         return False
     return any(
-        _RANK[str(d["level"])] > _RANK[silenced.get((int(d["account_id"]), str(d["device_serial"])), "none")]
-        for d in devices
-        if d.get("device_serial") != TEST_SERIAL and d["level"] != "none"
+        _RANK[level] > _RANK[silenced.get(key, "none")]
+        for key, level in _device_levels(devices).items()
     )
 
 
 class AlertMonitor:
-    def __init__(self) -> None:
+    def __init__(self, collector_health: Callable[[int], tuple[str, int]] | None = None) -> None:
         self.trackers: dict[tuple[int, str], DeviceAlertTracker] = {}
         self.users: dict[int, _UserAlerts] = {}
+        self._collector_health = collector_health
         self._awake_counter = 0
 
     def _user(self, user_id: int) -> _UserAlerts:
@@ -622,6 +713,8 @@ class AlertMonitor:
         now: float,
         *,
         stale_after: float = STALE_SECONDS,
+        disconnect_enabled: bool = True,
+        disconnect_grace: float = DISCONNECT_SECONDS,
         awake_chime: bool = False,
         wall_now: float | None = None,
     ) -> None:
@@ -630,7 +723,10 @@ class AlertMonitor:
         if tracker is None:
             tracker = self.trackers[key] = DeviceAlertTracker(int(account_id), str(reading.device_serial))
         tracker.account_name = account_name
-        tracker.observe(reading, warn, critical, now, stale_after=stale_after, wall_now=wall_now)
+        tracker.observe(
+            reading, warn, critical, now, stale_after=stale_after, wall_now=wall_now,
+            disconnect_enabled=disconnect_enabled, disconnect_grace=disconnect_grace,
+        )
         # The oxygen alert state for this sample is final; the awake chime runs
         # afterwards and its failure can never undo or skip it.
         try:
@@ -689,20 +785,25 @@ class AlertMonitor:
         if user is not None:
             user.clear_ack()
             user.clear_snooze()
+            user.disconnect_silences.clear()
 
     def clear_all_silence(self) -> None:
         """Clear ack, snooze, and test alerts for every user (e.g. desktop reset)."""
         for user in self.users.values():
             user.clear_ack()
             user.clear_snooze()
+            user.disconnect_silences.clear()
             user.test_level = user.test_until = None
 
     def snooze(
         self, user_id: int, account_ids: list[int] | None, now: float,
-        *, snooze_seconds: int = SNOOZE_SECONDS,
+        *, snooze_seconds: int = SNOOZE_SECONDS, disconnect: DisconnectScope | None = None,
     ) -> float | None:
         secs = clamp_setting_seconds(snooze_seconds, SNOOZE_SECONDS, SNOOZE_MIN_SECONDS, SNOOZE_MAX_SECONDS)
         devices = self._devices(user_id, account_ids, now)
+        if disconnect is not None:
+            return self._silence_disconnect(user_id, devices, disconnect, now + secs, acknowledged=False)
+        devices = [d for d in devices if not d["disconnected"]]
         level = _worst([d["level"] for d in devices])
         if level == "none":
             return None
@@ -720,10 +821,18 @@ class AlertMonitor:
         user.snoozed_devices = _device_levels(devices)
         return user.snoozed_until
 
-    def acknowledge(self, user_id: int, account_ids: list[int] | None, now: float) -> float | None:
+    def acknowledge(
+        self, user_id: int, account_ids: list[int] | None, now: float,
+        *, disconnect: DisconnectScope | None = None,
+    ) -> float | None:
         """"I'm checking": silence until the level recovers (+ grace), capped
         at ACK_MAX_SECONDS from now. A worse level still breaks through."""
         devices = self._devices(user_id, account_ids, now)
+        if disconnect is not None:
+            return self._silence_disconnect(
+                user_id, devices, disconnect, now + ACK_MAX_SECONDS, acknowledged=True,
+            )
+        devices = [d for d in devices if not d["disconnected"]]
         level = _worst([d["level"] for d in devices])
         if level == "none":
             return None
@@ -737,6 +846,21 @@ class AlertMonitor:
         user.clear_snooze()
         return user.ack_until()
 
+    def _silence_disconnect(
+        self, user_id: int, devices: list[dict[str, Any]], scope: DisconnectScope,
+        until: float, *, acknowledged: bool,
+    ) -> float | None:
+        # Warning silences follow the outage identity. They never enter the
+        # oxygen acknowledgement or snooze state.
+        if not any(d["disconnected"] and scope == _disconnect_scope(d) for d in devices):
+            return None
+        user = self._user(user_id)
+        previous = user.disconnect_silences.get(scope)
+        if not acknowledged and previous is not None and previous.acknowledged and previous.until > until:
+            return previous.until
+        user.disconnect_silences[scope] = _DisconnectSilence(until, acknowledged)
+        return until
+
     def _update_ack(
         self,
         user: _UserAlerts,
@@ -748,6 +872,11 @@ class AlertMonitor:
     ) -> None:
         """Apply the acknowledge ending rules for the current level."""
         if user.acknowledged_at is None:
+            return
+        until = user.ack_until()
+        if until is not None and now >= until:
+            user.clear_ack()
+            user.clear_snooze()
             return
         if user.acknowledged_test_only and real_level != "none":
             user.clear_ack()
@@ -766,11 +895,6 @@ class AlertMonitor:
                 user.recovered_at = now
         else:
             user.recovered_at = None
-        until = user.ack_until()
-        if until is None or now >= until:
-            user.clear_ack()
-            # Nothing may keep the alert quiet past the acknowledge's end.
-            user.clear_snooze()
 
     # ---- outputs ------------------------------------------------------------
     def _test_device(self, user_id: int, now: float) -> dict[str, Any] | None:
@@ -792,6 +916,8 @@ class AlertMonitor:
             "age_seconds": 0,
             "stale": False,
             "signal_lost": False,
+            "disconnected": False,
+            "disconnect_id": None,
             "sock_reporting": True,
             "charging": False,
             "warn_threshold": 90,
@@ -800,11 +926,16 @@ class AlertMonitor:
 
     def _devices(self, user_id: int, account_ids: list[int] | None, now: float) -> list[dict[str, Any]]:
         allowed = None if account_ids is None else {int(a) for a in account_ids}
-        devices = [
-            tracker.as_dict(now)
-            for key, tracker in sorted(self.trackers.items())
-            if allowed is None or key[0] in allowed
-        ]
+        devices = []
+        for (account_id, _), tracker in sorted(self.trackers.items()):
+            if allowed is not None and account_id not in allowed:
+                continue
+            status, failures = self._collector_health(account_id) if self._collector_health else ("ok", 0)
+            device = tracker.as_dict(now, suppress_disconnect=(
+                status in ("starting", "retrying", "needs_signin") or failures > 0 or tracker.read_failures > 0
+            ))
+            device["collector_status"] = status
+            devices.append(device)
         test = self._test_device(user_id, now)
         if test is not None:
             devices.append(test)
@@ -812,28 +943,60 @@ class AlertMonitor:
 
     def state(
         self, user_id: int, account_ids: list[int] | None, collecting: bool, now: float,
-        *, snooze_seconds: int = SNOOZE_SECONDS,
+        *, snooze_seconds: int = SNOOZE_SECONDS, supports_disconnect: bool = True,
     ) -> dict[str, Any]:
         devices = self._devices(user_id, account_ids, now)
-        level = _worst([d["level"] for d in devices])
-        real_level = _real_worst(devices)
+        # Only oxygen alerts drive oxygen silence and its recovery deadline,
+        # even when a legacy and an updated client poll for the same user.
+        o2_devices = [d for d in devices if not d["disconnected"]]
+        o2_level = _worst([d["level"] for d in o2_devices])
+        real_level = _real_worst(o2_devices)
         allowed = None if account_ids is None else {int(a) for a in account_ids}
         awake_ids = [
             t.awake_event_id for key, t in self.trackers.items()
             if t.awake_event_id is not None and (allowed is None or key[0] in allowed)
         ]
         user = self._user(user_id)
-        self._update_ack(user, level, now, real_level=real_level, devices=devices)
+        self._update_ack(user, o2_level, now, real_level=real_level, devices=o2_devices)
         acknowledged = user.acknowledged_at is not None
         ack_until = user.ack_until()
         if user.snoozed_until is not None:
             expired = now >= user.snoozed_until
-            escalated = _RANK[level] > _RANK[user.snoozed_level or "none"]
+            escalated = _RANK[o2_level] > _RANK[user.snoozed_level or "none"]
             real_broke_test = user.snoozed_test_only and real_level != "none"
-            device_broke = _device_broke_through(devices, user.snoozed_devices)
-            if expired or escalated or real_broke_test or device_broke or level == "none":
+            device_broke = _device_broke_through(o2_devices, user.snoozed_devices)
+            if expired or escalated or real_broke_test or device_broke or o2_level == "none":
                 user.clear_snooze()
-        snoozed = user.snoozed_until is not None
+        snooze_until = user.snoozed_until
+        user.disconnect_silences = {
+            scope: silence for scope, silence in user.disconnect_silences.items() if silence.until > now
+        }
+        for d in devices:
+            if not d["disconnected"]:
+                continue
+            if not supports_disconnect:
+                d.update(level="none", reason=None, disconnected=False, disconnect_id=None)
+            else:
+                silence = user.disconnect_silences.get(_disconnect_scope(d))
+                d["disconnect_silenced"] = silence is not None
+
+        level = _worst([d["level"] for d in devices])
+        global_silence = snooze_until is not None or acknowledged
+        active_level = "none" if global_silence else _worst([
+            d["level"] for d in devices if not d.get("disconnect_silenced")
+        ])
+        if not global_silence and level == "amber" and active_level == "none":
+            # All visible warnings were silenced individually. Report when the
+            # first one will reappear.
+            first = min(
+                (user.disconnect_silences[_disconnect_scope(d)] for d in devices if d["disconnected"]),
+                key=lambda silence: silence.until,
+            )
+            if first.acknowledged:
+                acknowledged, ack_until = True, first.until
+            else:
+                snooze_until = first.until
+        snoozed = snooze_until is not None
         # generated_at / snoozed_until / acknowledged_until are monotonic-derived
         # (epoch-like, see monotonic_now) and can drift after a wall-clock step.
         # Clients must time silences with the *_seconds_left fields.
@@ -841,11 +1004,12 @@ class AlertMonitor:
             "generated_at": _iso(now),
             "collecting": bool(collecting),
             "level": level,
-            "active_level": "none" if (snoozed or acknowledged) else level,
+            "active_level": active_level,
             "signal_lost": any(d["signal_lost"] for d in devices),
+            "disconnected": any(d["disconnected"] for d in devices),
             "snoozed": snoozed,
-            "snoozed_until": _iso(user.snoozed_until),
-            "snooze_seconds_left": max(0, int(round(user.snoozed_until - now))) if snoozed else 0,
+            "snoozed_until": _iso(snooze_until),
+            "snooze_seconds_left": max(0, int(round(snooze_until - now))) if snooze_until is not None else 0,
             "snooze_seconds": clamp_setting_seconds(
                 snooze_seconds, SNOOZE_SECONDS, SNOOZE_MIN_SECONDS, SNOOZE_MAX_SECONDS
             ),

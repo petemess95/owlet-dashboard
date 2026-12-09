@@ -10,7 +10,7 @@
     controller_mode: 'off', controller_buttons: null,
     autostart: false, keep_awake: true, game_mode: 'auto', capture_exclusion: false,
     first_run_test_done: false,
-    disconnect_notice_minutes: 0
+    disconnect_notice_minutes: 5
   };
   var HOTKEY_KEYS = ['hotkey_snooze', 'hotkey_acknowledge', 'hotkey_widget', 'hotkey_click_through'];
   var SWITCH_KEYS = ['unmute_on_red', 'autostart', 'keep_awake', 'capture_exclusion'];

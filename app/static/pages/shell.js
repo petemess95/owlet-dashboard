@@ -583,12 +583,15 @@
   ['o2WarnSetting', 'o2CritSetting'].forEach(function (id) {
     if (byId(id)) byId(id).addEventListener('change', saveO2Tiers);
   });
-  // Snooze length / stale timeout / awake chime, per account. The server
-  // clamps out-of-range seconds; we show whatever it saved. Unset shows the
-  // server default (15 s / 60 s / off).
+  // Per-account alert settings. Show the saved value or the server default.
   var ALERT_TIMING = [
     { id: 'alertSnoozeSetting', msg: 'alertSnoozeMsg', key: 'alert_snooze_seconds', min: 5, max: 120, def: 15 },
-    { id: 'alertStaleSetting', msg: 'alertStaleMsg', key: 'alert_stale_seconds', min: 30, max: 300, def: 60 }
+    { id: 'alertStaleSetting', msg: 'alertStaleMsg', key: 'alert_stale_seconds', min: 30, max: 300, def: 60 },
+    { id: 'alertDisconnectGraceSetting', msg: 'alertDisconnectGraceMsg', key: 'alert_disconnect_seconds', min: 30, max: 300, def: 90 }
+  ];
+  var ALERT_SWITCHES = [
+    { id: 'alertDisconnectSetting', state: 'alertDisconnectState', msg: 'alertDisconnectMsg', key: 'alert_disconnect_enabled', def: true },
+    { id: 'awakeChimeSetting', state: 'awakeChimeState', msg: 'awakeChimeMsg', key: 'awake_chime', def: false }
   ];
   function savedSeconds(prefs, spec) {
     var n = Number(prefs && prefs[spec.key]);
@@ -599,11 +602,12 @@
       var input = byId(spec.id);
       if (input && (force || document.activeElement !== input)) input.value = String(savedSeconds(prefs, spec));
     });
-    var chime = byId('awakeChimeSetting');
-    if (chime) {
-      chime.checked = !!(prefs && prefs.awake_chime === true);
-      if (byId('awakeChimeState')) byId('awakeChimeState').textContent = chime.checked ? 'On' : 'Off';
-    }
+    ALERT_SWITCHES.forEach(function (spec) {
+      var input = byId(spec.id);
+      if (!input) return;
+      input.checked = prefs && typeof prefs[spec.key] === 'boolean' ? prefs[spec.key] : spec.def;
+      if (byId(spec.state)) byId(spec.state).textContent = input.checked ? 'On' : 'Off';
+    });
   }
   function sayIn(id, text, tone) {
     var el = byId(id);
@@ -635,12 +639,17 @@
       });
     });
   });
-  if (byId('awakeChimeSetting')) byId('awakeChimeSetting').addEventListener('change', function (event) {
-    var wanted = !!event.target.checked;
-    sayIn('awakeChimeMsg', 'Saving…', '');
-    patchSelectedAccount({ dashboard_preferences: { awake_chime: wanted } }).then(function (account) {
-      renderAlertTiming((account && account.dashboard_preferences) || shellPrefs() || {}, true);
-      sayIn('awakeChimeMsg', account ? '' : 'Could not save — the previous setting is kept.', account ? '' : 'bad');
+  ALERT_SWITCHES.forEach(function (spec) {
+    var input = byId(spec.id);
+    if (!input) return;
+    input.addEventListener('change', function () {
+      var patch = {};
+      patch[spec.key] = input.checked;
+      sayIn(spec.msg, 'Saving…', '');
+      patchSelectedAccount({ dashboard_preferences: patch }).then(function (account) {
+        renderAlertTiming((account && account.dashboard_preferences) || shellPrefs() || {}, true);
+        sayIn(spec.msg, account ? '' : 'Could not save — the previous setting is kept.', account ? '' : 'bad');
+      });
     });
   });
   if (byId('o2AlertSetting')) byId('o2AlertSetting').addEventListener('change', function (event) {

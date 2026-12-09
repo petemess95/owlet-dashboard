@@ -79,7 +79,7 @@ path, so you hear the volume you chose.
 | Alarm device | Default device | The default device, **all outputs** (speakers and headset together), or one device from the list. |
 | Unmute and raise volume on red | On | A red alert unmutes the alarm device and raises it to the level below, then puts the previous mute and volume back when the alert ends. With it off, the alarm plays at whatever the PC is set to, and a muted PC shows up as an armed problem. |
 | Alarm volume level | 60% (range 20-100) | The level a red alert raises the volume to. It only ever raises: if the PC is already louder, it is left alone. |
-| Monitoring-loss notice | Off | Shows a one-time Windows notification and gentle chime after the chosen silence (2–15 min) if readings stop arriving or the sock disconnects while no oxygen alert is active (excluding charging). |
+| Monitoring-loss notice | 5 min | Sends one Windows notification and gentle chime if the dashboard server or Owlet is unreachable, a sock read fails, or Owlet needs you to sign in again. Delayed while an alert is present. |
 | Keep this PC awake | On | Stops the PC sleeping on its idle timer while readings are being collected. The screen may still turn off. |
 | Start at login | Off | Starts the app with Windows, hidden: you see only the widget, not the dashboard. (First run takes priority: until you confirm the test alerts, the dashboard opens on the test step.) |
 | Game mode | Automatic | Automatic: when Windows reports a fullscreen game or app, flash every monitor and shrink the widget to the small pill, then restore both afterwards. Always: do that all the time. Never: use your own flash target and widget size. |
@@ -184,6 +184,7 @@ shown in words:
 | Windows is muted | Windows is muted and "Unmute and raise volume on red" is off. Unmute, or turn that setting on. |
 | PC may sleep | The app isn't holding the PC awake. Turn "Keep this PC awake" on, or check the Windows power settings. |
 | No data for Nm / No recent data / Signal lost | No new reading for longer than the stale timeout, or the sock lost signal. Check the sock, the base station, the Owlet app and your internet. |
+| Sock not reporting | An amber warning after a previously reporting sock goes offline for the configured grace period (90 seconds by default). If readings simply stop, the stale timeout comes first. Change either setting under **Settings → Alerts**. Check sock placement, battery, and base station. The repeating chime is quiet in game mode. Acknowledging the warning silences that sock for up to 10 minutes. A new oxygen alert can still sound. |
 | Not saving readings | Live alerts still work, but readings can't be saved to your history (for example, the disk is full). |
 | Slow polling (up to Nm delay) | Update interval is above 30 seconds, so a two-reading low-oxygen alert can take up to `2 × interval` to fire. Lower **Update every** in Settings → Display for faster alerts. |
 | Not monitoring: No Owlet account linked / Sock off / Charging | Shown in grey, not as a fault: this PC isn't the one watching right now, or the sock isn't reporting. Link an account, or check the sock is on and not charging. |

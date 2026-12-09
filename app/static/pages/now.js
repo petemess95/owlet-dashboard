@@ -1542,6 +1542,17 @@
     let sleepSessionText = 'watching for the first session';
     let tierState = { o2: '', hr: '', stale: false };
     let fetchFailing = false;   // the last live refresh failed
+    // "Below/Above usual" only shows once the reading has stayed out of the
+    // typical band for OUT_OF_BAND_MS, so one noisy sample can't flag it.
+    // (The fixed Low / Very low oxygen tiers are not delayed.)
+    const OUT_OF_BAND_MS = 30000;
+    const outSince = { o2: { tier: '', at: 0 }, hr: { tier: '', at: 0 } };
+    function heldOut(key, tier) {
+      const s = outSince[key];
+      if (!tier) { s.tier = ''; return ''; }
+      if (s.tier !== tier) { s.tier = tier; s.at = Date.now(); }
+      return Date.now() - s.at >= OUT_OF_BAND_MS ? tier : '';
+    }
     function updateHeroLive() {
       if (el('card-o2').classList.contains('inspecting')) return;
       el('o2Value').textContent = latest.o2 != null ? Math.round(latest.o2) : '—';
@@ -1575,11 +1586,12 @@
       const hrLow = bands.hr && latest.hr != null && Math.round(latest.hr) < Math.round(bands.hr.low);
       const hrHigh = bands.hr && latest.hr != null && Math.round(latest.hr) > Math.round(bands.hr.high);
       const stale = latest.ageMs != null && latest.ageMs > staleMs();
+      const o2Held = heldOut('o2', o2Out ? 'out' : '');
       const o2Tier = latest.o2 == null ? ''
         : latest.o2 < O2.critical ? 'critical'
         : latest.o2 < O2.warn ? 'low'
-        : o2Out ? 'out' : '';
-      const hrTier = hrLow ? 'below' : hrHigh ? 'above' : '';
+        : o2Held;
+      const hrTier = heldOut('hr', hrLow ? 'below' : hrHigh ? 'above' : '');
       tierState = { o2: o2Tier, hr: hrTier, stale };
       // Stale numbers go grey and say "last known"; a low tier keeps its colour.
       setVitalState('o2', o2Tier || (stale && latest.o2 != null ? 'stale' : ''));
@@ -1735,13 +1747,9 @@
         detail = `The numbers below are the last known values, from <b>${fmtClock(new Date(latest.at))}</b>. Check that the collector is running.`;
       } else if (offline) {
         headline = sockLabel === 'charging' ? `${name}'s sock is charging.`
-          : sockLabel === 'disconnected' ? `${name}'s sock has lost its signal.`
-          : sockLabel === 'base off' ? `${name}'s base station is off.`
-          : `${name}'s sock isn't reporting.`;
+          : `${name}'s sock is not reporting.`;
         detail = sockLabel === 'charging' ? 'No readings arrive while it charges.'
-          : sockLabel === 'disconnected' ? 'The sock is not connected, so no readings are arriving.'
-          : sockLabel === 'base off' ? 'Owlet is not monitoring. The sock is repeating its last numbers, so they are hidden.'
-          : 'It may be off, or not on properly.';
+          : 'Check sock placement, battery, and base station.';
       } else {
         const sessionText = liveRun
           ? `${liveRun.asleep ? 'asleep' : 'awake'} for <b>${fmtDur((Date.now() - liveRun.start) / 1000)}</b>`
@@ -1777,9 +1785,8 @@
         noteTone = 'warn';
       } else if (offline) {
         if (sockLabel === 'charging') note = 'Sock charging · not monitoring';
-        else if (sockLabel === 'base off') { note = ICON_WARN + 'Base station off · not monitoring'; noteTone = 'warn'; }
         else {
-          note = ICON_WARN + (sockLabel === 'disconnected' ? 'Sock signal lost · no readings' : 'Sock off · no readings');
+          note = ICON_WARN + 'Sock not reporting';
           noteTone = 'warn';
         }
       } else if (tierState.o2 === 'critical') {
@@ -1808,7 +1815,7 @@
       else if (stale) { sockSub = ICON_CLOCK + `No new data for ${fmtDur(latest.ageMs / 1000)}`; sockTone = 'warn'; }
       else if (offline) {
         if (sockLabel === 'charging') sockSub = 'Charging · not monitoring';
-        else { sockSub = ICON_WARN + (sockLabel === 'disconnected' ? 'Signal lost' : sockLabel === 'base off' ? 'Base off · not monitoring' : 'Sock off'); sockTone = 'warn'; }
+        else { sockSub = ICON_WARN + 'Sock not reporting'; sockTone = 'warn'; }
       } else sockSub = 'Receiving readings';
       setHtml(el('sockSub'), sockSub);
       el('sockSub').className = 'note' + (sockTone ? ' ' + sockTone : '');

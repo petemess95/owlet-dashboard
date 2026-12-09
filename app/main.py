@@ -31,6 +31,9 @@ from app import auth_pages, widget_page
 from app.alerts import (
     ASLEEP_STATES,
     AWAKE_STATE,
+    DISCONNECT_MAX_SECONDS,
+    DISCONNECT_MIN_SECONDS,
+    DISCONNECT_SECONDS,
     SNOOZE_MAX_SECONDS,
     SNOOZE_MIN_SECONDS,
     SNOOZE_SECONDS,
@@ -38,6 +41,7 @@ from app.alerts import (
     STALE_MIN_SECONDS,
     STALE_SECONDS,
     AlertMonitor,
+    DisconnectScope,
     clamp_setting_seconds,
     effective_stale_after,
     monotonic_now,
@@ -168,8 +172,8 @@ def create_app(
     settings = settings or Settings()
     store = store or ReadingStore(settings.database_path)
     auth_store = auth_store or AuthStore(settings.database_path)
-    alert_monitor = AlertMonitor()
     collectors = CollectorRegistry()
+    alert_monitor = AlertMonitor(collectors.alert_health)
     rollup_cache: dict[tuple, tuple[float, dict]] = {}
     account_lock = asyncio.Lock()
 
@@ -994,12 +998,14 @@ def create_app(
         return max(account_intervals, default=None)
 
     @app.get("/api/alert-state")
-    async def alert_state(user: dict = Depends(require_user)):
+    async def alert_state(supports: str | None = None, user: dict = Depends(require_user)):
         ids = await _scope(user, None)
+        snooze_seconds = await _snooze_seconds_for(user, ids)
         collecting, collector_status = collectors.summary(ids)
         payload = alert_monitor.state(
             user["id"], ids, collecting, monotonic_now(),
-            snooze_seconds=await _snooze_seconds_for(user, ids),
+            snooze_seconds=snooze_seconds,
+            supports_disconnect=supports == "disconnected",
         )
         payload["collector_status"] = collector_status
         payload["recording_fault"] = collectors.recording_fault(ids)
@@ -1110,6 +1116,7 @@ def create_app(
         alert = alert_monitor.state(
             user["id"], ids, collectors.summary(ids)[0], monotonic_now(),
             snooze_seconds=await _snooze_seconds_for(user, ids),
+            supports_disconnect=False,
         )
         chosen: tuple[int, str] | None = None
         for wanted in ("red", "amber"):
@@ -1174,19 +1181,19 @@ def create_app(
         }
 
     @app.post("/api/alert/snooze")
-    async def alert_snooze(user: dict = Depends(require_user)):
+    async def alert_snooze(body: DisconnectScope | None = None, user: dict = Depends(require_user)):
         ids = await _scope(user, None)
         secs = await _snooze_seconds_for(user, ids)
-        until = alert_monitor.snooze(user["id"], ids, monotonic_now(), snooze_seconds=secs)
+        until = alert_monitor.snooze(user["id"], ids, monotonic_now(), snooze_seconds=secs, disconnect=body)
         return {
             "snoozed_until": alert_iso(until),
             "snooze_seconds": secs,
         }
 
     @app.post("/api/alert/acknowledge")
-    async def alert_acknowledge(user: dict = Depends(require_user)):
+    async def alert_acknowledge(body: DisconnectScope | None = None, user: dict = Depends(require_user)):
         ids = await _scope(user, None)
-        until = alert_monitor.acknowledge(user["id"], ids, monotonic_now())
+        until = alert_monitor.acknowledge(user["id"], ids, monotonic_now(), disconnect=body)
         return {"acknowledged_until": alert_iso(until)}
 
     @app.post("/api/alert/test")
@@ -1198,6 +1205,7 @@ def create_app(
         payload = alert_monitor.state(
             user["id"], ids, collecting, now,
             snooze_seconds=await _snooze_seconds_for(user, ids),
+            supports_disconnect=False,
         )
         payload["collector_status"] = collector_status
         payload["recording_fault"] = collectors.recording_fault(ids)
@@ -1328,6 +1336,7 @@ def _public_dashboard_preferences_patch(value: object) -> dict[str, object] | No
     for key, default, low, high in (
         ("alert_snooze_seconds", SNOOZE_SECONDS, SNOOZE_MIN_SECONDS, SNOOZE_MAX_SECONDS),
         ("alert_stale_seconds", STALE_SECONDS, STALE_MIN_SECONDS, STALE_MAX_SECONDS),
+        ("alert_disconnect_seconds", DISCONNECT_SECONDS, DISCONNECT_MIN_SECONDS, DISCONNECT_MAX_SECONDS),
     ):
         if key in value:
             raw_seconds = value.get(key)
@@ -1339,8 +1348,9 @@ def _public_dashboard_preferences_patch(value: object) -> dict[str, object] | No
                 and math.isfinite(raw_seconds)
             ):
                 allowed[key] = clamp_setting_seconds(raw_seconds, default, low, high)
-    if isinstance(value.get("awake_chime"), bool):
-        allowed["awake_chime"] = bool(value.get("awake_chime"))
+    for key in ("awake_chime", "alert_disconnect_enabled"):
+        if isinstance(value.get(key), bool):
+            allowed[key] = value[key]
     for key in ("night_start", "night_end"):
         if key in value:
             clock = _valid_clock(value.get(key))

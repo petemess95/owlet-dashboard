@@ -79,6 +79,7 @@ WIDGET_HTML = r"""<!doctype html>
   .num small { font-size:17px; font-weight:400; color:var(--dim); margin-left:2px; letter-spacing:0; }
   .num.amber { color:var(--warn); } .num.red { color:var(--bad); } .num.none { color:var(--faint); }
   .num.signal-lost { font-size:26px; color:var(--warn); }
+  .num.disconnect { font-size:22px; color:var(--warn); }
   .pulse-wrap { display:flex; align-items:baseline; gap:5px; }
   .heart { width:13px; height:12px; color:var(--series-hr); align-self:center; flex:none; }
   .hr { font-size:20px; font-weight:700; color:var(--series-hr); font-variant-numeric:tabular-nums; }
@@ -272,8 +273,18 @@ WIDGET_HTML = r"""<!doctype html>
 
   // The one snooze path, shared by the compact/expanded button and the micro one.
   function snoozeNow() {
-    var snooze = invoke ? invoke("snooze_alert") :
-      fetch("/api/alert/snooze", { method: "POST", credentials: "same-origin" });
+    if (failed || !last || last.active_level === "none") return;
+    var d = drivingDevice(last);
+    var disconnect = d && d.disconnected ? {
+      account_id: d.account_id, device_serial: d.device_serial, disconnect_id: d.disconnect_id
+    } : null;
+    var options = { method: "POST", credentials: "same-origin" };
+    if (disconnect) {
+      options.headers = { "Content-Type": "application/json" };
+      options.body = JSON.stringify(disconnect);
+    }
+    var snooze = invoke ? invoke("snooze_alert", { disconnect: disconnect }) :
+      fetch("/api/alert/snooze", options);
     snooze.catch(function () {}).then(refresh);
   }
   $("snooze").onclick = snoozeNow;
@@ -387,7 +398,7 @@ WIDGET_HTML = r"""<!doctype html>
   function maybeFetchSeries(d, s) {
     if (size !== "expanded" || seriesBusy || failed) return;
     var now = Date.now(), since = now - seriesAt;
-    var switched = series && d && s.level !== "none" && d.device_serial !== "TEST" &&
+    var switched = series && d && !d.disconnected && s.level !== "none" && d.device_serial !== "TEST" &&
       d.device_serial !== series.device_serial && since >= 5000;
     if (series && !switched && !(sampleSinceSeries && since >= SERIES_MIN_MS)) return;
     if (!series && seriesAt && since < SERIES_MIN_MS) return;   // retry a failed fetch slowly
@@ -409,7 +420,7 @@ WIDGET_HTML = r"""<!doctype html>
       if (!isNaN(t) && p.spo2 != null && t >= start - 60000) pts.push([t, Number(p.spo2)]);
     });
     // Append the live reading so the trace keeps up between fetches.
-    if (d && d.device_serial === series.device_serial && d.sock_reporting && !d.stale &&
+    if (d && d.device_serial === series.device_serial && d.sock_reporting && !d.stale && !d.disconnected &&
         d.spo2 != null && d.recorded_at) {
       var lt = Date.parse(d.recorded_at);
       if (!isNaN(lt) && (!pts.length || lt > pts[pts.length - 1][0])) pts.push([lt, Number(d.spo2)]);
@@ -507,6 +518,7 @@ WIDGET_HTML = r"""<!doctype html>
     var lead;
     if (!d) lead = word(!s.collecting && !s.test ? "Off" : "Waiting");
     else if (d.signal_lost) lead = word("Signal lost", d.level === "red" ? "red" : "amber");
+    else if (d.disconnected) lead = word("Sock not reporting", "amber");
     else if (view.spo2 == null) lead = word(d.stale ? "No data" : d.charging ? "Charging" : !d.sock_reporting ? "Sock off" : "--");
     else lead = word(view.spo2, view.t === "none" ? "word" : view.t);
     var elapsed = Math.floor((Date.now() - lastAt) / 1000);
@@ -514,8 +526,9 @@ WIDGET_HTML = r"""<!doctype html>
     // "Signal lost" fits alone; beside the Snooze button or a countdown, "Lost".
     // Returns [full, fallback]: the fallback drops the time left when the full
     // text doesn't fit the pill (long countdowns, or the Segoe UI fallback font).
-    var short = d && d.signal_lost ? word("Lost", d.level === "red" ? "red" : "amber") : lead;
-    if (active) return [short, short];             // + the Snooze button
+    var short = d && d.signal_lost ? word("Lost", d.level === "red" ? "red" : "amber") :
+      d && d.disconnected ? word("Sock", "amber") : lead;
+    if (active) return [d && d.disconnected ? lead : short, short]; // + the Snooze button
     if (s.acknowledged) return [short + sep() + word("Ack " + left((s.ack_seconds_left || 0) - elapsed)),
       short + sep() + word("Ack")];
     if (s.snoozed) return [short + sep() + word("Zz " + Math.max(0, s.snooze_seconds_left - elapsed) + "s"),
@@ -535,6 +548,17 @@ WIDGET_HTML = r"""<!doctype html>
   }
 
   // ---- render --------------------------------------------------------------------
+  function drivingDevice(s) {
+    var devices = s.devices || [];
+    var active = s.active_level === "amber" || s.active_level === "red";
+    var level = active ? s.active_level : s.level;
+    var driving = devices.filter(function (d) {
+      return level !== "none" && d.level === level && (!active || !d.disconnect_silenced);
+    });
+    return driving.find(function (d) { return d.signal_lost; }) ||
+      driving.find(function (d) { return !d.disconnected; }) || driving[0] || devices[0];
+  }
+
   function render() {
     size = chooseSize();
     var frame = $("frame");
@@ -546,8 +570,9 @@ WIDGET_HTML = r"""<!doctype html>
       // Mirrors the shell: warn only if an alert was active within the last
       // 10 minutes; otherwise the server is simply down.
       var sinceLast = (Date.now() - lastAt) / 1000;
+      var driver = last && drivingDevice(last);
       var wasAlerting = last && (last.level === "amber" || last.level === "red") &&
-        sinceLast < SIGNAL_LOST_SECONDS;
+        !(driver && driver.disconnected) && sinceLast < SIGNAL_LOST_SECONDS;
       var snoozed = last && last.snoozed && sinceLast < last.snooze_seconds_left;
       var acked = last && last.acknowledged && sinceLast < (last.ack_seconds_left || 0);
       frame.className = wasAlerting && !snoozed && !acked ? "alert-" + last.level : "stale";
@@ -570,15 +595,15 @@ WIDGET_HTML = r"""<!doctype html>
     if (!s) { renderSleep(null); $("micro").innerHTML = word("Connecting"); $("app").className = appCls; return; }
     var elapsed = Math.floor((Date.now() - lastAt) / 1000);
     var devs = s.devices || [];
-    var d = devs.find(function (x) { return s.level !== "none" && x.level === s.level && x.signal_lost; }) ||
-      devs.find(function (x) { return s.level !== "none" && x.level === s.level; }) || devs[0];
+    var d = drivingDevice(s);
+    var disconnected = d && d.disconnected;
     var active = s.active_level;
     var alerting = active === "amber" || active === "red";
     var level = s.level === "amber" || s.level === "red" ? s.level : null;
 
     var spo2 = null, hr = null, t = "none";
     if (d) {
-      var reporting = d.sock_reporting && !d.stale;
+      var reporting = d.sock_reporting && !d.stale && !disconnected;
       spo2 = reporting ? d.spo2 : null;
       hr = reporting ? d.heart_rate : null;
       t = tier(spo2, d);
@@ -590,7 +615,7 @@ WIDGET_HTML = r"""<!doctype html>
     var cls = [];
     if (alerting) cls.push("alert-" + active);
     else if (ackTier) cls.push("ack-" + ackTier);
-    if (d && d.stale && !d.signal_lost) cls.push("stale");
+    if (d && d.stale && !d.signal_lost && !disconnected) cls.push("stale");
     frame.className = cls.join(" ");
 
     var sn = $("snooze"), msn = $("msnooze");
@@ -601,8 +626,8 @@ WIDGET_HTML = r"""<!doctype html>
     if (alerting) appCls += " has-snooze";
 
     if (d) {
-      $("spo2").className = d.signal_lost ? "num signal-lost" : "num " + t;
-      $("spo2").innerHTML = d.signal_lost ? "Signal lost" :
+      $("spo2").className = d.signal_lost ? "num signal-lost" : disconnected ? "num disconnect" : "num " + t;
+      $("spo2").innerHTML = d.signal_lost ? "Signal lost" : disconnected ? "Sock not reporting" :
         (spo2 == null ? "--" : esc(spo2)) + "<small>%</small>";
       $("hr").innerHTML = (hr == null ? "--" : esc(hr)) + "<small>bpm</small>";
     } else {
@@ -616,10 +641,11 @@ WIDGET_HTML = r"""<!doctype html>
     var plainStatus = false;
     // An active (unacknowledged) alert always wins; the server never sends
     // both, but the widget must not let "Acknowledged" mask one if it did.
-    if (s.acknowledged && !alerting) setStatus("Acknowledged — " + (d && d.signal_lost ? "signal lost" : spo2 == null ? "no reading" : spo2 + "%") +
+    if (s.acknowledged && !alerting) setStatus("Acknowledged — " + (disconnected ? "sock not reporting" : d && d.signal_lost ? "signal lost" : spo2 == null ? "no reading" : spo2 + "%") +
       " · " + left((s.ack_seconds_left || 0) - elapsed) + " left", ackTier || "");
     else if (s.snoozed) setStatus("Snoozed " + Math.max(0, s.snooze_seconds_left - elapsed) + "s", false);
     else if (d && d.signal_lost) setStatus("Signal lost — check sock connection", false);
+    else if (disconnected) setStatus("Check sock placement, battery, and base station", "amber");
     else if (alerting) setStatus((d && d.device_serial === "TEST" ? "Test alert" :
       active === "red" ? "Low oxygen" : "Oxygen warning") +
       (d ? " · " + ago((d.age_seconds || 0) + elapsed) + " ago" : ""), active);
@@ -646,11 +672,11 @@ WIDGET_HTML = r"""<!doctype html>
     for (var i = 0; i < devs.length; i++) {
       var x = devs[i];
       if (x === d) continue;
-      var xo = x.sock_reporting && !x.stale;
-      var xt = xo ? tier(x.spo2, x) : "none";
+      var xo = x.sock_reporting && !x.stale && !x.disconnected;
+      var xt = x.disconnected ? "amber" : xo ? tier(x.spo2, x) : "none";
       var col = xt === "red" ? "var(--bad)" : xt === "amber" ? "var(--warn)" : xt === "ok" ? "var(--good)" : "var(--dim)";
       html += '<div class="extra"><b>' + esc(x.account_name || x.device_serial) + "</b>" +
-        '<span style="color:' + col + '">' + (x.signal_lost ? "Signal lost" : xo && x.spo2 != null ? esc(x.spo2) + "%" : (x.stale ? "no data" : "off")) + "</span>" +
+        '<span style="color:' + col + '">' + (x.signal_lost ? "Signal lost" : x.disconnected ? "Sock not reporting" : xo && x.spo2 != null ? esc(x.spo2) + "%" : (x.stale ? "no data" : "off")) + "</span>" +
         '<span style="color:var(--series-hr)">' + (xo && x.heart_rate != null ? esc(x.heart_rate) + " bpm" : "") + "</span></div>";
     }
     $("extras").innerHTML = html;
@@ -666,7 +692,7 @@ WIDGET_HTML = r"""<!doctype html>
     var seq = ++reqSeq;
     var ctrl = typeof AbortController === "function" ? new AbortController() : null;
     var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 4000) : null;
-    return fetch("/api/alert-state", {
+    return fetch("/api/alert-state?supports=disconnected", {
       credentials: "same-origin",
       cache: "no-store",
       signal: ctrl ? ctrl.signal : undefined,
